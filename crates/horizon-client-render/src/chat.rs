@@ -313,6 +313,13 @@ fn time_alpha(ticks: f32, added: u64) -> f32 {
     t = (t * 10.0).clamp(0.0, 1.0);
     t * t
 }
+struct ChatPanel {
+    top: i32,
+    height: i32,
+    ticks: f32,
+    focused: bool,
+}
+
 #[derive(Default)]
 pub struct Chat {
     messages: Vec<Message>,
@@ -349,6 +356,8 @@ pub struct Chat {
     pub search_prompt: bool,
     /// PvP & HUD's chat search: only messages holding this (lower case) show.
     search: Option<String>,
+    /// Optional GUI-space top edge and the frame used to place the chat panel.
+    panel: Option<ChatPanel>,
     /// The tests' clock in place of the local time.
     #[cfg(test)]
     clock: Option<(u8, u8)>,
@@ -374,7 +383,85 @@ pub fn queue_line(queued: usize) -> Text {
 }
 impl Chat {
     pub fn lines_per_page(&self, focused: bool) -> usize {
-        (self.options.height_px(focused) / self.options.line_height().max(1)) as usize
+        let stock = (self.options.height_px(focused) / self.options.line_height().max(1)) as usize;
+        match &self.panel {
+            Some(panel) if panel.focused == focused => {
+                let scale = self.options.scale as f32;
+                let top = hud_layout::ceil(panel.top as f32 / scale);
+                let hud_bottom = if focused {
+                    panel.height - 40
+                } else {
+                    panel.height
+                };
+                let bottom = hud_layout::floor(hud_bottom as f32 / scale)
+                    - if self.queue > 0 { 9 } else { 0 };
+                stock.min(
+                    bottom.saturating_sub(top).max(0) as usize
+                        / self.options.line_height().max(1) as usize,
+                )
+            }
+            _ => stock,
+        }
+    }
+    /// Place the first visible row at `top` in GUI pixels. `None` keeps the stock layout.
+    pub fn set_panel_top(&mut self, top: Option<i32>, height: i32, ticks: f32, focused: bool) {
+        let height = height.max(0);
+        self.panel = top.map(|top| ChatPanel {
+            top: top.clamp(0, height),
+            height,
+            ticks,
+            focused,
+        });
+        if top.is_some() && focused {
+            self.scroll_by(0, focused);
+        }
+    }
+    fn chat_bottom(&self, height: i32, focused: bool) -> i32 {
+        let scale = self.options.scale as f32;
+        let stock = hud_layout::floor((height - 40) as f32 / scale);
+        let Some(panel) = &self.panel else {
+            return stock;
+        };
+        if panel.focused != focused {
+            return stock;
+        }
+        let rows = self.visible_rows(focused);
+        let count = (0..rows)
+            .rfind(|&row| {
+                self.line_opacity_and_slide(&self.lines[self.scroll + row], panel.ticks, focused)
+                    .0
+                    > 1.0e-5
+            })
+            .map_or(0, |row| row as i32 + 1);
+        let bottom = hud_layout::ceil(panel.top as f32 / scale)
+            .saturating_add(count.saturating_mul(self.options.line_height()));
+        if focused {
+            bottom.min(stock - if self.queue > 0 { 9 } else { 0 })
+        } else {
+            bottom
+        }
+    }
+    fn visible_rows(&self, focused: bool) -> usize {
+        self.lines
+            .len()
+            .saturating_sub(self.scroll)
+            .min(self.lines_per_page(focused))
+    }
+
+    fn line_opacity_and_slide(&self, line: &Line, ticks: f32, focused: bool) -> (f32, f32) {
+        if focused {
+            return (1.0, 0.0);
+        }
+        if !self.smooth {
+            return (time_alpha(ticks.floor(), line.added), 0.0);
+        }
+        // The smooth chat extra eases both the opacity and the slide of a new line.
+        let t = ((ticks - line.added as f32) / INTRO_TICKS).clamp(0.0, 1.0);
+        let eased = 1.0 - (1.0 - t) * (1.0 - t);
+        (
+            time_alpha(ticks, line.added) * eased,
+            (eased - 1.0) * INTRO_WIDTH,
+        )
     }
     /// The wrapping width, `Mth.floor(getWidth() / getScale())`.
     fn max_width(&self) -> i32 {
@@ -792,41 +879,18 @@ impl Chat {
         let o = &self.options;
         let scale = o.scale as f32;
         let max_width = hud_layout::ceil(o.width_px() as f32 / scale);
-        let chat_bottom = hud_layout::floor((height - 40) as f32 / scale);
+        let chat_bottom = self.chat_bottom(height, focused);
         let text_opacity = o.opacity as f32 * 0.9 + 0.1;
         let background_opacity = o.background_opacity as f32;
         let entry_height = o.line_height();
         let bottom_to_text =
             (8.0 * (o.line_spacing + 1.0) - 4.0 * o.line_spacing + 0.5).floor() as i32;
-        // Vanilla's 200-tick fade reads the whole GUI ticks
-        // (`Hud.getGuiTicks`); only the smooth chat extra eases it per frame.
-        let fade_ticks = if self.smooth { ticks } else { ticks.floor() };
-        let alpha_of = |line: &Line| {
-            if focused {
-                1.0
-            } else {
-                time_alpha(fade_ticks, line.added)
-            }
-        };
-        // The smooth chat extra: how far into its intro a line is, 0 at the
-        // tick it was added and 1 once it has arrived, as (alpha, offset x).
-        let intro_of = |line: &Line| {
-            if focused || !self.smooth {
-                return (1.0, 0.0);
-            }
-            let t = ((ticks - line.added as f32) / INTRO_TICKS).clamp(0.0, 1.0);
-            let eased = 1.0 - (1.0 - t) * (1.0 - t);
-            (eased, (eased - 1.0) * INTRO_WIDTH)
-        };
-        let visible = total
-            .saturating_sub(self.scroll)
-            .min(self.lines_per_page(focused));
-        let lines: Vec<(usize, &Line, f32, f32)> = (0..visible)
+        let lines: Vec<(usize, &Line, f32, f32)> = (0..self.visible_rows(focused))
             .rev()
             .map(|i| (i, &self.lines[i + self.scroll]))
             .map(|(i, line)| {
-                let (eased, slide) = intro_of(line);
-                (i, line, alpha_of(line) * eased, slide)
+                let (alpha, slide) = self.line_opacity_and_slide(line, ticks, focused);
+                (i, line, alpha, slide)
             })
             .filter(|(_, _, alpha, _)| *alpha > 1.0e-5)
             .collect();
@@ -945,7 +1009,7 @@ impl Chat {
         }
         let o = &self.options;
         let scale = o.scale as f32;
-        let chat_bottom = hud_layout::floor((height - 40) as f32 / scale);
+        let chat_bottom = self.chat_bottom(height, true);
         let (mouse_x, mouse_y) = (x / f64::from(scale) - 4.0, y / f64::from(scale));
         if mouse_y < f64::from(chat_bottom + 1) || mouse_y >= f64::from(chat_bottom + 10) {
             return None;
@@ -1033,7 +1097,7 @@ impl Chat {
         let o = &self.options;
         let scale = o.scale as f32;
         let max_width = hud_layout::ceil(o.width_px() as f32 / scale);
-        let chat_bottom = hud_layout::floor((height - 40) as f32 / scale);
+        let chat_bottom = self.chat_bottom(height, true);
         let entry_height = o.line_height();
         let bottom_to_text =
             (8.0 * (o.line_spacing + 1.0) - 4.0 * o.line_spacing + 0.5).floor() as i32;
@@ -1106,7 +1170,7 @@ impl Chat {
     fn line_at(&self, height: i32, x: f64, y: f64) -> Option<(&Line, f64)> {
         let scale = self.options.scale as f32;
         let x = x / f64::from(scale) - 4.0;
-        let bottom = hud_layout::floor((height - 40) as f32 / scale);
+        let bottom = self.chat_bottom(height, true);
         let from_bottom = f64::from(bottom) - y / f64::from(scale);
         if x >= f64::from(self.max_width()) || from_bottom <= 0.0 {
             return None;
@@ -1155,7 +1219,7 @@ impl Chat {
     ) -> (Option<Text>, Vec<GuiDraw>) {
         let o = &self.options;
         let scale = o.scale as f32;
-        let chat_bottom = hud_layout::floor((height - 40) as f32 / scale);
+        let chat_bottom = self.chat_bottom(height, true);
         let entry_height = o.line_height();
         let bottom_to_text =
             (8.0 * (o.line_spacing + 1.0) - 4.0 * o.line_spacing + 0.5).floor() as i32;

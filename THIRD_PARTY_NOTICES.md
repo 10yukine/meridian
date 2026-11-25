@@ -568,3 +568,9 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 a client mod by LogicalGeekBoy and its contributors, distributed under the MIT license:
 <https://github.com/logicalgeekboy/logical_zoom>. This implementation uses no source
 text or assets from that mod.
+
+## Bedrock HUD behavior references
+
+`mods/bedrock-hud/` independently implements HUD behavior observed in BedrockIfy
+1.11.8+mc26.2 (Juan Carlos and contributors, GPL-3.0) and Bedrock Hotbar
+1.11.3-fabric+26.3 (Bizarre Cube, MIT). No original source text, code or assets are included.

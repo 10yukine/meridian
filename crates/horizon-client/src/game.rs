@@ -4815,6 +4815,14 @@ impl Game<'_> {
         }
         // RenderGuiEvent.Pre: a mod's cancel hides the HUD as F1 does.
         let show_hud = !self.ui.hide_gui && !gui_canceled && !self.replay.playing();
+        let mut bottom_lift = 0;
+        if show_hud {
+            self.native_customize_bottom_hud(&mut bottom_lift);
+        }
+        let bottom_lift = bottom_lift.clamp(0, hi.clamp(0, 16));
+        let bottom_hi = hi - bottom_lift;
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        self.pad.touch.bottom_hud_lift(bottom_lift as f32);
         // Hud.extractRenderState asks `Screen.isInGameUi` twice: such a screen
         // defers the subtitles over itself, and keeps them while F1 hides the
         // rest of the HUD.
@@ -4879,7 +4887,7 @@ impl Game<'_> {
                         offhand_pop: (f32::from(g.hotbar_pop[9]) - partial).max(0.0),
                         attack: (indicator == 2).then_some(strength),
                     };
-                    let draws = hud_layout::hotbar(wi, hi, &inputs);
+                    let draws = hud_layout::hotbar(wi, bottom_hi, &inputs);
                     hud_layout::paint(batch, &g.gui.atlas, &draws);
                     for d in &draws {
                         if let hud_layout::GuiDraw::Item { slot, x, y, .. } = *d {
@@ -4923,7 +4931,7 @@ impl Game<'_> {
             let vehicle_hearts = if spectator {
                 0
             } else {
-                self.draw_mount_hud(&mut batch, wi, hi)
+                self.draw_mount_hud(&mut batch, wi, bottom_hi)
             };
             let (visual_ticks, visual_millis) = (self.visual_ticks(), self.visual_millis());
             let kind = (!self.creative && !spectator)
@@ -4965,7 +4973,7 @@ impl Game<'_> {
                 self.native_health_hud(&inputs, wi, hi, &mut native_health_hud);
                 let draws = match native_health_hud {
                     Some(draws) => draws,
-                    None => self.health_hud.layout(&inputs, wi, hi),
+                    None => self.health_hud.layout(&inputs, wi, bottom_hi),
                 };
                 self.keep_status_rows(&draws, wi, hi);
                 // The rows draw in one pass here, so a mod's `player_health`
@@ -4989,10 +4997,11 @@ impl Game<'_> {
             // After the health rows (Hud.extractHotbarAndDecorations): jump, locator or XP bar.
             self.gui_layer("minecraft:contextual_info_bar", &mut batch, |g, batch| {
                 if contextual == ContextualBar::JumpableVehicle {
-                    g.draw_jump_bar(batch, wi, hi);
+                    g.draw_jump_bar(batch, wi, bottom_hi);
                 }
                 if contextual == ContextualBar::Locator {
-                    let (sprite, [x, y, w, h]) = horizon_client::locator_bar::background(wi, hi);
+                    let (sprite, [x, y, w, h]) =
+                        horizon_client::locator_bar::background(wi, bottom_hi);
                     horizon_client::ui::nine_slice(
                         batch,
                         &g.gui.atlas,
@@ -5010,7 +5019,7 @@ impl Game<'_> {
                     let draws = hud_layout::experience_colored(
                         g.pack.polytone_colors.xp_bar,
                         wi,
-                        hi,
+                        bottom_hi,
                         g.experience.progress,
                         g.experience.level,
                         contextual == ContextualBar::Experience,
@@ -5019,13 +5028,13 @@ impl Game<'_> {
                     hud_layout::paint(batch, atlas, &draws);
                 }
                 if contextual == ContextualBar::Locator {
-                    let draws = g.locator_bar_draws(wi, hi);
+                    let draws = g.locator_bar_draws(wi, bottom_hi);
                     hud_layout::paint(batch, &g.gui.atlas, &draws);
                 }
             });
             if !spectator {
                 self.gui_layer("minecraft:selected_item_name", &mut batch, |g, batch| {
-                    g.draw_selected_name(batch, !g.creative);
+                    g.draw_selected_name(batch, !g.creative, bottom_hi);
                 });
             }
         }
@@ -5036,7 +5045,7 @@ impl Game<'_> {
         });
         if show_hud {
             self.gui_layer("minecraft:overlay_message", &mut batch, |g, batch| {
-                g.draw_overlay_message(batch);
+                g.draw_overlay_message(batch, bottom_hi);
             });
             self.gui_layer("minecraft:title", &mut batch, |g, batch| {
                 g.draw_title(batch);

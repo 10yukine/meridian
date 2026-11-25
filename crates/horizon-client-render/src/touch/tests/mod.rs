@@ -858,6 +858,20 @@ fn docked_inventory_cell_aligns_with_hotbar_divider_at_full_opacity() {
 }
 
 #[test]
+fn bottom_hud_lift_moves_hotbar_hits_and_docked_inventory_together() {
+    let mut t = TouchControls::default();
+    t.hud_size(480.0, 240.0);
+    t.bottom_hud_lift(4.0);
+    assert_eq!(t.hotbar_at([240.0 / 480.0, 214.0 / 240.0]), Some(4));
+    assert_eq!(t.hotbar_at([240.0 / 480.0, 237.0 / 240.0]), None);
+    assert!((t.hotbar_cell().unwrap().center[1] * 240.0 - 225.0).abs() < 1e-4);
+    t.bottom_hud_lift(0.0);
+    assert_eq!(t.hotbar_at([240.0 / 480.0, 214.0 / 240.0]), None);
+    assert_eq!(t.hotbar_at([240.0 / 480.0, 237.0 / 240.0]), Some(4));
+    assert!((t.hotbar_cell().unwrap().center[1] * 240.0 - 229.0).abs() < 1e-4);
+}
+
+#[test]
 fn holding_buttons_and_zoom_key_can_pan_the_camera_while_held() {
     let mut t = TouchControls::default();
     t.viewport(2400, 1080);

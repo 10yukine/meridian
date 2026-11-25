@@ -27,8 +27,8 @@ impl Game<'_> {
         }
     }
     /// `Hud.extractOverlayMessage`: the action bar.
-    pub(super) fn draw_overlay_message(&self, batch: &mut HudBatch) {
-        let (w, h) = (batch.width as i32, batch.height as i32);
+    pub(super) fn draw_overlay_message(&self, batch: &mut HudBatch, h: i32) {
+        let w = batch.width as i32;
         let partial = self.clock.fraction() as f32;
         let background = self.settings.text_background(0.0);
         let font = &self.gui.atlas.font;
@@ -111,10 +111,10 @@ impl Game<'_> {
         Some(name)
     }
     /// `Hud.extractSelectedItemName`.
-    pub(super) fn draw_selected_name(&self, batch: &mut HudBatch, can_hurt: bool) {
+    pub(super) fn draw_selected_name(&self, batch: &mut HudBatch, can_hurt: bool, h: i32) {
         let draws = self.tool_highlight.draw(
             batch.width as i32,
-            batch.height as i32,
+            h,
             can_hurt,
             &self.gui.atlas.font,
             self.settings.text_background(0.0),

@@ -1247,3 +1247,102 @@ fn the_suggestion_list_asks_for_the_pointing_hand() {
     screen.draw(&m, (rect[0] - 1, rect[1] + 2), 0, 0);
     assert_eq!(crate::widgets::take_cursor(), crate::widgets::Cursor::Arrow);
 }
+
+#[test]
+fn top_anchored_chat_tracks_visible_wrapped_lines_and_expiry() {
+    let font = font();
+    for scale in [0.5, 0.75, 1.0] {
+        let mut chat = Chat::default();
+        chat.options.scale = scale;
+        chat.options.width = 0.0;
+        add(&mut chat, &font, Text::literal("old"));
+        chat.lines[0].added = 0;
+        add(
+            &mut chat,
+            &font,
+            Text::literal("a line that wraps many times across the narrow panel"),
+        );
+        for line in &mut chat.lines {
+            if line.content.plain() != "old" {
+                line.added = 190;
+            }
+        }
+        chat.set_panel_top(Some(24), 360, 201.0, false);
+        let draws = chat.layout(360, 201.0, false);
+        let text: Vec<_> = draws
+            .iter()
+            .filter_map(|d| match d {
+                GuiDraw::Text { text, y, .. } => Some((text.plain(), *y)),
+                _ => None,
+            })
+            .collect();
+        assert!(text.len() > 1, "message wraps at scale {scale}");
+        assert!(text.iter().all(|(s, _)| s != "old"));
+        let top = (24.0_f64 / scale).ceil() as i32;
+        let first_y = text.iter().map(|(_, y)| *y).min().unwrap();
+        assert_eq!(first_y, top + 1, "scale {scale}");
+    }
+}
+
+#[test]
+fn focused_panel_hit_targets_and_short_viewport_follow_the_anchor() {
+    let font = font();
+    for scale in [0.5, 0.75, 1.0] {
+        let mut chat = Chat::default();
+        chat.options.scale = scale;
+        let click = ClickEvent::CopyToClipboard("copy".into());
+        let hover = Text::literal("hover");
+        for _ in 0..30 {
+            add(
+                &mut chat,
+                &font,
+                Text::styled(
+                    "link",
+                    Style {
+                        click: Some(click.clone()),
+                        hover: Some(std::sync::Arc::new(hover.clone())),
+                        ..Style::default()
+                    },
+                ),
+            );
+        }
+        chat.queue = 1;
+        chat.set_panel_top(Some(24), 110, 0.0, true);
+        let page = chat.lines_per_page(true);
+        assert!(page > 0 && page < 20);
+        let bottom = chat.chat_bottom(110, true);
+        assert!((bottom + 9) as f64 * scale <= 70.0);
+        let draws = chat.layout(110, 0.0, true);
+        let rows: Vec<_> = draws
+            .iter()
+            .filter_map(|d| match d {
+                GuiDraw::Text { text, x, y, .. } if text.plain() == "link" => Some((*x, *y)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rows.len(), page);
+        for (x, y) in rows {
+            let x = (f64::from(x) + 4.5) * scale;
+            let y = (f64::from(y) + 3.0) * scale;
+            assert_eq!(chat.click_at(&font, 110, x, y), Some(click.clone()));
+            assert_eq!(chat.hover_at(&font, 110, x, y), Some(hover.clone()));
+        }
+        let queue_y = (f64::from(bottom) + 2.0) * scale;
+        assert!(
+            chat.queue_style_at(&font, 110, 4.5 * scale, queue_y)
+                .is_some()
+        );
+        chat.set_panel_top(Some(90), 110, 0.0, true);
+        assert_eq!(chat.lines_per_page(true), 0);
+        assert!(chat.click_at(&font, 110, 4.5 * scale, 65.0).is_none());
+    }
+}
+
+#[test]
+fn clearing_panel_anchor_preserves_stock_scroll() {
+    let mut chat = Chat::default();
+    chat.scroll = 7;
+    chat.set_panel_top(None, 360, 0.0, true);
+    assert_eq!(chat.scroll, 7);
+    assert_eq!(chat.chat_bottom(360, true), 320);
+}

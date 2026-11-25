@@ -1702,6 +1702,16 @@ impl Game<'_> {
         // NeoForge's `CustomizeGuiOverlayEvent.Chat`: a mod may move the chat's bottom-left
         // corner, and the chat is drawn shifted by as much (`Gui.renderChat`'s translate).
         let (width, height) = (batch.width as i32, batch.height as i32);
+        let mut top = None;
+        self.native_customize_chat_panel(width, height, focused, &mut top);
+        // Android translates the whole HUD over the keyboard. Compensate the
+        // top anchor before that translation and leave the input margin intact.
+        #[cfg(target_os = "android")]
+        let top = top.map(|y| {
+            let lift = (self.keyboard_lift() as f32 / batch.scale).ceil() as i32;
+            y.saturating_add(lift)
+        });
+        self.ui.chat.set_panel_top(top, height, now, focused);
         let (home_x, home_y) = (0, height - 40);
         let (mut x, mut y) = (home_x, home_y);
         self.native_customize_chat_overlay(width, height, focused, &mut x, &mut y);

@@ -1,0 +1,11 @@
+{
+  "texture": "minecraft:hud/hotbar_selection",
+  "new_texture": "meridian_bedrock_hud:hud/hotbar_selection",
+  "overlays": [
+    {
+      "texture": "meridian_bedrock_hud:hud/hotbar_selection_edge",
+      "y_inc": 23,
+      "height_inc": -22
+    }
+  ]
+}

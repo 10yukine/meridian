@@ -1,0 +1,11 @@
+[package]
+name = "meridian-bedrock-hud"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+horizon-mod-api = { path = "../../crates/horizon-mod-api" }
+
+[workspace]

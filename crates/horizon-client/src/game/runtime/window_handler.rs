@@ -1127,7 +1127,7 @@ impl Game<'_> {
     /// Meridian: how far the phone's keyboard covers the window while the chat is open, in
     /// pixels. The fullscreen window doesn't shrink for it, so the HUD and touches lift by it.
     #[cfg(target_os = "android")]
-    fn keyboard_lift(&self) -> u32 {
+    pub(in crate::game) fn keyboard_lift(&self) -> u32 {
         if self.screen == Screen::Chat {
             horizon_client_render::android_runtime::ime_height()
         } else {

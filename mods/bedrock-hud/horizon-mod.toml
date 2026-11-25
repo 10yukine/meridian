@@ -1,0 +1,9 @@
+id = "meridian_bedrock_hud"
+name = "Meridian Bedrock HUD"
+version = "0.1.0"
+description = "Bedrock-inspired chat and hotbar, with coordinates and an optional activity paper doll."
+authors = ["Meridian contributors"]
+license = "MIT"
+api = "0.2"
+side = "client"
+capabilities = ["registries"]

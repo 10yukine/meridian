@@ -171,6 +171,7 @@ pub struct TouchControls {
     aspect: f32,
     /// Meridian: the HUD's size in GUI pixels (0 until known), for the inventory's hotbar cell.
     hud: [f32; 2],
+    bottom_hud_lift: f32,
     editor: Option<editor::Editor>,
 }
 
@@ -191,11 +192,22 @@ impl TouchControls {
         self.hud = [width, height];
     }
 
+    /// Align touch targets with the HUD's raised bottom edge, in GUI pixels.
+    pub fn bottom_hud_lift(&mut self, lift: f32) {
+        self.bottom_hud_lift = lift.max(0.0);
+    }
+
     /// Meridian: the hotbar slot under `point` (0..1 of the surface), once the HUD's size is known.
     fn hotbar_at(&self, point: [f32; 2]) -> Option<usize> {
         let [width, height] = self.hud;
         (width > 0.0 && height > 0.0)
-            .then(|| hotbar_slot(width, height, [point[0] * width, point[1] * height]))
+            .then(|| {
+                hotbar_slot(
+                    width,
+                    height - self.bottom_hud_lift,
+                    [point[0] * width, point[1] * height],
+                )
+            })
             .flatten()
     }
 
@@ -209,7 +221,10 @@ impl TouchControls {
             let cx = (width as i32 / 2) as f32;
             let h = (height as i32) as f32;
             Placement {
-                center: [(cx + 100.0) / width, (h - 11.0) / height],
+                center: [
+                    (cx + 100.0) / width,
+                    (h - 11.0 - self.bottom_hud_lift) / height,
+                ],
                 size: 22.0 / height,
                 opacity: 1.0,
             }
