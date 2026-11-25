@@ -13,6 +13,7 @@ const CHAT: &str = "chat_layout";
 #[derive(Default)]
 pub struct Mod {
     activity: Mutex<Activity>,
+    overlay_bottom: Mutex<i32>,
 }
 
 #[derive(Default)]
@@ -60,7 +61,20 @@ impl Hooks for Mod {
         }
         let coordinates = host.setting_bool(COORDINATES).unwrap_or(true);
         let doll = host.setting_bool(DOLL).unwrap_or(false);
-        *event.top = Some(chat_top(event.gui_height, coordinates, doll));
+        let overlay_bottom = if event.focused {
+            0
+        } else {
+            *self
+                .overlay_bottom
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        };
+        *event.top = Some(chat_top(
+            event.gui_height,
+            coordinates,
+            doll,
+            overlay_bottom,
+        ));
     }
 
     fn customize_bottom_hud(&self, _: &mut dyn ClientHost, event: &mut CustomizeBottomHudEvent) {
@@ -68,6 +82,10 @@ impl Hooks for Mod {
     }
 
     fn render_gui_post(&self, host: &dyn ClientHost, event: &mut RenderGuiPostEvent<'_>) {
+        *self
+            .overlay_bottom
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = 0;
         if !host.playing() {
             *self.activity.lock().unwrap_or_else(|e| e.into_inner()) = Activity::default();
             return;
@@ -80,6 +98,7 @@ impl Hooks for Mod {
         if !host.native_corner_shown(Corner::TopLeft) {
             return;
         }
+        let mut overlay_bottom = 0;
         if host.setting_bool(COORDINATES).unwrap_or(true) {
             if let Some([x, y, z]) = host.camera_entity().unwrap_or(entity).position(host) {
                 let text = Text::translate(
@@ -95,6 +114,7 @@ impl Hooks for Mod {
                     let (x, y) = event.corners.place(Corner::TopLeft, width + 4.0, 12.0);
                     event.draw.fill([x, y, width + 4.0, 12.0], 0x78000000);
                     event.draw.text(&text, [x + 2.0, y + 2.0], 0xffffffff, true);
+                    overlay_bottom = (y + 14.0).ceil() as i32;
                 }
             }
         }
@@ -124,10 +144,20 @@ impl Hooks for Mod {
                         pitch: 0.0,
                     },
                 );
-                let _ = event.draw.entity(&GuiEntity::existing(entity), view);
+                if event
+                    .draw
+                    .entity(&GuiEntity::existing(entity), view)
+                    .is_ok()
+                {
+                    overlay_bottom = overlay_bottom.max((y + 42.0).ceil() as i32);
+                }
             }
         } else {
             *self.activity.lock().unwrap_or_else(|e| e.into_inner()) = Activity::default();
         }
+        *self
+            .overlay_bottom
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = overlay_bottom;
     }
 }

@@ -5,9 +5,12 @@ pub(crate) fn in_tail(last: Option<u64>, now: u64) -> bool {
 }
 
 // Reserve the coordinate line and, when enabled, the doll even while it is idle.
-pub(crate) fn chat_top(height: i32, coordinates: bool, doll: bool) -> i32 {
+pub(crate) fn chat_top(height: i32, coordinates: bool, doll: bool, overlay_bottom: i32) -> i32 {
     let reserved = 4 + if coordinates { 14 } else { 0 } + if doll { 42 } else { 0 };
-    reserved.min(height.saturating_sub(1)).max(0)
+    reserved
+        .max(overlay_bottom)
+        .min(height.saturating_sub(1))
+        .max(0)
 }
 
 #[cfg(test)]
@@ -24,10 +27,11 @@ mod tests {
 
     #[test]
     fn chat_stays_on_screen_and_reserves_the_overlay() {
-        assert_eq!(chat_top(240, true, true), 60);
-        assert_eq!(chat_top(240, true, false), 18);
-        assert_eq!(chat_top(240, false, false), 4);
-        assert_eq!(chat_top(20, true, true), 19);
-        assert_eq!(chat_top(0, true, true), 0);
+        assert_eq!(chat_top(240, true, true, 0), 60);
+        assert_eq!(chat_top(240, true, false, 0), 18);
+        assert_eq!(chat_top(240, false, false, 0), 4);
+        assert_eq!(chat_top(240, true, false, 42), 42);
+        assert_eq!(chat_top(20, true, true, 40), 19);
+        assert_eq!(chat_top(0, true, true, 0), 0);
     }
 }
