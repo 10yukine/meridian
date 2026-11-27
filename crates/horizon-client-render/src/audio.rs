@@ -1994,13 +1994,15 @@ impl Audio {
             log::warn!("Horizon audio: could not suspend output stream: {error}");
         }
     }
-    /// Resumes the OS audio output stream when returning to the foreground.
-    pub fn resume_output(&self) {
+    /// Resumes the OS audio output stream when returning to the foreground, reopening it if
+    /// Android (Oboe/AAudio) disconnected the paused stream while backgrounded.
+    pub fn resume_output(&mut self) {
         #[cfg(feature = "audio")]
         if let Some(stream) = &self._stream
             && let Err(error) = stream.play()
         {
-            log::warn!("Horizon audio: could not resume output stream: {error}");
+            log::warn!("Horizon audio: could not resume output stream ({error}); reopening");
+            let _ = self.reopen_output(false);
         }
     }
     /// `SoundManager.stop()`: every sound.
