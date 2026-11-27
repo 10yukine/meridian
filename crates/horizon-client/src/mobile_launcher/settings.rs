@@ -6,7 +6,7 @@ use super::widgets::{
     draw_scrollbar, draw_segmented, draw_skin_3d, draw_switch, draw_turntable_glow, format_size,
     palette, profile_stats_line, truncate_to_fit, wrap_lines,
 };
-use super::{ButtonId, MobileLauncher, SettingsTab};
+use super::{ButtonId, MobileLauncher, PendingOpenPrompt, SettingsTab};
 use crate::launcher_backend::{
     Account, CapeState, ImportKind, Language, LanguageDownload, Profile, SKIN_SLOTS, Setup,
     SkinUpload,
@@ -1306,6 +1306,107 @@ impl MobileLauncher {
             btn_h,
             Tone::Primary,
             &trf("Free Up {size}", &[("size", &size)]),
+        );
+    }
+
+    /// Confirmation modal when a file is opened with or shared to Meridian from Android Files/Downloads.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_pending_open_confirm(
+        &self,
+        ui: &mut Canvas<'_, '_>,
+        hits: &mut Vec<HitRect>,
+        x: f32,
+        y: f32,
+        w: f32,
+        avail_h: f32,
+        open: &PendingOpenPrompt,
+        profile_name: &str,
+    ) {
+        let kind_label = match open.kind {
+            ImportKind::World => tr("World"),
+            ImportKind::ResourcePack => tr("Resource Pack"),
+            ImportKind::ShaderPack => tr("Shader Pack"),
+            ImportKind::Mod => tr("Mod"),
+            ImportKind::TouchLayout => tr("Touch Layout"),
+        };
+        let compact_v = avail_h < 280.0;
+        let card_h = (if compact_v { 196.0_f32 } else { 224.0 }).min(avail_h);
+        let cy_top = y + ((avail_h - card_h) * 0.5).max(0.0).round();
+        draw_plate(ui, x, cy_top, w, card_h, palette::border());
+        let inner_x = x + 24.0;
+        let inner_w = w - 48.0;
+        let btn_h = if compact_v { 40.0 } else { 46.0 };
+        let btn_y = cy_top + card_h - btn_h - if compact_v { 10.0 } else { 16.0 };
+        if let Some(p) = ui.paint() {
+            let mut cy = cy_top + if compact_v { 12.0 } else { 20.0 };
+            let title = format!("{} {}?", tr("Import"), kind_label);
+            let fit_title = truncate_to_fit(
+                p,
+                Face::SemiBold,
+                if compact_v { 19.0 } else { 22.0 },
+                &title,
+                inner_w,
+            );
+            p.text_line(
+                Face::SemiBold,
+                if compact_v { 19.0 } else { 22.0 },
+                if compact_v { 26.0 } else { 32.0 },
+                inner_x,
+                cy,
+                palette::text(),
+                &fit_title,
+            );
+            cy += if compact_v { 30.0 } else { 40.0 };
+            let body = if open.detail.is_empty() {
+                format!(
+                    "Import '{}' into profile '{}'?",
+                    open.display_name, profile_name
+                )
+            } else {
+                format!(
+                    "Import '{}' ({}) into profile '{}'?",
+                    open.display_name, open.detail, profile_name
+                )
+            };
+            let lines = ((btn_y - 8.0 - cy) / 20.0).floor().max(0.0) as usize;
+            for (i, line) in wrap_lines(p, Face::Regular, ui_theme::sizes().ui, &body, inner_w)
+                .into_iter()
+                .take(lines)
+                .enumerate()
+            {
+                p.text_line(
+                    Face::Regular,
+                    ui_theme::sizes().ui,
+                    20.0,
+                    inner_x,
+                    cy + i as f32 * 20.0,
+                    palette::body(),
+                    &line,
+                );
+            }
+        }
+        let half_w = (inner_w - 12.0) * 0.5;
+        draw_button(
+            ui,
+            hits,
+            ButtonId::CancelPendingOpen,
+            inner_x,
+            btn_y,
+            half_w,
+            btn_h,
+            Tone::Secondary,
+            tr("Cancel"),
+        );
+        draw_button(
+            ui,
+            hits,
+            ButtonId::ConfirmPendingOpen,
+            inner_x + half_w + 12.0,
+            btn_y,
+            half_w,
+            btn_h,
+            Tone::Primary,
+            tr("Import"),
         );
     }
 

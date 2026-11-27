@@ -39,6 +39,7 @@ import android.view.DisplayCutout;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
+import android.widget.Toast;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -68,6 +69,8 @@ public class MeridianActivity extends NativeActivity {
     /** The largest skin the launcher takes (meridian-launcher's skins::MAX_PNG); one byte more
      *  is copied, so a bigger file reads as too big rather than as a cut-off PNG. */
     private static final int MAX_SKIN = 1024 * 1024;
+    private static final long MAX_PENDING_OPEN = 512L * 1024 * 1024;
+    private static final String PENDING_OPEN = "pending-open.bin";
     private volatile String pendingImportDest;
     private volatile long pendingImportMaxBytes;
 
@@ -90,6 +93,117 @@ public class MeridianActivity extends NativeActivity {
                 return view.onApplyWindowInsets(insets);
             });
         }
+        handleIncomingIntent(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleIncomingIntent(intent);
+    }
+
+    @SuppressWarnings("deprecation")
+    private void handleIncomingIntent(Intent intent) {
+        if (intent == null) {
+            return;
+        }
+        String action = intent.getAction();
+        Uri uri = null;
+        if (Intent.ACTION_VIEW.equals(action)) {
+            uri = intent.getData();
+        } else if (Intent.ACTION_SEND.equals(action)) {
+            uri = Build.VERSION.SDK_INT >= 33
+                    ? intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri.class)
+                    : intent.getParcelableExtra(Intent.EXTRA_STREAM);
+            if (uri == null && intent.getClipData() != null && intent.getClipData().getItemCount() > 0) {
+                uri = intent.getClipData().getItemAt(0).getUri();
+            }
+        }
+        if (uri == null) {
+            return;
+        }
+        intent.setAction(null);
+        intent.setData(null);
+        final boolean gameRunning = new File(getFilesDir(), "launch-running").exists();
+        copyUriToFiles(uri, PENDING_OPEN, MAX_PENDING_OPEN, false, name -> {
+            if (gameRunning) {
+                runOnUiThread(() -> Toast.makeText(
+                        this,
+                        "Staged '" + name + "' — return to the Meridian launcher to confirm import",
+                        Toast.LENGTH_LONG).show());
+            }
+        });
+    }
+
+    private interface StagedCallback {
+        void onStaged(String displayName);
+    }
+
+    private void copyUriToFiles(
+            final Uri uri,
+            final String dest,
+            final long maxBytes,
+            final boolean writeCancelMarker,
+            final StagedCallback onDone) {
+        new Thread(() -> {
+            String displayName = uri.getLastPathSegment();
+            if (displayName == null || displayName.isEmpty()) {
+                displayName = dest;
+            }
+            try (Cursor cursor = getContentResolver().query(
+                    uri, new String[] {OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+                if (cursor != null && cursor.moveToFirst()) {
+                    String name = cursor.getString(0);
+                    if (name != null && !name.isEmpty()) {
+                        displayName = name;
+                    }
+                }
+            } catch (Exception e) {
+                Log.w("Meridian", "Could not query display name", e);
+            }
+            File target = new File(getFilesDir(), dest);
+            File part = new File(getFilesDir(), dest + ".part");
+            File nameFile = new File(getFilesDir(), dest + ".name");
+            try (InputStream in = getContentResolver().openInputStream(uri);
+                 OutputStream out = new FileOutputStream(part)) {
+                if (in == null) {
+                    part.delete();
+                    if (writeCancelMarker) {
+                        new File(getFilesDir(), dest + ".cancelled").createNewFile();
+                    }
+                    return;
+                }
+                byte[] buffer = new byte[64 * 1024];
+                long total = 0;
+                for (int n; total <= maxBytes && (n = in.read(buffer)) > 0; total += n) {
+                    int chunk = (int) Math.min(n, maxBytes + 1 - total);
+                    out.write(buffer, 0, chunk);
+                }
+            } catch (Exception e) {
+                Log.w("Meridian", "Could not copy chosen import", e);
+                part.delete();
+                if (writeCancelMarker) {
+                    try {
+                        new File(getFilesDir(), dest + ".cancelled").createNewFile();
+                    } catch (Exception ignored) {
+                    }
+                }
+                return;
+            }
+            try (OutputStream out = new FileOutputStream(nameFile)) {
+                out.write(displayName.getBytes(StandardCharsets.UTF_8));
+            } catch (Exception e) {
+                Log.w("Meridian", "Could not write import display name", e);
+            }
+            if (!part.renameTo(target)) {
+                part.delete();
+                return;
+            }
+            if (onDone != null) {
+                onDone.onStaged(displayName);
+            }
+        }, "import-copy").start();
     }
 
     /** Active link DNS servers, for _minecraft._tcp SRV resolution (Android lacks /etc/resolv.conf). */
@@ -540,54 +654,7 @@ public class MeridianActivity extends NativeActivity {
                 }, "import-cancel").start();
                 return;
             }
-            final Uri uri = data.getData();
-            new Thread(() -> {
-                String displayName = dest;
-                try (Cursor cursor = getContentResolver().query(
-                        uri, new String[] {OpenableColumns.DISPLAY_NAME}, null, null, null)) {
-                    if (cursor != null && cursor.moveToFirst()) {
-                        String name = cursor.getString(0);
-                        if (name != null && !name.isEmpty()) {
-                            displayName = name;
-                        }
-                    }
-                } catch (Exception e) {
-                    Log.w("Meridian", "Could not query display name", e);
-                }
-                File target = new File(getFilesDir(), dest);
-                File part = new File(getFilesDir(), dest + ".part");
-                File nameFile = new File(getFilesDir(), dest + ".name");
-                try (InputStream in = getContentResolver().openInputStream(uri);
-                     OutputStream out = new FileOutputStream(part)) {
-                    if (in == null) {
-                        part.delete();
-                        new File(getFilesDir(), dest + ".cancelled").createNewFile();
-                        return;
-                    }
-                    byte[] buffer = new byte[64 * 1024];
-                    long total = 0;
-                    for (int n; total <= maxBytes && (n = in.read(buffer)) > 0; total += n) {
-                        int chunk = (int) Math.min(n, maxBytes + 1 - total);
-                        out.write(buffer, 0, chunk);
-                    }
-                } catch (Exception e) {
-                    Log.w("Meridian", "Could not copy chosen import", e);
-                    part.delete();
-                    try {
-                        new File(getFilesDir(), dest + ".cancelled").createNewFile();
-                    } catch (Exception ignored) {
-                    }
-                    return;
-                }
-                try (OutputStream out = new FileOutputStream(nameFile)) {
-                    out.write(displayName.getBytes(StandardCharsets.UTF_8));
-                } catch (Exception e) {
-                    Log.w("Meridian", "Could not write import display name", e);
-                }
-                if (!part.renameTo(target)) {
-                    part.delete();
-                }
-            }, "import-copy").start();
+            copyUriToFiles(data.getData(), dest, maxBytes, true, null);
             return;
         }
         if (request != PICK_SKIN || result != RESULT_OK || data == null || data.getData() == null) {

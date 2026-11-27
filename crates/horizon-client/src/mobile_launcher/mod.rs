@@ -96,6 +96,14 @@ const ANIMATIONS_KEY: &str = "launcherAnimations";
 /// How far sideways (dp) a finger on a Mods list moves before the list turns its page.
 const SWIPE: f32 = 40.0;
 
+/// Details shown in the incoming intent confirmation modal before importing into the active profile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingOpenPrompt {
+    pub kind: ImportKind,
+    pub display_name: String,
+    pub detail: String,
+}
+
 /// Action requested by clicking on [`MobileLauncher`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -110,9 +118,13 @@ pub enum Action {
     /// Export redacted diagnostics (game log, crash reports, platform exits) and open the share
     /// sheet ([`MobileLauncher::diagnostics_saved`] takes the outcome).
     ExportDiagnostics,
-    /// Open Android's file picker to import a world, resource pack, shader pack or Pojav layout
+    /// Open Android's file picker to import a world, resource pack, shader pack, mod or Pojav layout
     /// into the selected profile ([`MobileLauncher::file_transfer_finished`] takes the outcome).
     ImportFile(ImportKind),
+    /// User confirmed importing the staged file opened via an Android `VIEW`/`SEND` intent.
+    ConfirmPendingOpen,
+    /// User cancelled importing the staged file opened via an Android `VIEW`/`SEND` intent.
+    CancelPendingOpen,
     /// Zip `world` from the selected profile's `saves/` and open the share sheet
     /// ([`MobileLauncher::file_transfer_finished`] takes the outcome).
     ExportWorld(String),
@@ -277,6 +289,8 @@ enum ButtonId {
     SelectSettingsTab(SettingsTab),
     ToggleGameOption(u8),
     ImportFile(ImportKind),
+    ConfirmPendingOpen,
+    CancelPendingOpen,
     CycleExportWorld,
     ExportWorld,
 }
@@ -288,6 +302,7 @@ enum ClosedDialog {
     Language,
     Remove { name: String, worlds: usize },
     Health,
+    PendingOpen(PendingOpenPrompt),
 }
 
 /// Interactive Meridian launcher backed by [`Backend`].
@@ -394,6 +409,7 @@ pub struct MobileLauncher {
     // Modals: the profile to delete, its id and name.
     confirm_remove_profile: Option<(String, String)>,
     confirm_free_space: bool,
+    pending_open: Option<PendingOpenPrompt>,
     /// What Settings' "Free up space" did: the bytes freed, or why not.
     freed: Option<Result<u64, String>>,
     /// The Mods tab being renamed in place: its id and the name typed so far (empty: the old
@@ -549,6 +565,7 @@ impl MobileLauncher {
             mods_error: None,
             confirm_remove_profile: None,
             confirm_free_space: false,
+            pending_open: None,
             freed: None,
             profile_rename: None,
             skin_pick: None,
@@ -728,6 +745,21 @@ impl MobileLauncher {
         if let Some(result) = result {
             self.file_status = Some(result);
         }
+    }
+
+    /// Presents a confirmation dialog for an incoming file opened via Android `VIEW`/`SEND`.
+    pub fn set_pending_open(&mut self, prompt: PendingOpenPrompt) {
+        self.pending_open = Some(prompt);
+    }
+
+    /// Clears any active incoming-file confirmation dialog.
+    pub fn clear_pending_open(&mut self) {
+        self.pending_open = None;
+    }
+
+    /// Whether the incoming-file confirmation dialog is currently displayed.
+    pub fn has_pending_open(&self) -> bool {
+        self.pending_open.is_some()
     }
 
     /// Whether the launcher needs the prepared pack's font sheets (Unifont / pixel bitmap):
@@ -1959,6 +1991,18 @@ impl MobileLauncher {
                     return Some(Action::ImportFile(kind));
                 }
             }
+            ButtonId::ConfirmPendingOpen => {
+                self.pending_open = None;
+                if !self.file_busy {
+                    self.file_busy = true;
+                    self.file_status = None;
+                    return Some(Action::ConfirmPendingOpen);
+                }
+            }
+            ButtonId::CancelPendingOpen => {
+                self.pending_open = None;
+                return Some(Action::CancelPendingOpen);
+            }
             ButtonId::CycleExportWorld => {
                 let worlds = self
                     .backend
@@ -2194,6 +2238,7 @@ impl MobileLauncher {
         let popup = self.confirm_free_space
             || self.confirm_remove_profile.is_some()
             || self.language_popup_open
+            || self.pending_open.is_some()
             || install_active
             || self.health_modal_open
             || self.updates_open
@@ -2371,6 +2416,24 @@ impl MobileLauncher {
                 self.draw_remove_confirm(
                     ui, &mut hits, pop_x, pop_y, pop_w, pop_h, name, worlds, col_danger,
                 );
+            } else if let Some(ref open) = self.pending_open {
+                *self.last_dialog.borrow_mut() = Some(ClosedDialog::PendingOpen(open.clone()));
+                let selected_id = self.backend.selected_profile();
+                let profile_name = profiles
+                    .iter()
+                    .find(|p| p.id == selected_id)
+                    .or_else(|| profiles.first())
+                    .map_or("Default", |p| p.name.as_str());
+                self.draw_pending_open_confirm(
+                    ui,
+                    &mut hits,
+                    pop_x,
+                    pop_y,
+                    pop_w,
+                    pop_h,
+                    open,
+                    profile_name,
+                );
             } else if self.cape_modal_open {
                 *self.last_dialog.borrow_mut() = None;
                 self.draw_cape_picker(ui, &mut hits, pop_x, pop_y, pop_w, pop_h);
@@ -2533,6 +2596,24 @@ impl MobileLauncher {
                         col_success,
                         col_danger,
                     ),
+                    ClosedDialog::PendingOpen(ref open) => {
+                        let selected_id = self.backend.selected_profile();
+                        let profile_name = profiles
+                            .iter()
+                            .find(|p| p.id == selected_id)
+                            .or_else(|| profiles.first())
+                            .map_or("Default", |p| p.name.as_str());
+                        self.draw_pending_open_confirm(
+                            ui,
+                            &mut inert,
+                            pop_x,
+                            pop_y,
+                            pop_w,
+                            pop_h,
+                            open,
+                            profile_name,
+                        );
+                    }
                 }
                 self.scroll_max.set(saved_scroll);
                 let scale = 0.96 + 0.04 * out;

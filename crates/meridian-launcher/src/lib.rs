@@ -213,12 +213,14 @@ pub struct GameOptions {
     pub auto_jump: bool,
 }
 
-/// What kind of file the launcher asks Android's file picker (SAF) to import into the active profile.
+/// What kind of file the launcher imports into the active profile (via Android's picker or
+/// an incoming `VIEW`/`SEND` intent).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImportKind {
     World,
     ResourcePack,
     ShaderPack,
+    Mod,
     TouchLayout,
 }
 

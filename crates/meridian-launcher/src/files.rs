@@ -11,6 +11,16 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 pub const MAX_UNPACKED_BYTES: u64 = 512 * 1024 * 1024;
 /// Maximum size for imported pack ZIPs (512 MiB).
 pub const MAX_PACK_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum size for an imported touch layout JSON file (2 MiB).
+pub const MAX_TOUCH_LAYOUT_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Classification result for an incoming staged file (`VIEW` / `SEND` intent).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedFile {
+    pub kind: crate::ImportKind,
+    pub display_name: String,
+    pub detail: String,
+}
 
 fn slugify(name: &str, fallback: &str) -> String {
     let mut slug = String::new();
@@ -424,6 +434,173 @@ pub fn export_world(
     Ok(dest)
 }
 
+/// Parses and validates a `.hmod` manifest inside an archive, rejecting native-only mods.
+fn read_importable_mod_manifest(path: &Path) -> Result<horizon_mod_package::Manifest, String> {
+    let file = File::open(path).map_err(|e| format!("Could not open mod archive: {e}"))?;
+    let mut archive = ZipArchive::new(BufReader::new(file))
+        .map_err(|e| format!("Invalid mod archive: {e}"))?;
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| format!("Could not read ZIP entry: {e}"))?;
+        let name = entry
+            .name()
+            .map_err(|e| format!("Invalid ZIP entry name: {e}"))?;
+        validate_zip_path(&name)?;
+    }
+    let bytes = horizon_mod_package::Package::entry(
+        path,
+        horizon_mod_package::manifest::MANIFEST,
+        horizon_mod_package::manifest::MAX_MANIFEST,
+    )
+    .map_err(|e| format!("Could not read mod manifest: {e}"))?
+    .ok_or_else(|| "Archive is missing horizon-mod.toml.".to_owned())?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| "horizon-mod.toml is not valid UTF-8.".to_owned())?;
+    let manifest = horizon_mod_package::Manifest::parse(&text)
+        .map_err(|e| format!("Invalid horizon-mod.toml: {e}"))?;
+    if !crate::launch::valid_mod_id(&manifest.id) {
+        return Err(format!("Unsupported mod id {:?} in horizon-mod.toml.", manifest.id));
+    }
+    if manifest.native.is_some() {
+        return Err(
+            "Native-code mods cannot be imported directly on Android (they require a custom build with the game)."
+                .to_owned(),
+        );
+    }
+    Ok(manifest)
+}
+
+/// Validates a staged `.hmod` archive and installs it into `<profile_home>/horizon-mods/<id>.hmod`,
+/// enabling it in `horizon-mods.txt`.
+pub fn import_mod(hmod_path: &Path, profile_home: &Path) -> Result<String, String> {
+    let meta = fs::metadata(hmod_path).map_err(|e| format!("Could not read mod file: {e}"))?;
+    if meta.len() > MAX_PACK_BYTES {
+        return Err("Mod file is larger than 512 MiB.".into());
+    }
+    let manifest = read_importable_mod_manifest(hmod_path)?;
+    let dir = profile_home.join(horizon_mod_package::mod_list::DIR);
+    fs::create_dir_all(&dir).map_err(|e| format!("Could not create horizon-mods folder: {e}"))?;
+    let dest = dir.join(format!("{}.hmod", manifest.id));
+    copy_zip_atomically(hmod_path, &dest)?;
+    let mut list = horizon_mod_package::mod_list::ModList::load(profile_home);
+    list.disabled.remove(&manifest.id);
+    list.enabled.insert(manifest.id.clone());
+    list.save(profile_home);
+    Ok(if manifest.name.is_empty() {
+        manifest.id
+    } else {
+        manifest.name
+    })
+}
+
+/// Inspects a staged incoming file (`VIEW`/`SEND` intent) and determines whether it is a valid
+/// Meridian world, resource pack, shader pack, `.hmod` mod, or Pojav/Amethyst touch layout JSON.
+pub fn classify_staged_file(path: &Path, display_name: &str) -> Result<StagedFile, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("Could not read staged file: {e}"))?;
+    if meta.len() > MAX_PACK_BYTES {
+        return Err("File is larger than 512 MiB.".into());
+    }
+    let lower = display_name.trim().to_ascii_lowercase();
+    if lower.ends_with(".mcpack") || lower.ends_with(".mcworld") || lower.ends_with(".mcaddon") {
+        return Err(
+            "Bedrock Edition packs (.mcpack/.mcworld/.mcaddon) are not compatible with Horizon/Java Edition."
+                .into(),
+        );
+    }
+    if lower.ends_with(".json") {
+        if meta.len() > MAX_TOUCH_LAYOUT_BYTES {
+            return Err("Touch layout JSON is larger than 2 MiB.".into());
+        }
+        let bytes = fs::read(path).map_err(|e| format!("Could not read JSON file: {e}"))?;
+        let val: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("Invalid JSON touch layout: {e}"))?;
+        if !val.is_object() {
+            return Err("Touch layout JSON must be an object.".into());
+        }
+        return Ok(StagedFile {
+            kind: crate::ImportKind::TouchLayout,
+            display_name: display_name.to_owned(),
+            detail: "Touch controls layout".to_owned(),
+        });
+    }
+
+    let file = File::open(path).map_err(|e| format!("Could not open staged file: {e}"))?;
+    let mut archive = ZipArchive::new(BufReader::new(file))
+        .map_err(|e| format!("Unsupported file (not a valid ZIP/archive): {e}"))?;
+
+    let mut has_manifest = false;
+    let mut has_world = false;
+    let mut has_shader = false;
+    let mut has_resource_pack = false;
+
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| format!("Could not read ZIP entry: {e}"))?;
+        let name = entry
+            .name()
+            .map_err(|e| format!("Invalid ZIP entry name: {e}"))?;
+        let parts = validate_zip_path(&name)?;
+        if parts.is_empty() {
+            continue;
+        }
+        if !entry.is_dir() && parts.len() == 1 && parts[0] == horizon_mod_package::manifest::MANIFEST
+        {
+            has_manifest = true;
+        }
+        if !entry.is_dir() && parts.len() <= 2 && parts.last().map(String::as_str) == Some("level.dat")
+        {
+            has_world = true;
+        }
+        if parts.first().map(String::as_str) == Some("shaders")
+            || parts.get(1).map(String::as_str) == Some("shaders")
+            || (parts.len() == 1 && parts[0] == "horizon-shader.toml")
+            || (parts.len() == 2 && parts[1] == "horizon-shader.toml")
+        {
+            has_shader = true;
+        }
+        if !entry.is_dir() && parts.len() == 1 && parts[0] == "pack.mcmeta" {
+            has_resource_pack = true;
+        }
+    }
+    drop(archive);
+
+    if has_manifest {
+        let manifest = read_importable_mod_manifest(path)?;
+        return Ok(StagedFile {
+            kind: crate::ImportKind::Mod,
+            display_name: display_name.to_owned(),
+            detail: format!("{} {}", manifest.name, manifest.version).trim().to_owned(),
+        });
+    }
+    if has_world {
+        return Ok(StagedFile {
+            kind: crate::ImportKind::World,
+            display_name: display_name.to_owned(),
+            detail: String::new(),
+        });
+    }
+    if has_shader {
+        return Ok(StagedFile {
+            kind: crate::ImportKind::ShaderPack,
+            display_name: display_name.to_owned(),
+            detail: String::new(),
+        });
+    }
+    if has_resource_pack {
+        return Ok(StagedFile {
+            kind: crate::ImportKind::ResourcePack,
+            display_name: display_name.to_owned(),
+            detail: String::new(),
+        });
+    }
+    Err(
+        "Unsupported archive: expected a Horizon mod (.hmod), world, resource pack, shader pack, or touch layout."
+            .into(),
+    )
+}
+
 /// Lists valid world folder names under `<profile_home>/saves/`, newest modified first.
 pub fn list_worlds(profile_home: &Path) -> Vec<String> {
     let saves = profile_home.join("saves");
@@ -555,6 +732,90 @@ mod tests {
         make_zip(&horizon_sp, &[("horizon-shader.toml", b"name = 'x'")]);
         let hsp_name = import_shader_pack(&horizon_sp, &root, "Horizon Shader.zip").unwrap();
         assert_eq!(hsp_name, "horizon-shader.zip");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    const SAMPLE_WASM_MOD: &str = r#"
+id = "demo_mod"
+name = "Demo Mod"
+version = "1.2.3"
+api = "0.2"
+capabilities = ["registries"]
+"#;
+
+    const SAMPLE_NATIVE_MOD: &str = r#"
+id = "native_mod"
+name = "Native Mod"
+version = "1.0.0"
+api = "0.2"
+capabilities = ["registries"]
+
+[native]
+game = "1.21.4"
+horizon = "0123456789abcdef0123456789abcdef01234567"
+mixins = "0123456789abcdef0123456789abcdef01234567"
+"#;
+
+    #[test]
+    fn classifies_staged_files_and_imports_mod() {
+        let root = scratch();
+
+        let hmod = root.join("demo.hmod");
+        make_zip(&hmod, &[("horizon-mod.toml", SAMPLE_WASM_MOD.as_bytes())]);
+        let staged_mod = classify_staged_file(&hmod, "Demo.hmod").unwrap();
+        assert_eq!(staged_mod.kind, crate::ImportKind::Mod);
+        assert_eq!(staged_mod.detail, "Demo Mod 1.2.3");
+
+        let profile = root.join("profile");
+        let imported = import_mod(&hmod, &profile).unwrap();
+        assert_eq!(imported, "Demo Mod");
+        assert!(profile.join("horizon-mods/demo_mod.hmod").is_file());
+        let list = horizon_mod_package::mod_list::ModList::load(&profile);
+        assert!(list.enabled.contains("demo_mod"));
+
+        let native_hmod = root.join("native.hmod");
+        make_zip(&native_hmod, &[("horizon-mod.toml", SAMPLE_NATIVE_MOD.as_bytes())]);
+        assert!(classify_staged_file(&native_hmod, "Native.hmod").is_err());
+
+        let world = root.join("world.zip");
+        make_zip(&world, &[("MyWorld/level.dat", b"nbt")]);
+        assert_eq!(
+            classify_staged_file(&world, "world.zip").unwrap().kind,
+            crate::ImportKind::World
+        );
+
+        let rp = root.join("rp.zip");
+        make_zip(&rp, &[("pack.mcmeta", b"{}")]);
+        assert_eq!(
+            classify_staged_file(&rp, "rp.zip").unwrap().kind,
+            crate::ImportKind::ResourcePack
+        );
+
+        let sp = root.join("sp.zip");
+        make_zip(&sp, &[("shaders/main.fsh", b"")]);
+        assert_eq!(
+            classify_staged_file(&sp, "sp.zip").unwrap().kind,
+            crate::ImportKind::ShaderPack
+        );
+
+        let layout = root.join("controls.json");
+        fs::write(&layout, br#"{"version":8}"#).unwrap();
+        assert_eq!(
+            classify_staged_file(&layout, "controls.json").unwrap().kind,
+            crate::ImportKind::TouchLayout
+        );
+
+        assert!(classify_staged_file(&rp, "Addon.mcpack").is_err());
+        assert!(classify_staged_file(&world, "World.mcworld").is_err());
+
+        let slip = root.join("slip.zip");
+        make_zip(&slip, &[("../bad.txt", b"x"), ("pack.mcmeta", b"{}")]);
+        assert!(classify_staged_file(&slip, "slip.zip").is_err());
+
+        let unknown = root.join("unknown.zip");
+        make_zip(&unknown, &[("notes.txt", b"hello")]);
+        assert!(classify_staged_file(&unknown, "unknown.zip").is_err());
 
         fs::remove_dir_all(root).unwrap();
     }

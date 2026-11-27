@@ -518,6 +518,11 @@ lifecycle and surface/audio suspension fixes from Starling `v0.9.0` (MIT, commit
 `cbd3d03bf5`, `03857eb52c`, `781c052f47`, `ff17a30b8d`) and Vasysik's Horizon Android
 (`f5cf0231bc`, MIT, for `first_present_mode` and `loading_frame_due`).
 
+`packaging/android/AndroidManifest.xml` (`VIEW`/`SEND` `.hmod` and `.zip` intent filters)
+and `packaging/android/java/io/github/u10yukine/meridian/MeridianActivity.java` (incoming
+intent file staging) adapt the file-opening flow from Starling `v0.9.0` (`AndroidManifest.xml`
+and `LauncherActivity.java`, MIT).
+
 ## PCG3D hash
 
 `hash3` in `crates/horizon-client-render/src/hdr.wgsl`, the noise HDR10 output's dither is made from, is the

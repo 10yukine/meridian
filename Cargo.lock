@@ -3652,6 +3652,7 @@ dependencies = [
  "horizon-game",
  "horizon-guest-stack",
  "horizon-mod-wasm",
+ "horizon-protocol",
  "jni 0.21.1",
  "winit",
  "zip",

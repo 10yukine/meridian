@@ -11,7 +11,7 @@ use horizon_client::launcher_backend::{
     launch::{self, Launch},
     profile_dir,
 };
-use horizon_client::mobile_launcher::{Action, MobileLauncher, SafeInsets};
+use horizon_client::mobile_launcher::{Action, MobileLauncher, PendingOpenPrompt, SafeInsets};
 use horizon_client::ui_theme::Ui;
 use horizon_client_render::android_runtime;
 use horizon_client_render::gamepad::{Button, PadState};
@@ -108,6 +108,10 @@ struct Host {
     diagnostics_export:
         Option<std::thread::JoinHandle<std::result::Result<std::path::PathBuf, String>>>,
     pending_import: Option<PendingImport>,
+    pending_open_probe: Option<
+        std::thread::JoinHandle<std::result::Result<(files::StagedFile, std::path::PathBuf), String>>,
+    >,
+    staged_open: Option<(files::StagedFile, std::path::PathBuf)>,
     file_transfer: Option<FileTransferJob>,
     play_requested_at: Option<Instant>,
     started: Instant,
@@ -173,6 +177,8 @@ pub fn run(root: &std::path::Path) -> Result<bool> {
         mod_warmed_profile: None,
         diagnostics_export: None,
         pending_import: None,
+        pending_open_probe: None,
+        staged_open: None,
         file_transfer: None,
         play_requested_at: None,
         started,
@@ -348,6 +354,8 @@ impl Host {
                 }
             }
             Some(Action::ImportFile(kind)) => self.start_import(kind),
+            Some(Action::ConfirmPendingOpen) => self.confirm_pending_open(),
+            Some(Action::CancelPendingOpen) => self.cancel_pending_open(),
             Some(Action::ExportWorld(world)) => self.start_world_export(world),
             Some(Action::Quit) => event_loop.exit(),
             None => {}
@@ -582,7 +590,8 @@ impl Host {
             ImportKind::World | ImportKind::ResourcePack | ImportKind::ShaderPack => {
                 ("application/zip", files::MAX_PACK_BYTES)
             }
-            ImportKind::TouchLayout => ("*/*", 2 * 1024 * 1024),
+            ImportKind::Mod => ("*/*", files::MAX_PACK_BYTES),
+            ImportKind::TouchLayout => ("*/*", files::MAX_TOUCH_LAYOUT_BYTES),
         };
         if android_runtime::pick_import(mime, DEST, max_bytes) {
             let profile_dir = profile_dir(&self.root, &self.screen.backend().selected_profile());
@@ -624,6 +633,83 @@ impl Host {
         }
     }
 
+    fn remove_pending_open_files(&self) {
+        let _ = std::fs::remove_file(self.root.join("pending-open.bin"));
+        let _ = std::fs::remove_file(self.root.join("pending-open.name"));
+    }
+
+    fn spawn_import_job(
+        &mut self,
+        kind: ImportKind,
+        src: std::path::PathBuf,
+        name_path: std::path::PathBuf,
+        profile_dir: std::path::PathBuf,
+        display_name: String,
+    ) {
+        let job = std::thread::Builder::new()
+            .name("Meridian file import".into())
+            .spawn(move || {
+                let res = match kind {
+                    ImportKind::World => files::import_world(&src, &profile_dir, &display_name)
+                        .map(|folder| format!("Imported world: {folder}")),
+                    ImportKind::ResourcePack => {
+                        files::import_resource_pack(&src, &profile_dir, &display_name)
+                            .map(|name| format!("Imported resource pack: {name}"))
+                    }
+                    ImportKind::ShaderPack => {
+                        files::import_shader_pack(&src, &profile_dir, &display_name)
+                            .map(|name| format!("Imported shader pack: {name}"))
+                    }
+                    ImportKind::Mod => files::import_mod(&src, &profile_dir)
+                        .map(|name| format!("Imported mod: {name}")),
+                    ImportKind::TouchLayout => horizon_client_render::touch::pojav::import_file(
+                        &src,
+                        &profile_dir,
+                        &display_name,
+                    ),
+                };
+                let _ = std::fs::remove_file(&src);
+                let _ = std::fs::remove_file(&name_path);
+                res
+            });
+        match job {
+            Ok(job) => {
+                self.file_transfer = Some(FileTransferJob {
+                    kind: FileTransferKind::Import,
+                    job,
+                });
+            }
+            Err(error) => {
+                self.screen.file_transfer_finished(Some(Err(format!(
+                    "Could not start import: {error}"
+                ))));
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn confirm_pending_open(&mut self) {
+        let Some((staged, bin_path)) = self.staged_open.take() else {
+            self.screen.file_transfer_finished(None);
+            return;
+        };
+        let profile_dir = profile_dir(&self.root, &self.screen.backend().selected_profile());
+        let name_path = self.root.join("pending-open.name");
+        self.spawn_import_job(
+            staged.kind,
+            bin_path,
+            name_path,
+            profile_dir,
+            staged.display_name,
+        );
+    }
+
+    fn cancel_pending_open(&mut self) {
+        self.staged_open = None;
+        self.remove_pending_open_files();
+        self.dirty = true;
+    }
+
     fn poll_file_transfer(&mut self) {
         if let Some(pending) = &self.pending_import {
             let cancelled = self.root.join(format!("{}.cancelled", pending.dest));
@@ -643,52 +729,67 @@ impl Host {
                     .map(|s| s.trim().to_owned())
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "import".to_owned());
-                let job = std::thread::Builder::new()
-                    .name("Meridian file import".into())
-                    .spawn(move || {
-                        let res = match pending.kind {
-                            ImportKind::World => {
-                                files::import_world(&picked, &pending.profile_dir, &display_name)
-                                    .map(|folder| format!("Imported world: {folder}"))
-                            }
-                            ImportKind::ResourcePack => files::import_resource_pack(
-                                &picked,
-                                &pending.profile_dir,
-                                &display_name,
-                            )
-                            .map(|name| format!("Imported resource pack: {name}")),
-                            ImportKind::ShaderPack => files::import_shader_pack(
-                                &picked,
-                                &pending.profile_dir,
-                                &display_name,
-                            )
-                            .map(|name| format!("Imported shader pack: {name}")),
-                            ImportKind::TouchLayout => {
-                                horizon_client_render::touch::pojav::import_file(
-                                    &picked,
-                                    &pending.profile_dir,
-                                    &display_name,
-                                )
-                            }
-                        };
-                        let _ = std::fs::remove_file(&picked);
-                        let _ = std::fs::remove_file(&name_path);
-                        res
+                self.spawn_import_job(
+                    pending.kind,
+                    picked,
+                    name_path,
+                    pending.profile_dir,
+                    display_name,
+                );
+            }
+        }
+        if self
+            .pending_open_probe
+            .as_ref()
+            .is_some_and(|job| job.is_finished())
+            && let Some(job) = self.pending_open_probe.take()
+        {
+            match job
+                .join()
+                .unwrap_or_else(|_| Err("Could not inspect incoming file.".into()))
+            {
+                Ok((staged, bin_path)) => {
+                    self.screen.set_pending_open(PendingOpenPrompt {
+                        kind: staged.kind,
+                        display_name: staged.display_name.clone(),
+                        detail: staged.detail.clone(),
                     });
-                match job {
-                    Ok(job) => {
-                        self.file_transfer = Some(FileTransferJob {
-                            kind: FileTransferKind::Import,
-                            job,
-                        });
-                    }
+                    self.staged_open = Some((staged, bin_path));
+                }
+                Err(error) => {
+                    self.remove_pending_open_files();
+                    self.screen.file_transfer_finished(Some(Err(error)));
+                }
+            }
+            self.dirty = true;
+        } else if self.pending_import.is_none()
+            && self.file_transfer.is_none()
+            && self.pending_open_probe.is_none()
+            && self.staged_open.is_none()
+            && !self.screen.has_pending_open()
+        {
+            let bin = self.root.join("pending-open.bin");
+            if bin.is_file() {
+                let name_path = self.root.join("pending-open.name");
+                match std::thread::Builder::new()
+                    .name("Meridian stage probe".into())
+                    .spawn(move || {
+                        let display_name = std::fs::read_to_string(&name_path)
+                            .ok()
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "incoming.zip".to_owned());
+                        files::classify_staged_file(&bin, &display_name).map(|s| (s, bin))
+                    }) {
+                    Ok(job) => self.pending_open_probe = Some(job),
                     Err(error) => {
+                        self.remove_pending_open_files();
                         self.screen.file_transfer_finished(Some(Err(format!(
-                            "Could not start import: {error}"
+                            "Could not inspect incoming file: {error}"
                         ))));
+                        self.dirty = true;
                     }
                 }
-                self.dirty = true;
             }
         }
         if !self
