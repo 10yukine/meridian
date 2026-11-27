@@ -4,8 +4,35 @@
 //! host and port; status requests keep the original address.
 use crate::{Error, Result};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::sync::OnceLock;
 
 mod dns;
+
+static NAME_SERVERS: OnceLock<fn() -> Vec<SocketAddr>> = OnceLock::new();
+
+/// Supplies DNS server addresses dynamically for SRV lookups on platforms without `/etc/resolv.conf`
+/// (Android). Kept as a live callback so network/VPN switches take effect immediately.
+pub fn set_name_servers(source: fn() -> Vec<SocketAddr>) {
+    let _ = NAME_SERVERS.set(source);
+}
+
+/// Parses an Android `InetAddress.getHostAddress()` string into a port-53 DNS server address.
+/// Strips `%iface` zone suffixes and skips link-local IPv6 addresses whose scope ID would be lost.
+pub fn parse_dns_host(raw: &str) -> Option<SocketAddr> {
+    let trimmed = raw.trim();
+    let (host, has_scope) = match trimmed.split_once('%') {
+        Some((head, _)) => (head, true),
+        None => (trimmed, false),
+    };
+    let ip: IpAddr = host.parse().ok()?;
+    if has_scope
+        && let IpAddr::V6(v6) = ip
+        && (v6.segments()[0] & 0xffc0) == 0xfe80
+    {
+        return None;
+    }
+    Some(SocketAddr::new(ip, 53))
+}
 
 #[derive(Debug)]
 pub(crate) struct Resolved {
@@ -62,7 +89,10 @@ pub fn server_redirect(host: &str, port: u16) -> (String, u16) {
 }
 
 fn srv_redirect(name: &str) -> Option<(String, u16)> {
-    dns::query_srv(name, &dns::system_name_servers(), dns::SERVER_TIMEOUT)
+    let servers = NAME_SERVERS
+        .get()
+        .map_or_else(dns::system_name_servers, |source| source());
+    dns::query_srv(name, &servers, dns::SERVER_TIMEOUT)
 }
 
 #[cfg(test)]
@@ -192,5 +222,28 @@ mod tests {
         .unwrap();
         let (accepted, _) = listener.accept().unwrap();
         drop((connection, accepted));
+    }
+
+    #[test]
+    fn parse_dns_host_handles_v4_v6_and_scoped_link_local() {
+        assert_eq!(
+            parse_dns_host("1.1.1.1"),
+            Some("1.1.1.1:53".parse().unwrap())
+        );
+        assert_eq!(
+            parse_dns_host("2606:4700:4700::1111"),
+            Some("[2606:4700:4700::1111]:53".parse().unwrap())
+        );
+        assert_eq!(parse_dns_host("fe80::1%wlan0"), None);
+        assert_eq!(parse_dns_host("not-an-ip"), None);
+    }
+
+    #[test]
+    fn custom_name_servers_callback_is_queried_live() {
+        fn empty_dns() -> Vec<SocketAddr> {
+            Vec::new()
+        }
+        set_name_servers(empty_dns);
+        assert_eq!(srv_redirect("_minecraft._tcp.example.invalid."), None);
     }
 }

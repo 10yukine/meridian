@@ -5,6 +5,8 @@
     android:versionName="0.1.0-dev">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Active link DNS servers for _minecraft._tcp SRV lookup (MeridianActivity.dnsServers). -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Wi-Fi drops incoming multicast unless a lock is held: LAN worlds announce themselves
          that way (MeridianActivity.multicast). -->
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />

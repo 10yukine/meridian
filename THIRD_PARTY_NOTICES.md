@@ -477,9 +477,9 @@ from its Android exit-history report (`diagnostics/exit_reports.rs`).
 
 `packaging/android/java/io/github/u10yukine/meridian/MeridianActivity.java` and
 `crates/meridian-android/src/activity.rs` adapt the pointer capture, link opening, restart,
-vibration and gyroscope of
+vibration, active DNS server lookup (`dnsServers` / `horizon_protocol::set_name_servers`) and gyroscope of
 Starling's `packaging/android/java/io/github/juanluci/starling/StarlingActivity.java` and its
-`with_activity`, `gyroscope`, `take_gyro` and `vibrate` (`crates/horizon-client/src/android.rs`), and
+`with_activity`, `dns_servers`, `gyroscope`, `take_gyro` and `vibrate` (`crates/horizon-client/src/android.rs`), and
 `packaging/android/java/io/github/u10yukine/meridian/RestartActivity.java` adapts the restart in
 Starling's `LauncherActivity.java`, at
 [5432370d5736](https://github.com/starling-client/starling/tree/5432370d573642041585c69b40fb045b27133488).

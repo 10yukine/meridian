@@ -203,3 +203,32 @@ pub(crate) fn take_gyro() -> Option<[f32; 3]> {
 pub(crate) fn restart() {
     with_activity(|env, activity| env.call_method(activity, "restart", "()V", &[]).map(drop));
 }
+
+/// `MeridianActivity.dnsServers`: active link DNS servers for `_minecraft._tcp` SRV resolution.
+pub(crate) fn dns_servers() -> Vec<std::net::SocketAddr> {
+    with_activity(|env, activity| {
+        env.with_local_frame(32, |env| {
+            let array = env
+                .call_method(activity, "dnsServers", "()[Ljava/lang/String;", &[])?
+                .l()?;
+            if array.is_null() {
+                return Ok(Vec::new());
+            }
+            let array = jni::objects::JObjectArray::from(array);
+            let len = env.get_array_length(&array)?;
+            let mut out = Vec::with_capacity(len.max(0) as usize);
+            for idx in 0..len {
+                let item = env.get_object_array_element(&array, idx)?;
+                if item.is_null() {
+                    continue;
+                }
+                let text: String = env.get_string(&JString::from(item))?.into();
+                if let Some(addr) = horizon_protocol::parse_dns_host(&text) {
+                    out.push(addr);
+                }
+            }
+            Ok(out)
+        })
+    })
+    .unwrap_or_default()
+}

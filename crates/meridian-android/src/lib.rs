@@ -257,6 +257,7 @@ fn android_main(app: AndroidApp) {
     horizon_client_render::android_runtime::set_tick(activity::tick);
     horizon_client_render::android_runtime::set_multicast(activity::multicast);
     horizon_client_render::android_runtime::set_gyroscope(activity::gyroscope, activity::take_gyro);
+    horizon_protocol::set_name_servers(activity::dns_servers);
     horizon_client_render::android_runtime::set_mod_compiler(
         horizon_mod_wasm::installed_needs_compile,
         horizon_mod_wasm::precompile_installed,

@@ -19,6 +19,9 @@ import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
+import android.net.ConnectivityManager;
+import android.net.LinkProperties;
+import android.net.Network;
 import android.net.Uri;
 import android.net.wifi.WifiManager;
 import android.os.Build;
@@ -41,7 +44,10 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * The game runs in libmeridian.so (NativeActivity); this only does what the NDK cannot: hides the
@@ -84,6 +90,37 @@ public class MeridianActivity extends NativeActivity {
                 return view.onApplyWindowInsets(insets);
             });
         }
+    }
+
+    /** Active link DNS servers, for _minecraft._tcp SRV resolution (Android lacks /etc/resolv.conf). */
+    public String[] dnsServers() {
+        ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm == null) {
+            return new String[0];
+        }
+        Network active = cm.getActiveNetwork();
+        if (active == null) {
+            return new String[0];
+        }
+        LinkProperties link = cm.getLinkProperties(active);
+        if (link == null) {
+            return new String[0];
+        }
+        List<InetAddress> addrs = link.getDnsServers();
+        if (addrs == null || addrs.isEmpty()) {
+            return new String[0];
+        }
+        ArrayList<String> out = new ArrayList<>(addrs.size());
+        for (InetAddress addr : addrs) {
+            if (addr == null) {
+                continue;
+            }
+            String host = addr.getHostAddress();
+            if (host != null && !host.isEmpty()) {
+                out.add(host);
+            }
+        }
+        return out.toArray(new String[0]);
     }
 
     /** The display cutout's (a notch's or a camera hole's) insets in window pixels, as left, top,
