@@ -20,6 +20,9 @@ pub(super) mod palette {
     pub fn card() -> u32 {
         color::hex(0x121215, 244)
     }
+    pub fn card_solid() -> u32 {
+        color::hex(0x121215, 255)
+    }
     pub fn surface() -> u32 {
         color::hex(0x19191c, 255)
     }
@@ -112,12 +115,46 @@ impl<'a> Canvas<'_, 'a> {
 
 pub(super) fn draw_backdrop(p: &mut Ui, w: f32, h: f32) {
     p.rounded(0.0, 0.0, w, h, 0.0, palette::bg_outer());
+    let span = w.max(h);
+    let glows = [
+        (
+            w * 0.14,
+            -h * 0.08,
+            span * 0.56,
+            palette::accent_fill(),
+            0.014_f32,
+            0.004_f32,
+        ),
+        (
+            w * 0.88,
+            h * 1.08,
+            span * 0.48,
+            palette::accent(),
+            0.012_f32,
+            0.002_f32,
+        ),
+    ];
+    for (cx, cy, radius, col, base_alpha, delta_alpha) in glows {
+        for step in 0..8 {
+            let t = step as f32 / 7.0;
+            let r = radius * (1.0 - 0.78 * t);
+            let alpha = base_alpha + delta_alpha * t;
+            p.rounded(
+                cx - r,
+                cy - r,
+                r * 2.0,
+                r * 2.0,
+                r,
+                color::with_alpha(col, alpha),
+            );
+        }
+    }
 }
 
 pub(super) fn draw_plate(ui: &mut Canvas<'_, '_>, x: f32, y: f32, w: f32, h: f32, border_col: u32) {
     if let Some(p) = ui.paint() {
-        p.rounded(x, y, w, h, 14.0, palette::card());
-        p.border(x, y, w, h, 14.0, border_col);
+        p.rounded(x, y, w, h, 16.0, palette::card_solid());
+        p.border(x, y, w, h, 16.0, border_col);
     }
 }
 
@@ -1020,10 +1057,12 @@ pub(super) fn skin_quads(
     quads
 }
 
-/// Soft ambient radial glow behind the 3D skin turntable, drawn as 4 unclipped concentric discs.
+/// Soft ambient radial glow behind the 3D skin turntable, drawn as 12 smoothly stepped concentric discs.
 pub(super) fn draw_turntable_glow(p: &mut Ui, cx: f32, cy: f32, radius: f32) {
-    for (factor, alpha) in [(1.0_f32, 0.03_f32), (0.76, 0.05), (0.54, 0.07), (0.34, 0.09)] {
-        let r = radius * factor;
+    for step in 0..12 {
+        let t = step as f32 / 11.0;
+        let r = radius * (1.0 - 0.82 * t);
+        let alpha = 0.012 + 0.008 * t;
         p.rounded(
             cx - r,
             cy - r,
@@ -1091,6 +1130,54 @@ pub(super) fn draw_icon_trash(p: &mut Ui, cx: f32, cy: f32, size: f32, col: u32)
         "M9 7v-3a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v3",
     ];
     tabler(p, cx, cy, size, &paths, col);
+}
+
+/// Tabler's `check`.
+pub(super) fn draw_icon_check(p: &mut Ui, cx: f32, cy: f32, sz: f32, col: u32) {
+    icon_path(
+        p,
+        cx,
+        cy,
+        sz,
+        col,
+        &[[3.75, 9.0], [7.5, 12.75], [15.0, 5.25]],
+        false,
+    );
+}
+
+pub(super) fn draw_icon_trash_button(
+    ui: &mut Canvas<'_, '_>,
+    hits: &mut Vec<HitRect>,
+    id: ButtonId,
+    x: f32,
+    y: f32,
+    sz: f32,
+) {
+    let hit = HitRect {
+        id,
+        x,
+        y,
+        w: sz,
+        h: sz,
+    };
+    if let Some(p) = ui.paint() {
+        let hovered = hit.contains(p.cursor);
+        let danger = color::hex(menu_style::get().settings.danger, 255);
+        let (fill, border, ink) = if hovered {
+            (danger, danger, palette::text())
+        } else {
+            (
+                color::with_alpha(danger, 0.12),
+                color::with_alpha(danger, 0.55),
+                danger,
+            )
+        };
+        let radius = 8.0;
+        p.rounded(x, y, sz, sz, radius, fill);
+        p.border(x, y, sz, sz, radius, border);
+        draw_icon_trash(p, x + sz * 0.5, y + sz * 0.5, (sz * 0.50).min(15.0), ink);
+    }
+    hits.push(hit);
 }
 
 /// The shown modded profile's tab: one cell with its name, then its pencil (rename) and bin
@@ -1197,8 +1284,8 @@ pub(super) fn draw_button(
                 palette::text(),
             ),
             (Tone::Banner, false) => (
-                color::with_alpha(palette::accent(), 0.22),
-                Some(palette::accent_star()),
+                color::with_alpha(palette::accent(), 0.18),
+                Some(color::with_alpha(palette::accent_star(), 0.70)),
                 palette::text(),
             ),
             (Tone::Banner, true) => (
@@ -1206,23 +1293,24 @@ pub(super) fn draw_button(
                 Some(palette::text()),
                 palette::text(),
             ),
-            // One step lighter than the surface rows it sits on, with an edge that shows.
-            (Tone::Secondary, false) => (
-                palette::surface_hover(),
-                Some(color::with_alpha(palette::text(), 0.18)),
-                palette::body(),
-            ),
+            (Tone::Secondary, false) => {
+                (palette::surface(), Some(palette::border()), palette::body())
+            }
             (Tone::Secondary, true) => (
                 palette::surface_hover(),
-                Some(palette::accent_star()),
+                Some(color::with_alpha(palette::accent_star(), 0.50)),
                 palette::text(),
             ),
             (Tone::Ghost, false) => (0x0000_0000, None, palette::muted()),
             (Tone::Ghost, true) => (palette::surface(), Some(palette::border()), palette::text()),
-            (Tone::Danger, false) => (color::with_alpha(danger, 0.14), Some(danger), danger),
+            (Tone::Danger, false) => (
+                color::with_alpha(danger, 0.12),
+                Some(color::with_alpha(danger, 0.55)),
+                danger,
+            ),
             (Tone::Danger, true) => (danger, Some(danger), palette::text()),
         };
-        let radius = 10.0;
+        let radius = if h <= 30.0 { 8.0 } else { 10.0 };
         if plate >> 24 != 0 {
             p.rounded(x, y, w, h, radius, plate);
         }
@@ -1239,6 +1327,95 @@ pub(super) fn draw_button(
     hits.push(hit);
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_segmented(
+    ui: &mut Canvas<'_, '_>,
+    hits: &mut Vec<HitRect>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    items: &[(Option<ButtonId>, &str)],
+    active_idx: usize,
+) {
+    let count = items.len().max(1);
+    let slice_w = w / count as f32;
+    if let Some(p) = ui.paint() {
+        let outer_r = (h * 0.38).clamp(9.0, 13.0);
+        let inner_r = (outer_r - 3.0).max(6.0);
+        p.rounded(x, y, w, h, outer_r, palette::surface());
+        p.border(x, y, w, h, outer_r, palette::border());
+
+        let inner_w = (w - 6.0).max(1.0);
+        let seg_w = inner_w / count as f32;
+        if active_idx < items.len() {
+            let px = x + 3.0 + active_idx as f32 * seg_w;
+            let py = y + 3.0;
+            let ph = (h - 6.0).max(1.0);
+            p.rounded(
+                px,
+                py,
+                seg_w,
+                ph,
+                inner_r,
+                color::with_alpha(palette::accent(), 0.20),
+            );
+            p.border(
+                px,
+                py,
+                seg_w,
+                ph,
+                inner_r,
+                color::with_alpha(palette::accent_star(), 0.68),
+            );
+        }
+
+        let ui_size = ui_theme::sizes().ui;
+        for (i, &(id, label)) in items.iter().enumerate() {
+            let px = x + 3.0 + i as f32 * seg_w;
+            let hx = x + i as f32 * slice_w;
+            let hw = if i + 1 == count { x + w - hx } else { slice_w };
+            let active = i == active_idx;
+            let hovered = id.is_some_and(|id| {
+                HitRect {
+                    id,
+                    x: hx,
+                    y,
+                    w: hw,
+                    h,
+                }
+                .contains(p.cursor)
+            });
+            let (face, ink) = if active {
+                (Face::SemiBold, palette::text())
+            } else if hovered {
+                (Face::Medium, palette::body())
+            } else {
+                (Face::Medium, palette::muted())
+            };
+            let room = (seg_w - 8.0).max(12.0);
+            let size = p.fit(face, ui_size, label, room);
+            let fit = truncate_to_fit(p, face, size, label, room);
+            let tw = p.measure(face, size, &fit);
+            let lx = px + ((seg_w - tw) * 0.5).round();
+            p.text_line(face, size, h, lx, y, ink, &fit);
+        }
+    }
+    for (i, &(id, _)) in items.iter().enumerate() {
+        if let Some(id) = id {
+            let hx = x + i as f32 * slice_w;
+            let hw = if i + 1 == count { x + w - hx } else { slice_w };
+            hits.push(HitRect {
+                id,
+                x: hx,
+                y,
+                w: hw,
+                h,
+            });
+        }
+    }
+}
+
 /// Two choices side by side (`right` chosen when true); each half with an id in `ids` takes taps.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_switch(
@@ -1252,60 +1429,16 @@ pub(super) fn draw_switch(
     labels: [&str; 2],
     right: bool,
 ) {
-    let half = (w * 0.5).round();
-    if let Some(p) = ui.paint() {
-        p.rounded(x, y, w, h, 10.0, palette::surface());
-        p.border(x, y, w, h, 10.0, palette::border());
-        let (chosen_x, chosen_w) = if right {
-            (x + half, w - half)
-        } else {
-            (x, half)
-        };
-        let chosen = color::with_alpha(palette::accent(), 0.26);
-        p.rounded(
-            chosen_x + 3.0,
-            y + 3.0,
-            chosen_w - 6.0,
-            h - 6.0,
-            7.0,
-            chosen,
-        );
-        let ui_size = ui_theme::sizes().ui;
-        for (i, label) in labels.into_iter().enumerate() {
-            let (hx, hw) = if i == 0 {
-                (x, half)
-            } else {
-                (x + half, w - half)
-            };
-            let ink = if (i == 1) == right {
-                palette::text()
-            } else {
-                palette::muted()
-            };
-            let room = (hw - 10.0).max(16.0);
-            let size = p.fit(Face::Medium, ui_size, label, room);
-            let fit = truncate_to_fit(p, Face::Medium, size, label, room);
-            let tw = p.measure(Face::Medium, size, &fit);
-            let lx = hx + ((hw - tw) * 0.5).round();
-            p.text_line(Face::Medium, size, h, lx, y, ink, &fit);
-        }
-    }
-    for (i, id) in ids.into_iter().enumerate() {
-        if let Some(id) = id {
-            let (hx, hw) = if i == 0 {
-                (x, half)
-            } else {
-                (x + half, w - half)
-            };
-            hits.push(HitRect {
-                id,
-                x: hx,
-                y,
-                w: hw,
-                h,
-            });
-        }
-    }
+    draw_segmented(
+        ui,
+        hits,
+        x,
+        y,
+        w,
+        h,
+        &[(ids[0], labels[0]), (ids[1], labels[1])],
+        usize::from(right),
+    );
 }
 
 /// Material 3 pill toggle switch with sliding circular thumb.
@@ -1325,26 +1458,39 @@ pub(super) fn draw_m3_switch(
         let hovered = hit.contains(p.cursor);
         let radius = h * 0.5;
         let (track_fill, track_border) = match (enabled, hovered) {
-            (true, false) => (palette::accent_fill(), palette::accent_star()),
+            (true, false) => (
+                palette::accent_fill(),
+                color::with_alpha(palette::accent_star(), 0.70),
+            ),
             (true, true) => (palette::accent_fill_hover(), palette::accent_star()),
             (false, false) => (palette::surface(), palette::border()),
             (false, true) => (
                 palette::surface_hover(),
-                color::with_alpha(palette::accent_star(), 0.55),
+                color::with_alpha(palette::accent_star(), 0.50),
             ),
         };
         p.rounded(x, y, w, h, radius, track_fill);
         p.border(x, y, w, h, radius, track_border);
 
-        let (d, thumb_col) = if enabled {
-            ((h - 6.0).max(10.0), palette::text())
+        let d = (h - 6.0).max(12.0);
+        let thumb_col = if enabled {
+            palette::text()
         } else {
-            ((h - 8.0).max(8.0), palette::muted())
+            palette::muted()
         };
         let pad = (h - d) * 0.5;
         let tx = if enabled { x + w - pad - d } else { x + pad };
         let ty = y + pad;
         p.rounded(tx, ty, d, d, d * 0.5, thumb_col);
+        if enabled {
+            draw_icon_check(
+                p,
+                tx + d * 0.5,
+                ty + d * 0.5,
+                (d * 0.56).max(9.0),
+                palette::accent_fill(),
+            );
+        }
     }
     hits.push(hit);
 }
@@ -1402,8 +1548,8 @@ pub(super) fn draw_play_button(
 }
 
 /// A top bar item: its icon and label side by side, or the icon alone below 72 dp. The selected
-/// one gets a pill plate and subtle glow, one piece (its vertex range is returned) that slides
-/// between items; icons and labels recolour at once.
+/// one gets a crisp pill plate, one piece (its vertex range is returned) that slides between items;
+/// icons and labels recolour at once.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_nav_item(
     ui: &mut Canvas<'_, '_>,
@@ -1421,13 +1567,11 @@ pub(super) fn draw_nav_item(
     let mut piece = None;
     if let Some(p) = ui.paint() {
         let hovered = hit.contains(p.cursor);
-        let r = (h * 0.5).min(14.0);
+        let r = 10.0;
         if active {
             let start = p.batch.vertices.len();
-            let glow = color::with_alpha(palette::accent(), 0.12);
-            p.rounded(x - 2.0, y - 2.0, w + 4.0, h + 4.0, r + 2.0, glow);
-            p.rounded(x, y, w, h, r, color::with_alpha(palette::accent(), 0.22));
-            let edge = color::with_alpha(palette::accent_star(), 0.78);
+            p.rounded(x, y, w, h, r, color::with_alpha(palette::accent(), 0.20));
+            let edge = color::with_alpha(palette::accent_star(), 0.68);
             p.border(x, y, w, h, r, edge);
             piece = Some(start..p.batch.vertices.len());
         } else if hovered {
@@ -1443,16 +1587,17 @@ pub(super) fn draw_nav_item(
         let icon_col = if active { palette::accent_star() } else { ink };
         let icon_sz = (h * 0.46).clamp(13.0, 15.0);
         let (lbl_sz, gap) = (12.0, 6.0);
+        let face = if active { Face::SemiBold } else { Face::Medium };
         let label = if w >= 72.0 {
             let room = (w - 16.0 - icon_sz - gap).max(0.0);
-            truncate_to_fit(p, Face::Medium, lbl_sz, label, room)
+            truncate_to_fit(p, face, lbl_sz, label, room)
         } else {
             String::new()
         };
         let lw = if label.is_empty() {
             0.0
         } else {
-            p.measure(Face::Medium, lbl_sz, &label) + gap
+            p.measure(face, lbl_sz, &label) + gap
         };
         let start_x = x + ((w - icon_sz - lw) * 0.5).round();
         let (icon_cx, icon_cy) = (start_x + icon_sz * 0.5, y + h * 0.5);
@@ -1463,19 +1608,45 @@ pub(super) fn draw_nav_item(
             RailIcon::Settings => draw_icon_settings(p, icon_cx, icon_cy, icon_sz, icon_col),
         }
         if !label.is_empty() {
-            p.text_line(
-                Face::Medium,
-                lbl_sz,
-                h,
-                start_x + icon_sz + gap,
-                y,
-                ink,
-                &label,
-            );
+            p.text_line(face, lbl_sz, h, start_x + icon_sz + gap, y, ink, &label);
         }
     }
     hits.push(hit);
     piece
+}
+
+pub(super) fn draw_scrollbar(
+    p: &mut Ui,
+    x: f32,
+    y: f32,
+    h: f32,
+    visible: usize,
+    total: usize,
+    offset: usize,
+) {
+    if total <= visible || visible == 0 || h < 24.0 {
+        return;
+    }
+    p.rounded(
+        x,
+        y,
+        4.0,
+        h,
+        2.0,
+        color::with_alpha(palette::border_subtle(), 0.55),
+    );
+    let thumb_h = (visible as f32 / total as f32 * h).clamp(20.0, h);
+    let max_off = total - visible;
+    let frac = (offset.min(max_off) as f32 / max_off as f32).clamp(0.0, 1.0);
+    let thumb_y = y + (h - thumb_h) * frac;
+    p.rounded(
+        x,
+        thumb_y,
+        4.0,
+        thumb_h,
+        2.0,
+        color::with_alpha(palette::accent(), 0.36),
+    );
 }
 
 pub(super) fn count_label(n: usize, singular: &str, plural: &str) -> String {

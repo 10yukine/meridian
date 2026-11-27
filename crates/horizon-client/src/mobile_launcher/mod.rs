@@ -1984,7 +1984,6 @@ impl MobileLauncher {
         let main_y = y0 + top_h + v_margin;
         let main_w = (safe_w - pad * 2.0).max(280.0);
         let main_h = (dock_y - main_y - v_margin).max(0.0);
-        let modal_w = main_w.min(if wide_w { 720.0 } else { 600.0 });
 
         let top_hits = if self.profile_popup_open || popup {
             &mut bg_hits
@@ -2034,11 +2033,16 @@ impl MobileLauncher {
 
         let (was_dialog, dialog_since) = motion::changed(&self.dialog_motion, popup);
         let entered = was_onboarding && !onboarding;
-        let pop_w = modal_w.min(safe_w - 32.0);
-        let pop_x = x0 + ((safe_w - pop_w) * 0.5).round();
         let (pop_y, pop_h) = (y0, y1 - y0);
         let (dialog_cx, dialog_cy) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
         if popup {
+            let target_pop_w = if install_active || self.health_modal_open {
+                500.0
+            } else {
+                460.0
+            };
+            let pop_w = main_w.min(target_pop_w).min(safe_w - 24.0);
+            let pop_x = x0 + ((safe_w - pop_w) * 0.5).round();
             // A question zooms in (0.96 to 1, opaque a third of the way) while the dim eases in.
             let shown = self.motion.ease(dialog_since, 0.0, 0.24);
             // Everything drawn so far blurs (the host turns the blur on for a frame that marks
@@ -2194,6 +2198,13 @@ impl MobileLauncher {
                 let saved_scroll = self.scroll_max.get();
                 let card_start = motion::mark(ui);
                 let mut inert = Vec::new();
+                let target_pop_w = if matches!(closed, ClosedDialog::Health) {
+                    500.0
+                } else {
+                    460.0
+                };
+                let pop_w = main_w.min(target_pop_w).min(safe_w - 24.0);
+                let pop_x = x0 + ((safe_w - pop_w) * 0.5).round();
                 match closed {
                     ClosedDialog::FreeSpace { bytes } => self.draw_free_space_confirm(
                         ui, &mut inert, pop_x, pop_y, pop_w, pop_h, bytes,
@@ -2462,7 +2473,7 @@ impl MobileLauncher {
             Setup::Ready => ("MC 26.3".to_owned(), col_success, false),
             Setup::Needed => ("MC 26.3".to_owned(), palette::muted(), false),
         };
-        let chip_h = (top_h - 16.0).clamp(22.0, 28.0);
+        let chip_h = (top_h - 16.0).clamp(22.0, 26.0);
         let chip_y = y0 + ((top_h - chip_h) * 0.5).round();
         let chip_text_w = ui.ro().measure(Face::Medium, ui_theme::small(), &chip_label);
         let chip_w = (10.0 + 6.0 + 6.0 + chip_text_w + 10.0).ceil();
@@ -2479,7 +2490,7 @@ impl MobileLauncher {
             let fill = if hovered {
                 palette::surface_hover()
             } else {
-                palette::surface()
+                palette::card_solid()
             };
             let bdr = if hovered {
                 palette::accent_star()
@@ -2520,33 +2531,26 @@ impl MobileLauncher {
         }
 
         // Centered outer segmented nav capsule.
-        let pill_h = (top_h - 6.0).clamp(28.0, 38.0);
+        let pill_h = (top_h - 10.0).clamp(26.0, 32.0);
         let pill_y = y0 + ((top_h - pill_h) * 0.5).round();
         let nav_h = pill_h - 6.0;
         let nav_y = pill_y + 3.0;
-        let gap = 4.0;
+        let gap = 2.0;
         let nav_min_x = left + logo + 10.0;
         let nav_max_x = chip_x - 10.0;
         let avail_nav = (nav_max_x - nav_min_x).max(0.0);
         let item_w = ((avail_nav - 6.0 - 3.0 * gap) * 0.25)
             .floor()
-            .clamp(54.0, 104.0);
+            .clamp(54.0, 88.0);
         let nav_w = 4.0 * item_w + 3.0 * gap + 6.0;
         let pill_x = ((x0 + x1 - nav_w) * 0.5)
             .round()
             .clamp(nav_min_x, (nav_max_x - nav_w).max(nav_min_x));
         let nav_x = pill_x + 3.0;
         if let Some(p) = ui.paint() {
-            let cap_r = (pill_h * 0.5).min(18.0);
+            let cap_r = 13.0_f32.min(pill_h * 0.5);
             p.rounded(pill_x, pill_y, nav_w, pill_h, cap_r, palette::surface());
-            p.border(
-                pill_x,
-                pill_y,
-                nav_w,
-                pill_h,
-                cap_r,
-                palette::border_subtle(),
-            );
+            p.border(pill_x, pill_y, nav_w, pill_h, cap_r, palette::border());
         }
 
         // Home, Profiles, Skins, Settings.

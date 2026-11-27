@@ -1,8 +1,9 @@
 //! Mod Manager: profile name tabs, per-mod ON/OFF + Remove controls, and Horizon registry browser.
 
 use super::widgets::{
-    Canvas, HitRect, Tone, draw_button, draw_icon_box, draw_input_box, draw_m3_switch,
-    draw_tab_with_tools, format_size, palette, truncate_to_fit, wrap_lines,
+    Canvas, HitRect, Tone, draw_button, draw_icon_box, draw_icon_check, draw_icon_trash_button,
+    draw_input_box, draw_m3_switch, draw_tab_with_tools, format_size, palette, truncate_to_fit,
+    wrap_lines,
 };
 use super::{ButtonId, MobileLauncher};
 use crate::launcher_backend::{ModSearch, Profile, ProfileMod, VANILLA, i18n::tr};
@@ -37,15 +38,12 @@ impl MobileLauncher {
         } else {
             4.0
         };
-        let top_btn_h = if ultra_v {
-            26.0
-        } else if compact_v {
-            32.0
-        } else {
-            36.0
-        };
+        let top_btn_h = if ultra_v { 26.0 } else { 30.0 };
 
-        let new_w = if compact_v { 116.0 } else { 128.0 };
+        let new_lbl = tr("+ New Profile");
+        let new_w = (ui.ro().measure(Face::Medium, ui_theme::sizes().ui, new_lbl) + 24.0)
+            .max(124.0)
+            .min(iw * 0.45);
         draw_button(
             ui,
             hits,
@@ -55,7 +53,7 @@ impl MobileLauncher {
             new_w,
             top_btn_h,
             Tone::Secondary,
-            tr("New Profile"),
+            new_lbl,
         );
 
         let pid = self.effective_mods_profile_id(profiles);
@@ -206,7 +204,7 @@ impl MobileLauncher {
                 if prof.id == pid {
                     Tone::Banner
                 } else {
-                    Tone::Ghost
+                    Tone::Secondary
                 },
                 label,
             );
@@ -344,12 +342,12 @@ impl MobileLauncher {
         let pw = w;
         let mut py = y;
         if let Some(p) = ui.paint() {
-            let title = tr("Mods in Profile");
-            let fit_title = truncate_to_fit(p, Face::SemiBold, 15.0, title, pw);
+            let title = tr("Profile Mods");
+            let fit_title = truncate_to_fit(p, Face::SemiBold, 13.5, title, pw);
             p.text_line(
                 Face::SemiBold,
-                15.0,
-                22.0,
+                13.5,
+                20.0,
                 px,
                 py,
                 palette::text(),
@@ -363,13 +361,13 @@ impl MobileLauncher {
                 } else {
                     format!("{enabled}/{}", mods.len())
                 };
-                let tw = p.measure(Face::SemiBold, 15.0, &fit_title);
-                let sw = p.measure(Face::Regular, 11.5, &summary);
+                let tw = p.measure(Face::SemiBold, 13.5, &fit_title);
+                let sw = p.measure(Face::Mono, 11.0, &summary);
                 if tw + 10.0 + sw <= pw {
                     p.text_line(
-                        Face::Regular,
-                        11.5,
-                        22.0,
+                        Face::Mono,
+                        11.0,
+                        20.0,
                         px + pw - sw,
                         py,
                         palette::muted(),
@@ -378,7 +376,7 @@ impl MobileLauncher {
                 }
             }
         }
-        py += 24.0;
+        py += 22.0;
 
         if mods.is_empty() {
             if let Some(p) = ui.paint() {
@@ -430,7 +428,7 @@ impl MobileLauncher {
             return;
         }
 
-        let row_h: f32 = if compact_v { 44.0 } else { 48.0 };
+        let row_h: f32 = if compact_v { 44.0 } else { 46.0 };
         let bottom_limit = y + h - 8.0;
         let total_space = (bottom_limit - py).max(0.0);
         if total_space < row_h {
@@ -443,7 +441,7 @@ impl MobileLauncher {
         let start = page * per_page;
         let end = (start + per_page).min(mods.len());
 
-        let rem_w = 78.0;
+        let trash_sz = 28.0;
         let switch_w = 44.0;
         let switch_h = 24.0;
         for (i, pm) in mods.iter().enumerate().skip(start).take(end - start) {
@@ -455,14 +453,15 @@ impl MobileLauncher {
             if let Some(p) = ui.paint() {
                 p.rounded(px, py + row_h - 1.0, pw, 1.0, 0.0, palette::border_subtle());
                 // A built-in or local mod has no Remove: its file can't be fetched from the registry.
-                let max_nw = (pw - if fixed { 0.0 } else { rem_w + 8.0 } - switch_w - 24.0).max(46.0);
+                let max_nw =
+                    (pw - if fixed { 0.0 } else { trash_sz + 8.0 } - switch_w - 24.0).max(46.0);
                 let fit_n = truncate_to_fit(p, Face::Medium, 14.0, &pm.info.name, max_nw);
                 p.text_line(
                     Face::Medium,
                     14.0,
                     20.0,
                     px + 10.0,
-                    py + if compact_v { 4.0 } else { 7.0 },
+                    py + if compact_v { 4.0 } else { 6.0 },
                     palette::text(),
                     &fit_n,
                 );
@@ -479,29 +478,24 @@ impl MobileLauncher {
                     11.0,
                     16.0,
                     px + 10.0,
-                    py + if compact_v { 24.0 } else { 30.0 },
+                    py + if compact_v { 24.0 } else { 28.0 },
                     palette::muted(),
                     &fit_m,
                 );
             }
-            let bh = 32.0;
-            let by = py + ((row_h - bh) * 0.5).round();
             let switch_y = py + ((row_h - switch_h) * 0.5).round();
             let switch_right = if fixed {
                 px + pw - 6.0
             } else {
-                draw_button(
+                draw_icon_trash_button(
                     ui,
                     hits,
                     ButtonId::RemoveProfileMod(i),
-                    px + pw - 6.0 - rem_w,
-                    by,
-                    rem_w,
-                    bh,
-                    Tone::Danger,
-                    tr("Remove"),
+                    px + pw - 6.0 - trash_sz,
+                    py + ((row_h - trash_sz) * 0.5).round(),
+                    trash_sz,
                 );
-                px + pw - 14.0 - rem_w
+                px + pw - 14.0 - trash_sz
             };
             let switch_x = switch_right - switch_w;
             draw_m3_switch(
@@ -554,17 +548,17 @@ impl MobileLauncher {
         let px = x;
         let pw = w;
         let ultra_pane = h < 84.0;
-        let mut py = y + if ultra_pane { 6.0 } else { 8.0 };
+        let mut py = y;
 
         let search = self.backend.mod_search();
         if !ultra_pane {
             if let Some(p) = ui.paint() {
                 let title = tr("Horizon Registry");
-                let fit_title = truncate_to_fit(p, Face::SemiBold, 15.0, title, pw);
+                let fit_title = truncate_to_fit(p, Face::SemiBold, 13.5, title, pw);
                 p.text_line(
                     Face::SemiBold,
-                    15.0,
-                    22.0,
+                    13.5,
+                    20.0,
                     px,
                     py,
                     palette::text(),
@@ -572,13 +566,13 @@ impl MobileLauncher {
                 );
                 if let ModSearch::Done(results) = &search {
                     let count = format!("({})", results.len());
-                    let tw = p.measure(Face::SemiBold, 15.0, &fit_title);
-                    let cw = p.measure(Face::Regular, 12.0, &count);
+                    let tw = p.measure(Face::SemiBold, 13.5, &fit_title);
+                    let cw = p.measure(Face::Mono, 11.0, &count);
                     if tw + 6.0 + cw <= pw {
                         p.text_line(
-                            Face::Regular,
-                            12.0,
-                            22.0,
+                            Face::Mono,
+                            11.0,
+                            20.0,
                             px + tw + 6.0,
                             py,
                             palette::muted(),
@@ -590,13 +584,11 @@ impl MobileLauncher {
             py += 22.0;
         }
 
-        let search_btn_w = 72.0;
-        let search_h = if ultra_pane {
-            32.0_f32.min((h - 12.0).max(30.0))
-        } else if compact_v {
+        let search_btn_w = 56.0;
+        let search_h = if compact_v || ultra_pane {
             30.0
         } else {
-            36.0
+            32.0
         };
         draw_input_box(
             ui,
@@ -623,7 +615,7 @@ impl MobileLauncher {
             py,
             search_btn_w,
             search_h,
-            Tone::Primary,
+            Tone::Secondary,
             tr("Find"),
         );
         py += search_h + 6.0;
@@ -718,12 +710,16 @@ impl MobileLauncher {
                         let added_start = super::motion::mark(ui);
                         if let Some(p) = ui.paint() {
                             let added_lbl = tr("Added");
-                            let aw = p.measure(Face::Regular, 11.0, added_lbl);
+                            let aw = p.measure(Face::SemiBold, 11.0, added_lbl);
+                            let check_sz = 12.0;
+                            let text_x = px + pw - 8.0 - aw;
+                            let check_cx = text_x - 4.0 - check_sz * 0.5;
+                            draw_icon_check(p, check_cx, py + row_h * 0.5, check_sz, col_success);
                             p.text_line(
-                                Face::Regular,
+                                Face::SemiBold,
                                 11.0,
                                 row_h,
-                                px + pw - 10.0 - aw,
+                                text_x,
                                 py,
                                 col_success,
                                 added_lbl,
@@ -738,10 +734,10 @@ impl MobileLauncher {
                             ui,
                             hits,
                             ButtonId::AddRegistryMod(i),
-                            px + pw - 70.0,
-                            py + ((row_h - 30.0) * 0.5).round(),
-                            64.0,
-                            30.0,
+                            px + pw - 66.0,
+                            py + ((row_h - 26.0) * 0.5).round(),
+                            60.0,
+                            26.0,
                             Tone::Primary,
                             tr("+ Add"),
                         );

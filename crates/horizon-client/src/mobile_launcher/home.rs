@@ -2,8 +2,9 @@
 //! Remove profile modal.
 
 use super::widgets::{
-    Canvas, HitRect, Tone, draw_button, draw_plate, effective_profile_state, log_levels, palette,
-    profile_badge_parts, profile_stats_line, stage_fraction, truncate_to_fit, wrap_lines,
+    Canvas, HitRect, Tone, draw_button, draw_plate, draw_segmented, effective_profile_state,
+    log_levels, palette, profile_badge_parts, profile_stats_line, stage_fraction,
+    truncate_to_fit, wrap_lines,
 };
 use super::{ButtonId, MobileLauncher};
 use crate::launcher_backend::{
@@ -40,126 +41,103 @@ impl MobileLauncher {
 
         // The page is the backdrop. Name and status sit on it; the log fills what is left.
         let hero_h = avail_h;
-        let pad_y = if compact_v { 2.0 } else { 6.0 };
+        let pad_y = if compact_v { 2.0 } else { 4.0 };
+        let hdr_y = y + pad_y;
+        let hdr_h = 26.0;
         let ix = x;
         let iw = w;
 
         let installing = matches!(setup, Setup::Running(_));
         let (badge, bcol) = profile_badge_parts(&sel_state, true, col_success, col_danger);
-        let bw = ui.ro().measure(Face::Medium, ui_theme::small(), &badge) + 16.0;
-        let bx = ix + iw - bw;
-        let badge_h = if compact_v { 20.0 } else { 22.0 };
+        let badge_w = ui.ro().measure(Face::Medium, 10.5, &badge) + 16.0;
+        let badge_h = 21.0;
         let prog_label = tr("View progress");
-        let prog_w = (ui.ro().measure(Face::Medium, ui_theme::sizes().ui, prog_label) + 20.0)
-            .max(104.0);
-        let prog_h = if compact_v { 22.0 } else { 24.0 };
-        let header_prog = installing && iw >= bw + prog_w + 80.0;
-        let title_right = if header_prog {
-            bx - 8.0 - prog_w
+        let prog_w = (ui.ro().measure(Face::Medium, ui_theme::sizes().ui, prog_label) + 22.0)
+            .max(96.0);
+        let header_prog = installing && iw >= prog_w + 120.0;
+        let ident_right = if header_prog {
+            ix + iw - prog_w - 10.0
         } else {
-            bx
+            ix + iw
         };
-        let has_sub = self.status_note.is_some() || selected.is_some();
 
         if header_prog {
             draw_button(
                 ui,
                 hits,
                 ButtonId::ViewInstallScreen,
-                bx - 8.0 - prog_w,
-                y + pad_y,
+                ix + iw - prog_w,
+                hdr_y,
                 prog_w,
-                prog_h,
+                hdr_h,
                 Tone::Banner,
                 prog_label,
             );
         }
 
         if let Some(p) = ui.paint() {
-            // Top row: the profile's name, optional progress pill, and status badge on the right.
-            let badge_y = y + pad_y + if header_prog {
-                ((prog_h - badge_h) * 0.5).round()
-            } else {
-                0.0
-            };
-            p.rounded(
-                bx,
-                badge_y,
-                bw,
-                badge_h,
-                6.0,
-                color::with_alpha(bcol, 0.16),
-            );
-            p.border(
-                bx,
-                badge_y,
-                bw,
-                badge_h,
-                6.0,
-                color::with_alpha(bcol, 0.75),
-            );
-            p.text_line(
-                Face::Medium,
-                ui_theme::small(),
-                badge_h,
-                bx + 8.0,
-                badge_y,
-                bcol,
-                &badge,
-            );
-
-            // Profile title
-            let title_y = y + pad_y;
-            let title_sz = if compact_v { 18.5 } else { 24.0 };
-            let title_h = if compact_v { 22.0 } else { 30.0 };
-            let fit_name = truncate_to_fit(
-                p,
-                Face::SemiBold,
-                title_sz,
-                sel_name,
-                (title_right - ix - 12.0).max(40.0),
-            );
+            // Single compact row: profile title, status badge pill, and inline stats/note.
+            let title_max_w = (ident_right - ix - badge_w - 10.0).max(40.0);
+            let fit_name = truncate_to_fit(p, Face::SemiBold, 17.5, sel_name, title_max_w);
+            let title_w = p.measure(Face::SemiBold, 17.5, &fit_name);
             p.text_line(
                 Face::SemiBold,
-                title_sz,
-                title_h,
+                17.5,
+                hdr_h,
                 ix,
-                title_y,
+                hdr_y,
                 palette::text(),
                 &fit_name,
             );
 
-            // Inline profile stats when no status note is active.
-            let sub_y = title_y + title_h + 2.0;
-            if let Some(note) = &self.status_note {
-                let fit_sub = truncate_to_fit(p, Face::Regular, ui_theme::small(), note, iw);
-                p.text_line(
-                    Face::Regular,
-                    ui_theme::small(),
-                    18.0,
-                    ix,
-                    sub_y,
-                    palette::accent_star(),
-                    &fit_sub,
-                );
-            } else if let Some(prof) = selected {
-                let stats = profile_stats_line(prof);
-                let fit_sub = truncate_to_fit(p, Face::Regular, ui_theme::small(), &stats, iw);
-                p.text_line(
-                    Face::Regular,
-                    ui_theme::small(),
-                    18.0,
-                    ix,
-                    sub_y,
-                    palette::muted(),
-                    &fit_sub,
-                );
+            let bx = ix + title_w + 10.0;
+            let by = hdr_y + ((hdr_h - badge_h) * 0.5).round();
+            p.rounded(bx, by, badge_w, badge_h, 6.0, color::with_alpha(bcol, 0.16));
+            p.border(bx, by, badge_w, badge_h, 6.0, color::with_alpha(bcol, 0.65));
+            let btw = p.measure(Face::Medium, 10.5, &badge);
+            p.text_line(
+                Face::Medium,
+                10.5,
+                badge_h,
+                bx + ((badge_w - btw) * 0.5).round(),
+                by,
+                bcol,
+                &badge,
+            );
+
+            let sub_x = bx + badge_w + 10.0;
+            let sub_room = ident_right - sub_x;
+            if sub_room >= 56.0 {
+                if let Some(note) = &self.status_note {
+                    let fit_sub = truncate_to_fit(p, Face::Mono, 11.5, note, sub_room);
+                    p.text_line(
+                        Face::Mono,
+                        11.5,
+                        hdr_h,
+                        sub_x,
+                        hdr_y,
+                        palette::accent_star(),
+                        &fit_sub,
+                    );
+                } else if let Some(prof) = selected {
+                    let stats = profile_stats_line(prof);
+                    let fit_sub = truncate_to_fit(p, Face::Mono, 11.5, &stats, sub_room);
+                    p.text_line(
+                        Face::Mono,
+                        11.5,
+                        hdr_h,
+                        sub_x,
+                        hdr_y,
+                        palette::muted(),
+                        &fit_sub,
+                    );
+                }
             }
 
             if let ProfileState::Installing(prog) = &sel_state {
                 let frac = stage_fraction(prog);
-                let bar_y = sub_y + if has_sub { 20.0 } else { 0.0 };
-                let bar_h = if compact_v { 4.0 } else { 6.0 };
+                let bar_y = hdr_y + hdr_h + 4.0;
+                let bar_h = if compact_v { 4.0 } else { 5.0 };
                 p.rounded(ix, bar_y, iw, bar_h, bar_h * 0.5, palette::surface());
                 if frac > 0.0 {
                     p.rounded(
@@ -173,17 +151,12 @@ impl MobileLauncher {
                 }
             }
         }
-        let title_h = if compact_v { 22.0 } else { 30.0 };
-        let note_h = if has_sub { 20.0 } else { 0.0 };
-        let log_y = y
-            + pad_y
-            + title_h
-            + note_h
-            + if matches!(sel_state, ProfileState::Installing(_)) {
-                if compact_v { 14.0 } else { 18.0 }
-            } else {
-                6.0
-            };
+        let bar_block = if matches!(sel_state, ProfileState::Installing(_)) {
+            if compact_v { 8.0 } else { 9.0 }
+        } else {
+            0.0
+        };
+        let log_y = hdr_y + hdr_h + bar_block + 8.0;
 
         let log_end = if installing && !header_prog {
             let btn_h: f32 = if compact_v { 30.0 } else { 36.0 };
@@ -231,13 +204,13 @@ impl MobileLauncher {
         col_danger: u32,
     ) {
         let pad = 10.0;
-        let head_h = 28.0;
+        let head_h = 26.0;
         if h < pad * 2.0 + head_h + 36.0 {
             return;
         }
         if let Some(p) = ui.paint() {
-            p.rounded(x, y, w, h, 12.0, palette::card());
-            p.border(x, y, w, h, 12.0, palette::border_subtle());
+            p.rounded(x, y, w, h, 14.0, palette::card());
+            p.border(x, y, w, h, 14.0, palette::border_subtle());
         }
         let ix = x + pad;
         let iy = y + pad;
@@ -275,45 +248,60 @@ impl MobileLauncher {
                 &count_text,
             );
         }
-        let mut cx = ix + title_w + 8.0 + count_w + 14.0;
-        for (level, shown_name) in [(0, tr("All")), (1, tr("Warnings")), (2, tr("Errors"))] {
-            let cw = ui.ro().measure(Face::Medium, ui_theme::small(), shown_name) + 22.0;
-            draw_button(
-                ui,
-                hits,
-                ButtonId::LogLevel(level),
-                cx,
-                iy,
-                cw,
-                head_h,
-                if self.log_level == level {
-                    Tone::Banner
-                } else {
-                    Tone::Ghost
-                },
-                shown_name,
-            );
-            cx += cw + 6.0;
-        }
+        let copy_lbl = if self.log_copied {
+            tr("Copied")
+        } else {
+            tr("Copy")
+        };
+        let copy_w = if lines.is_empty() {
+            0.0
+        } else {
+            (ui.ro().measure(Face::Medium, ui_theme::small(), copy_lbl) + 24.0).clamp(72.0, 96.0)
+        };
+        let copy_gap = if lines.is_empty() { 0.0 } else { 6.0 };
+        let left_used = title_w + 8.0 + count_w + 10.0;
+        let seg_avail = (iw - left_used - copy_w - copy_gap).max(114.0);
+        let seg_w = 204.0_f32.min(seg_avail);
+        let seg_x = ix + iw - copy_w - copy_gap - seg_w;
+        draw_segmented(
+            ui,
+            hits,
+            seg_x,
+            iy,
+            seg_w,
+            26.0,
+            &[
+                (Some(ButtonId::LogLevel(0)), tr("All")),
+                (Some(ButtonId::LogLevel(1)), tr("Warnings")),
+                (Some(ButtonId::LogLevel(2)), tr("Errors")),
+            ],
+            self.log_level.min(2) as usize,
+        );
         if !lines.is_empty() {
             draw_button(
                 ui,
                 hits,
                 ButtonId::CopyLog,
-                ix + iw - 84.0,
+                ix + iw - copy_w,
                 iy,
-                84.0,
-                head_h,
+                copy_w,
+                26.0,
                 Tone::Secondary,
-                if self.log_copied {
-                    tr("Copied")
-                } else {
-                    tr("Copy")
-                },
+                copy_lbl,
             );
         }
-        let box_y = iy + head_h + 6.0;
-        let box_h = (ih - head_h - 6.0).max(0.0);
+        if let Some(p) = ui.paint() {
+            p.rounded(
+                ix,
+                iy + head_h + 7.0,
+                iw,
+                1.0,
+                0.0,
+                palette::border_subtle(),
+            );
+        }
+        let box_y = iy + head_h + 14.0;
+        let box_h = (ih - (head_h + 14.0)).max(0.0);
         let (size, line_h) = (11.0, 16.0);
         let rows = (box_h / line_h).floor().max(0.0) as usize;
         // The last lines that fit, or earlier ones a drag went back to.
@@ -329,14 +317,18 @@ impl MobileLauncher {
             } else {
                 tr("Nothing at this level.")
             };
+            let fit_empty = truncate_to_fit(p, Face::Regular, ui_theme::small(), empty, iw);
+            let ew = p.measure(Face::Regular, ui_theme::small(), &fit_empty);
+            let ex = ix + ((iw - ew) * 0.5).max(0.0).round();
+            let ey = box_y + ((box_h - 18.0) * 0.5).max(0.0).round();
             p.text_line(
                 Face::Regular,
                 ui_theme::small(),
-                20.0,
-                ix,
-                box_y,
+                18.0,
+                ex,
+                ey,
                 palette::muted(),
-                empty,
+                &fit_empty,
             );
             return;
         }
@@ -348,10 +340,18 @@ impl MobileLauncher {
                 _ => palette::body(),
             };
             if *level > 0 {
-                p.rounded(ix, ly + 2.0, 2.5, line_h - 4.0, 1.25, ink);
+                p.rounded(
+                    ix,
+                    ly,
+                    iw,
+                    line_h,
+                    4.0,
+                    color::with_alpha(ink, if *level == 2 { 0.07 } else { 0.05 }),
+                );
+                p.rounded(ix, ly + 1.0, 2.0, line_h - 2.0, 1.0, ink);
             }
-            let text_x = if *level > 0 { ix + 8.0 } else { ix };
-            let fit = truncate_to_fit(p, Face::Mono, size, line, (ix + iw - text_x).max(20.0));
+            let text_x = if *level > 0 { ix + 8.0 } else { ix + 4.0 };
+            let fit = truncate_to_fit(p, Face::Mono, size, line, (ix + iw - text_x - 4.0).max(20.0));
             p.text_line(Face::Mono, size, line_h, text_x, ly, ink, &fit);
         }
     }
@@ -378,10 +378,10 @@ impl MobileLauncher {
 
         let popup_x = bar_x;
         let popup_w = bar_w;
-        let pad_x: f32 = 8.0;
-        let pad_y: f32 = 8.0;
-        let hdr_h: f32 = 30.0;
-        let hdr_gap: f32 = 7.0;
+        let pad_x: f32 = 10.0;
+        let pad_y: f32 = 10.0;
+        let hdr_h: f32 = 26.0;
+        let hdr_gap: f32 = 8.0;
         let header_total = hdr_h + hdr_gap;
         let row_h: f32 = if compact_v { 32.0 } else { 36.0 };
         let row_gap: f32 = 2.0;
@@ -448,15 +448,8 @@ impl MobileLauncher {
 
         // Solid opaque dropdown container so dimmed cards underneath never bleed through.
         if let Some(p) = ui.paint() {
-            p.rounded(popup_x, popup_y, popup_w, popup_h, 10.0, palette::surface());
-            p.border(
-                popup_x,
-                popup_y,
-                popup_w,
-                popup_h,
-                10.0,
-                color::with_alpha(palette::accent_star(), 0.62),
-            );
+            p.rounded(popup_x, popup_y, popup_w, popup_h, 16.0, palette::card_solid());
+            p.border(popup_x, popup_y, popup_w, popup_h, 16.0, palette::border());
         }
 
         let hdr_x = popup_x + pad_x;
@@ -468,20 +461,12 @@ impl MobileLauncher {
         if let Some(p) = ui.paint() {
             p.text_line(
                 Face::SemiBold,
-                ui_theme::small(),
+                12.5,
                 hdr_h,
-                hdr_x,
+                hdr_x + 4.0,
                 hdr_y,
                 palette::muted(),
                 tr("Profiles"),
-            );
-            p.rounded(
-                hdr_x,
-                hdr_y + hdr_h + 3.0,
-                hdr_w,
-                1.0,
-                0.0,
-                palette::border_subtle(),
             );
         }
         draw_button(
@@ -492,7 +477,7 @@ impl MobileLauncher {
             hdr_y,
             new_w,
             hdr_h,
-            Tone::Banner,
+            Tone::Secondary,
             new_label,
         );
 
@@ -515,21 +500,32 @@ impl MobileLauncher {
             if let Some(p) = ui.paint() {
                 let hovered = row_hit.contains(p.cursor);
                 if is_selected {
-                    p.rounded(ix, ly, iw, row_h, 6.0, palette::accent_fill());
+                    p.rounded(
+                        ix,
+                        ly,
+                        iw,
+                        row_h,
+                        10.0,
+                        color::with_alpha(palette::accent(), 0.16),
+                    );
+                    p.border(
+                        ix,
+                        ly,
+                        iw,
+                        row_h,
+                        10.0,
+                        color::with_alpha(palette::accent_star(), 0.65),
+                    );
                 } else if hovered {
-                    p.rounded(ix, ly, iw, row_h, 6.0, palette::surface_hover());
+                    p.rounded(ix, ly, iw, row_h, 10.0, palette::surface_hover());
                 }
 
-                let dot_col = if is_selected {
-                    palette::text()
-                } else {
-                    match &state {
-                        ProfileState::Installed => col_success,
-                        ProfileState::Installing(_) | ProfileState::Available => {
-                            palette::accent_star()
-                        }
-                        ProfileState::Failed(_) => col_danger,
+                let dot_col = match &state {
+                    ProfileState::Installed => col_success,
+                    ProfileState::Installing(_) | ProfileState::Available => {
+                        palette::accent_star()
                     }
+                    ProfileState::Failed(_) => col_danger,
                 };
                 p.rounded(
                     ix + 10.0,
@@ -549,16 +545,12 @@ impl MobileLauncher {
                     ProfileState::Available => tr("Needs install").to_owned(),
                     ProfileState::Installed => profile_stats_line(profile),
                 };
-                let meta_col = if is_selected {
-                    palette::text()
-                } else {
-                    match &state {
-                        ProfileState::Failed(_) => col_danger,
-                        ProfileState::Installing(_) | ProfileState::Available => {
-                            palette::accent_star()
-                        }
-                        ProfileState::Installed => palette::muted(),
+                let meta_col = match &state {
+                    ProfileState::Failed(_) => col_danger,
+                    ProfileState::Installing(_) | ProfileState::Available => {
+                        palette::accent_star()
                     }
+                    ProfileState::Installed => palette::muted(),
                 };
 
                 let tx = ix + 24.0;
@@ -606,11 +598,7 @@ impl MobileLauncher {
                             ((iw - 34.0) * frac).max(8.0),
                             2.5,
                             1.2,
-                            if is_selected {
-                                palette::text()
-                            } else {
-                                palette::accent()
-                            },
+                            palette::accent(),
                         );
                     }
                 }

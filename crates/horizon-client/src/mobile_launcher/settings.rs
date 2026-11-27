@@ -2,9 +2,9 @@
 
 use super::widgets::{
     Canvas, HitRect, Tone, account_provider_tag, account_short, blank_skin, draw_button,
-    draw_icon_star_diamond, draw_input_box, draw_plate, draw_player_head, draw_skin_3d,
-    draw_switch, draw_turntable_glow, format_size, palette, profile_stats_line, truncate_to_fit,
-    wrap_lines,
+    draw_icon_star_diamond, draw_input_box, draw_m3_switch, draw_plate, draw_player_head,
+    draw_scrollbar, draw_segmented, draw_skin_3d, draw_switch, draw_turntable_glow, format_size,
+    palette, profile_stats_line, truncate_to_fit, wrap_lines,
 };
 use super::{ButtonId, MobileLauncher, SettingsTab};
 use crate::launcher_backend::{
@@ -87,9 +87,10 @@ impl MobileLauncher {
         );
         let ctl_x = ix;
         let (ctl_w, mid_x, mid_w, wardrobe) = if ms_or_offline {
-            let col_gap = if w < 720.0 { 12.0 } else { 18.0 };
-            let ctl_w = (w * 0.27).clamp(160.0, 224.0);
-            let gw = (w * 0.40).clamp(196.0, 336.0);
+            let col_gap = if w < 720.0 { 12.0 } else { 16.0 };
+            let ctl_w = (w * 0.25).clamp(160.0, 216.0);
+            let mid_w_target = (w * 0.27).clamp(148.0, 248.0);
+            let gw = (w - ctl_w - mid_w_target - 2.0 * col_gap).max(186.0);
             let gx = ix + w - gw;
             let mid_x = ctl_x + ctl_w + col_gap;
             let mid_w = (gx - col_gap - mid_x).max(96.0);
@@ -102,15 +103,14 @@ impl MobileLauncher {
             (ctl_w, mid_x, mid_w, None)
         };
 
-        let texel = ((tile_h - 8.0) / 33.0)
-            .floor()
-            .min(((mid_w - 8.0) / 16.5).floor())
-            .clamp(2.0, 14.0);
+        let texel = ((tile_h - 6.0) / 32.5)
+            .min((mid_w - 6.0) / 16.5)
+            .clamp(2.0, 14.5);
 
         if let Some(p) = ui.paint() {
             let model_cx = mid_x + mid_w * 0.5;
             let model_cy = cy + tile_h * 0.5;
-            draw_turntable_glow(p, model_cx, model_cy, (tile_h * 0.42).min(mid_w * 0.52));
+            draw_turntable_glow(p, model_cx, model_cy, (tile_h * 0.44).min(mid_w * 0.54));
             if let Some((skin, slim)) = &skin {
                 draw_skin_3d(
                     p,
@@ -124,7 +124,7 @@ impl MobileLauncher {
                 );
             } else {
                 let head = account.as_ref().and_then(|a| self.backend.player_head(a));
-                let head_sz = (mid_w - 16.0).min(tile_h - 16.0).clamp(48.0, 128.0);
+                let head_sz = (mid_w - 12.0).min(tile_h - 12.0).clamp(52.0, 136.0);
                 draw_player_head(
                     p,
                     (model_cx - head_sz * 0.5).round(),
@@ -161,39 +161,34 @@ impl MobileLauncher {
             .map(|why| (why, col_danger))
             .or(upload_status);
 
-        let head_h = if compact_v { 46.0 } else { 52.0 };
-        let btn_gap = if compact_v { 6.0 } else { 10.0 };
-        let status_h = if status.is_some() { 22.0 } else { 0.0 };
+        let head_h = if compact_v { 42.0 } else { 46.0 };
+        let btn_gap = if compact_v { 6.0 } else { 8.0 };
+        let status_h = if status.is_some() { 20.0 } else { 0.0 };
         let (btn_h, stack_h) = if ms_or_offline {
             let n_btns = 2 + usize::from(show_retry);
             let btn_h = ((tile_h - head_h - status_h - btn_gap * (n_btns as f32 - 1.0))
                 / n_btns as f32)
                 .floor()
-                .clamp(26.0, if compact_v { 36.0 } else { 40.0 });
+                .clamp(26.0, 32.0);
             let stack_h =
                 head_h + n_btns as f32 * btn_h + (n_btns as f32 - 1.0) * btn_gap + status_h;
             (btn_h, stack_h)
         } else if matches!(account, Some(Account::Ely { .. })) {
-            let btn_h = if compact_v { 36.0_f32 } else { 40.0 }
-                .min((tile_h - head_h - status_h).max(28.0));
+            let btn_h = 32.0_f32.min((tile_h - head_h - status_h).max(26.0));
             (btn_h, head_h + btn_h + status_h)
         } else {
             (0.0, head_h + status_h)
         };
-        let start_y = if compact_v {
-            cy
-        } else {
-            (cy + ((tile_h - stack_h) * 0.5).max(0.0))
-                .clamp(cy, (cy + tile_h - stack_h).max(cy))
-                .round()
-        };
+        let start_y = (cy + ((tile_h - stack_h) * 0.5).max(0.0))
+            .clamp(cy, (cy + tile_h - stack_h).max(cy))
+            .round();
 
         if let Some(p) = ui.paint() {
-            let fit_name = truncate_to_fit(p, Face::SemiBold, 20.0, name, ctl_w);
+            let fit_name = truncate_to_fit(p, Face::SemiBold, 17.5, name, ctl_w);
             p.text_line(
                 Face::SemiBold,
-                20.0,
-                26.0,
+                17.5,
+                22.0,
                 ctl_x,
                 start_y,
                 palette::text(),
@@ -208,13 +203,13 @@ impl MobileLauncher {
             } else {
                 provider.to_owned()
             };
-            let fit_sub = truncate_to_fit(p, Face::Regular, ui_theme::small(), &sub, ctl_w);
+            let fit_sub = truncate_to_fit(p, Face::Regular, 11.0, &sub, ctl_w);
             p.text_line(
                 Face::Regular,
-                ui_theme::small(),
-                18.0,
+                11.0,
+                16.0,
                 ctl_x,
-                start_y + 26.0,
+                start_y + 22.0,
                 palette::muted(),
                 &fit_sub,
             );
@@ -236,19 +231,18 @@ impl MobileLauncher {
                 );
                 by += btn_h + btn_gap;
 
-                draw_switch(
+                draw_segmented(
                     ui,
                     hits,
-                    [
-                        Some(ButtonId::SkinArms(false)),
-                        Some(ButtonId::SkinArms(true)),
-                    ],
                     ctl_x,
                     by,
                     ctl_w,
                     btn_h,
-                    [tr("Classic"), tr("Slim")],
-                    effective_slim,
+                    &[
+                        (Some(ButtonId::SkinArms(false)), tr("Classic")),
+                        (Some(ButtonId::SkinArms(true)), tr("Slim")),
+                    ],
+                    usize::from(effective_slim),
                 );
                 by += btn_h + btn_gap;
 
@@ -269,15 +263,17 @@ impl MobileLauncher {
 
                 if let Some((gx, gw)) = wardrobe {
                     // Six saved-skin slots (3x2) on the right.
-                    let slot_gap = if compact_v { 6.0 } else { 8.0 };
+                    let slot_gap = 7.0;
+                    let grid_h = tile_h.min(340.0);
+                    let grid_y = cy + ((tile_h - grid_h) * 0.5).max(0.0).round();
                     let slot_w = ((gw - 2.0 * slot_gap) / 3.0).floor().max(54.0);
-                    let slot_h = ((tile_h - slot_gap) * 0.5).floor().max(48.0);
+                    let slot_h = ((grid_h - slot_gap) * 0.5).floor().max(48.0);
                     let slot_texel = ((slot_h - 14.0) / 33.0)
                         .min((slot_w - 10.0) / 17.0)
                         .clamp(1.5, 6.0);
                     for (i, slot) in slots.iter().enumerate().take(SKIN_SLOTS) {
                         let sx = gx + (i % 3) as f32 * (slot_w + slot_gap);
-                        let sy = cy + (i / 3) as f32 * (slot_h + slot_gap);
+                        let sy = grid_y + (i / 3) as f32 * (slot_h + slot_gap);
                         let hit = HitRect {
                             id: ButtonId::SkinSlot(i),
                             x: sx,
@@ -300,8 +296,8 @@ impl MobileLauncher {
                                 (false, true) => (palette::surface_hover(), palette::accent()),
                                 (false, false) => (palette::card(), palette::border()),
                             };
-                            p.rounded(sx, sy, slot_w, slot_h, 10.0, fill);
-                            p.border(sx, sy, slot_w, slot_h, 10.0, border_col);
+                            p.rounded(sx, sy, slot_w, slot_h, 11.0, fill);
+                            p.border(sx, sy, slot_w, slot_h, 11.0, border_col);
 
                             let fcx = sx + (slot_w * 0.5).round();
                             let fcy = sy + (slot_h * 0.5 + 4.0).round();
@@ -471,14 +467,10 @@ impl MobileLauncher {
             cy += hdr_h + if compact_v { 10.0 } else { 18.0 };
         }
 
-        // One list: each row's name on the left, its control in one column on the right that
-        // every row shares.
-        let row_h: f32 = if compact_v { 35.0 } else { 42.0 };
-        let ctl_h: f32 = if compact_v { 28.0 } else { 34.0 };
-        let col_w = (inner_w * 0.42).clamp(200.0, 320.0);
-        let col_x = inner_x + inner_w - col_w;
+        // One list: each row's name on the left, its control flush on the right.
+        let row_h: f32 = if compact_v { 36.0 } else { 42.0 };
+        let ctl_h: f32 = 28.0;
         let card_end = cy_top + card_h - 6.0;
-        let ctl_y = |cy: f32| cy + ((row_h - ctl_h) * 0.5).round();
         // Typing the game's arguments with the keyboard up: that field is all that shows.
         let typing_args = self.game_args_focused && avail_h < 220.0;
         let ui_size = ui_theme::sizes().ui;
@@ -488,44 +480,122 @@ impl MobileLauncher {
         let active_tab = if onboarding || typing_args {
             SettingsTab::Launcher
         } else {
-            let tab_h = if compact_v { 26.0 } else { 32.0 };
-            let mut tx = inner_x;
-            for (tab, label) in [
-                (SettingsTab::Launcher, tr("Launcher")),
-                (SettingsTab::Game, tr("Game")),
-                (SettingsTab::Files, tr("Files")),
-            ] {
-                let tw = (ui.ro().measure(Face::Medium, ui_size, label) + 24.0).max(74.0);
-                draw_button(
-                    ui,
-                    hits,
-                    ButtonId::SelectSettingsTab(tab),
-                    tx,
-                    cy,
-                    tw,
+            let tab_h = if compact_v { 26.0 } else { 30.0 };
+            let seg_w = 240.0_f32.min((inner_w - 90.0).max(150.0));
+            let active_idx = match self.settings_tab {
+                SettingsTab::Launcher => 0,
+                SettingsTab::Game => 1,
+                SettingsTab::Files => 2,
+            };
+            draw_segmented(
+                ui,
+                hits,
+                inner_x,
+                cy,
+                seg_w,
+                tab_h,
+                &[
+                    (
+                        Some(ButtonId::SelectSettingsTab(SettingsTab::Launcher)),
+                        tr("Launcher"),
+                    ),
+                    (
+                        Some(ButtonId::SelectSettingsTab(SettingsTab::Game)),
+                        tr("Game"),
+                    ),
+                    (
+                        Some(ButtonId::SelectSettingsTab(SettingsTab::Files)),
+                        tr("Files"),
+                    ),
+                ],
+                active_idx,
+            );
+            if let Some(p) = ui.paint() {
+                let sel_id = self.backend.selected_profile();
+                let prof_name = self
+                    .backend
+                    .profiles()
+                    .into_iter()
+                    .find(|pr| pr.id == sel_id)
+                    .map(|pr| pr.name)
+                    .unwrap_or(sel_id);
+                let room = (inner_x + inner_w - (inner_x + seg_w + 12.0)).max(24.0);
+                let fit = truncate_to_fit(p, Face::Mono, 11.5, &prof_name, room);
+                let tw = p.measure(Face::Mono, 11.5, &fit);
+                p.text_line(
+                    Face::Mono,
+                    11.5,
                     tab_h,
-                    if self.settings_tab == tab {
-                        Tone::Banner
-                    } else {
-                        Tone::Ghost
-                    },
-                    label,
+                    inner_x + inner_w - tw,
+                    cy,
+                    palette::muted(),
+                    &fit,
                 );
-                tx += tw + 6.0;
             }
-            cy += tab_h + if compact_v { 4.0 } else { 6.0 };
+            cy += tab_h + if compact_v { 4.0 } else { 8.0 };
             self.settings_tab
         };
+
+        let cy_list = cy;
+        let reclaim = self.backend.reclaimable().filter(|&bytes| bytes > 0);
+        let offer = matches!(setup, Setup::Ready).then_some(reclaim).flatten();
+        let full = !onboarding && !typing_args;
+        let free_shown = full && (offer.is_some() || self.freed.is_some());
+        let lang_status = self.backend.language_download();
+        let lang_err_h = if matches!(lang_status, LanguageDownload::Failed(_)) {
+            18.0
+        } else {
+            0.0
+        };
+        let error_h = if self.game_args_error.is_some() {
+            18.0
+        } else {
+            0.0
+        };
+
+        let g_row_h: f32 = if compact_v { 40.0 } else { 48.0 };
+        let f_row_h: f32 = if compact_v { 36.0 } else { 44.0 };
+        let status_shown = self.file_busy || self.file_status.is_some();
+        let can_scroll = match active_tab {
+            SettingsTab::Game => {
+                let content_h = 5.0 * g_row_h + if self.game_options_error.is_some() { 22.0 } else { 0.0 };
+                cy_list + content_h > card_end
+            }
+            SettingsTab::Files => {
+                let content_h = 5.0 * f_row_h + if status_shown { 24.0 } else { 0.0 };
+                cy_list + content_h > card_end
+            }
+            SettingsTab::Launcher => {
+                if typing_args {
+                    false
+                } else {
+                    let mut content_h = 3.0 * row_h + lang_err_h;
+                    if !onboarding {
+                        content_h += row_h + error_h;
+                    }
+                    if free_shown {
+                        content_h += row_h;
+                    }
+                    if full {
+                        content_h += 4.0 * row_h + 20.0;
+                    }
+                    cy_list + content_h > card_end
+                }
+            }
+        };
+        let right_pad = if can_scroll { 12.0 } else { 0.0 };
+        let ctl_right = inner_x + inner_w - right_pad;
+        let list_w = inner_w - right_pad;
 
         // A row's name, and the hairline under the row (`h` tall).
         let name = |ui: &mut Canvas<'_, '_>, cy: f32, h: f32, text: &str| {
             if let Some(p) = ui.paint() {
                 let line = palette::border_subtle();
-                p.rounded(inner_x, cy + h - 1.0, inner_w, 1.0, 0.0, line);
+                p.rounded(inner_x, cy + h - 1.0, list_w, 1.0, 0.0, line);
                 p.text_line(
                     Face::Medium,
                     ui_size,
-                    row_h,
+                    h,
                     inner_x,
                     cy,
                     palette::text(),
@@ -534,54 +604,48 @@ impl MobileLauncher {
             }
         };
         // A fact at the column's right end.
-        let value = |ui: &mut Canvas<'_, '_>, cy: f32, text: &str, ink: u32| {
+        let value = |ui: &mut Canvas<'_, '_>, cy: f32, rh: f32, face: Face, sz: f32, text: &str, ink: u32| {
             if let Some(p) = ui.paint() {
-                let fit = truncate_to_fit(p, Face::Regular, ui_theme::small(), text, col_w);
-                let tw = p.measure(Face::Regular, ui_theme::small(), &fit);
-                let tx = inner_x + inner_w - tw;
-                p.text_line(Face::Regular, ui_theme::small(), row_h, tx, cy, ink, &fit);
+                let room = (list_w - 110.0).max(80.0);
+                let fit = truncate_to_fit(p, face, sz, text, room);
+                let tw = p.measure(face, sz, &fit);
+                let tx = ctl_right - tw;
+                p.text_line(face, sz, rh, tx, cy, ink, &fit);
             }
         };
-        // Buttons at the column's right end, each as wide as its label; returns the leftmost
-        // button's left edge.
+        // Compact 28dp buttons at the column's right end; returns the leftmost button's left edge.
         let buttons = |ui: &mut Canvas<'_, '_>,
                        hits: &mut Vec<HitRect>,
                        cy: f32,
-                       items: &[(ButtonId, &str)]|
+                       rh: f32,
+                       items: &[(ButtonId, &str, Tone)]|
          -> f32 {
-            let mut bx = inner_x + inner_w;
-            for &(id, label) in items.iter().rev() {
-                let bw = (ui.ro().measure(Face::Medium, ui_size, label) + 32.0).max(84.0);
+            let mut bx = ctl_right;
+            let by = cy + ((rh - ctl_h) * 0.5).round();
+            for &(id, label, tone) in items.iter().rev() {
+                let bw = (ui.ro().measure(Face::Medium, ui_size, label) + 24.0).max(54.0);
                 bx -= bw;
-                draw_button(
-                    ui,
-                    hits,
-                    id,
-                    bx,
-                    ctl_y(cy),
-                    bw,
-                    ctl_h,
-                    Tone::Secondary,
-                    label,
-                );
+                draw_button(ui, hits, id, bx, by, bw, ctl_h, tone, label);
                 bx -= 8.0;
             }
             bx + 8.0
         };
 
-        // Two choices side by side, `right` chosen when true: the one not chosen takes the tap.
-        let switch = |ui: &mut Canvas<'_, '_>,
-                      hits: &mut Vec<HitRect>,
-                      cy: f32,
-                      id: ButtonId,
-                      labels: [&str; 2],
-                      right: bool| {
-            let ids = if right {
-                [Some(id), None]
-            } else {
-                [None, Some(id)]
-            };
-            draw_switch(ui, hits, ids, col_x, ctl_y(cy), col_w, ctl_h, labels, right);
+        let draw_list_scrollbar = |ui: &mut Canvas<'_, '_>, rows: &Rows| {
+            if (rows.below > 0 || rows.skip > 0)
+                && let Some(p) = ui.paint()
+            {
+                let shown_count = rows.seen.saturating_sub(rows.skip + rows.below).max(1);
+                draw_scrollbar(
+                    p,
+                    inner_x + inner_w - 4.0,
+                    cy_list,
+                    (card_end - cy_list).max(16.0),
+                    shown_count,
+                    rows.seen,
+                    rows.skip,
+                );
+            }
         };
 
         if active_tab == SettingsTab::Game {
@@ -619,23 +683,24 @@ impl MobileLauncher {
                     opts.auto_jump,
                 ),
             ];
-            let g_row_h: f32 = if compact_v { 40.0 } else { 48.0 };
             let total = items.len() + usize::from(self.game_options_error.is_some());
             let mut rows = Rows {
                 skip: self.page_offset().min(total.saturating_sub(1)),
                 seen: 0,
                 below: 0,
-                y: cy,
+                y: cy_list,
                 end: card_end,
             };
-            let text_w = (col_x - 12.0 - inner_x).max(80.0);
+            let switch_w = 46.0;
+            let switch_h = 26.0;
+            let text_w = (ctl_right - switch_w - 14.0 - inner_x).max(80.0);
             for (idx, title, desc, on) in items {
                 if let Some(ry) = rows.next(g_row_h, g_row_h) {
                     if let Some(p) = ui.paint() {
                         p.rounded(
                             inner_x,
                             ry + g_row_h - 1.0,
-                            inner_w,
+                            list_w,
                             1.0,
                             0.0,
                             palette::border_subtle(),
@@ -662,19 +727,16 @@ impl MobileLauncher {
                             &fit_d,
                         );
                     }
-                    let sy = ry + ((g_row_h - ctl_h) * 0.5).round();
-                    let id = ButtonId::ToggleGameOption(idx);
-                    let ids = if !on { [Some(id), None] } else { [None, Some(id)] };
-                    draw_switch(
+                    let sy = ry + ((g_row_h - switch_h) * 0.5).round();
+                    draw_m3_switch(
                         ui,
                         hits,
-                        ids,
-                        col_x,
+                        ButtonId::ToggleGameOption(idx),
+                        ctl_right - switch_w,
                         sy,
-                        col_w,
-                        ctl_h,
-                        [tr("On"), tr("Off")],
-                        !on,
+                        switch_w,
+                        switch_h,
+                        on,
                     );
                 }
             }
@@ -682,7 +744,7 @@ impl MobileLauncher {
                 && let Some(ry) = rows.next(22.0, 20.0)
                 && let Some(p) = ui.paint()
             {
-                let fit = truncate_to_fit(p, Face::Regular, ui_theme::small(), err, inner_w);
+                let fit = truncate_to_fit(p, Face::Regular, ui_theme::small(), err, list_w);
                 p.text_line(
                     Face::Regular,
                     ui_theme::small(),
@@ -693,6 +755,7 @@ impl MobileLauncher {
                     &fit,
                 );
             }
+            draw_list_scrollbar(ui, &rows);
             self.scroll_max.set(rows.skip + rows.below);
             return;
         }
@@ -700,14 +763,12 @@ impl MobileLauncher {
         if active_tab == SettingsTab::Files {
             let profile = self.backend.selected_profile();
             let worlds = self.backend.profile_worlds(&profile);
-            let f_row_h: f32 = if compact_v { 36.0 } else { 44.0 };
-            let status_shown = self.file_busy || self.file_status.is_some();
             let total = 5 + usize::from(status_shown);
             let mut rows = Rows {
                 skip: self.page_offset().min(total.saturating_sub(1)),
                 seen: 0,
                 below: 0,
-                y: cy,
+                y: cy_list,
                 end: card_end,
             };
             for (title, btn_label, kind) in [
@@ -731,18 +792,48 @@ impl MobileLauncher {
                 if let Some(ry) = rows.next(f_row_h, f_row_h) {
                     name(ui, ry, f_row_h, title);
                     if self.file_busy {
-                        value(ui, ry, tr("Working…"), palette::muted());
+                        value(
+                            ui,
+                            ry,
+                            f_row_h,
+                            Face::Regular,
+                            ui_theme::small(),
+                            tr("Working…"),
+                            palette::muted(),
+                        );
                     } else {
-                        buttons(ui, hits, ry, &[(ButtonId::ImportFile(kind), btn_label)]);
+                        buttons(
+                            ui,
+                            hits,
+                            ry,
+                            f_row_h,
+                            &[(ButtonId::ImportFile(kind), btn_label, Tone::Secondary)],
+                        );
                     }
                 }
             }
             if let Some(ry) = rows.next(f_row_h, f_row_h) {
                 name(ui, ry, f_row_h, tr("Export World"));
                 if self.file_busy {
-                    value(ui, ry, tr("Exporting…"), palette::muted());
+                    value(
+                        ui,
+                        ry,
+                        f_row_h,
+                        Face::Regular,
+                        ui_theme::small(),
+                        tr("Exporting…"),
+                        palette::muted(),
+                    );
                 } else if worlds.is_empty() {
-                    value(ui, ry, tr("No worlds in this profile"), palette::muted());
+                    value(
+                        ui,
+                        ry,
+                        f_row_h,
+                        Face::Regular,
+                        ui_theme::small(),
+                        tr("No worlds in this profile"),
+                        palette::muted(),
+                    );
                 } else {
                     let selected = &worlds[self.export_world_idx % worlds.len()];
                     let btn_x = if worlds.len() > 1 {
@@ -750,13 +841,20 @@ impl MobileLauncher {
                             ui,
                             hits,
                             ry,
+                            f_row_h,
                             &[
-                                (ButtonId::CycleExportWorld, tr("Next")),
-                                (ButtonId::ExportWorld, tr("Export .zip")),
+                                (ButtonId::CycleExportWorld, tr("Next"), Tone::Secondary),
+                                (ButtonId::ExportWorld, tr("Export .zip"), Tone::Primary),
                             ],
                         )
                     } else {
-                        buttons(ui, hits, ry, &[(ButtonId::ExportWorld, tr("Export .zip"))])
+                        buttons(
+                            ui,
+                            hits,
+                            ry,
+                            f_row_h,
+                            &[(ButtonId::ExportWorld, tr("Export .zip"), Tone::Primary)],
+                        )
                     };
                     if let Some(p) = ui.paint() {
                         let left =
@@ -790,7 +888,7 @@ impl MobileLauncher {
                 } else {
                     ("", palette::muted())
                 };
-                let fit = truncate_to_fit(p, Face::Regular, ui_theme::small(), text, inner_w);
+                let fit = truncate_to_fit(p, Face::Regular, ui_theme::small(), text, list_w);
                 p.text_line(
                     Face::Regular,
                     ui_theme::small(),
@@ -801,25 +899,11 @@ impl MobileLauncher {
                     &fit,
                 );
             }
+            draw_list_scrollbar(ui, &rows);
             self.scroll_max.set(rows.skip + rows.below);
             return;
         }
 
-        let reclaim = self.backend.reclaimable().filter(|&bytes| bytes > 0);
-        let offer = matches!(setup, Setup::Ready).then_some(reclaim).flatten();
-        let full = !onboarding && !typing_args;
-        let free_shown = full && (offer.is_some() || self.freed.is_some());
-        let lang_status = self.backend.language_download();
-        let lang_err_h = if matches!(lang_status, LanguageDownload::Failed(_)) {
-            18.0
-        } else {
-            0.0
-        };
-        let error_h = if self.game_args_error.is_some() {
-            18.0
-        } else {
-            0.0
-        };
         // The rows under the title, as a drag scrolled them: rows scrolled past and rows past the
         // card's end aren't drawn, and how many are below sets how far a drag goes.
         let total = 3 * usize::from(!typing_args)
@@ -834,9 +918,10 @@ impl MobileLauncher {
             },
             seen: 0,
             below: 0,
-            y: cy,
+            y: cy_list,
             end: card_end,
         };
+        let ctl_y = |cy: f32| cy + ((row_h - ctl_h) * 0.5).round();
         if !typing_args && let Some(cy) = rows.next(row_h + lang_err_h, row_h + lang_err_h) {
             name(ui, cy, row_h + lang_err_h, tr("Language"));
             let chosen = self.backend.language();
@@ -856,14 +941,15 @@ impl MobileLauncher {
                 ui,
                 hits,
                 cy,
-                &[(ButtonId::ToggleLanguagePicker, label.as_str())],
+                row_h,
+                &[(ButtonId::ToggleLanguagePicker, label.as_str(), Tone::Secondary)],
             );
             if let LanguageDownload::Failed(err) = &lang_status
                 && let Some(p) = ui.paint()
             {
-                let fit = truncate_to_fit(p, Face::Regular, ui_theme::small(), err, inner_w);
+                let fit = truncate_to_fit(p, Face::Regular, ui_theme::small(), err, list_w);
                 let tw = p.measure(Face::Regular, ui_theme::small(), &fit);
-                let tx = inner_x + inner_w - tw;
+                let tx = ctl_right - tw;
                 p.text_line(
                     Face::Regular,
                     ui_theme::small(),
@@ -878,11 +964,20 @@ impl MobileLauncher {
         if !typing_args && let Some(cy) = rows.next(row_h, row_h) {
             name(ui, cy, row_h, tr("Launcher Font"));
             let pixel = ui_theme::pixel_font();
-            switch(
+            let font_w = 144.0_f32.min((list_w - 100.0).max(110.0));
+            let ids = if pixel {
+                [Some(ButtonId::ToggleLauncherFont), None]
+            } else {
+                [None, Some(ButtonId::ToggleLauncherFont)]
+            };
+            draw_switch(
                 ui,
                 hits,
-                cy,
-                ButtonId::ToggleLauncherFont,
+                ids,
+                ctl_right - font_w,
+                ctl_y(cy),
+                font_w,
+                ctl_h,
                 [tr("Modern"), tr("Pixel")],
                 pixel,
             );
@@ -890,14 +985,15 @@ impl MobileLauncher {
         // Moving pages, pop-ups and lists (`motion.rs`); off, everything changes at once.
         if !typing_args && let Some(cy) = rows.next(row_h, row_h) {
             name(ui, cy, row_h, tr("Animations"));
-            let off = !self.motion.on.get();
-            switch(
+            draw_m3_switch(
                 ui,
                 hits,
-                cy,
                 ButtonId::ToggleAnimations,
-                [tr("On"), tr("Off")],
-                off,
+                ctl_right - 46.0,
+                cy + ((row_h - 26.0) * 0.5).round(),
+                46.0,
+                26.0,
+                self.motion.on.get(),
             );
         }
 
@@ -910,13 +1006,14 @@ impl MobileLauncher {
             } else {
                 saved.as_str()
             };
+            let args_w = 192.0_f32.min((list_w - 110.0).max(120.0));
             draw_input_box(
                 ui,
                 hits,
                 ButtonId::FocusGameArgs,
-                col_x,
+                ctl_right - args_w,
                 ctl_y(cy),
-                col_w,
+                args_w,
                 ctl_h,
                 if text.is_empty() { tr("None") } else { "" },
                 text,
@@ -926,9 +1023,9 @@ impl MobileLauncher {
             if let Some(err) = &self.game_args_error
                 && let Some(p) = ui.paint()
             {
-                let fit = truncate_to_fit(p, Face::Regular, ui_theme::small(), err, inner_w);
+                let fit = truncate_to_fit(p, Face::Regular, ui_theme::small(), err, list_w);
                 let tw = p.measure(Face::Regular, ui_theme::small(), &fit);
-                let tx = inner_x + inner_w - tw;
+                let tx = ctl_right - tw;
                 p.text_line(
                     Face::Regular,
                     ui_theme::small(),
@@ -946,14 +1043,30 @@ impl MobileLauncher {
         if free_shown && let Some(cy) = rows.next(row_h, row_h) {
             name(ui, cy, row_h, tr("Free Up Space"));
             match (&self.freed, offer) {
-                (Some(Err(err)), _) => value(ui, cy, err, col_danger),
+                (Some(Err(err)), _) => {
+                    value(ui, cy, row_h, Face::Regular, ui_theme::small(), err, col_danger);
+                }
                 (_, Some(bytes)) => {
                     let label = trf("Free {size}", &[("size", &format_size(bytes))]);
-                    buttons(ui, hits, cy, &[(ButtonId::FreeSpace, label.as_str())]);
+                    buttons(
+                        ui,
+                        hits,
+                        cy,
+                        row_h,
+                        &[(ButtonId::FreeSpace, label.as_str(), Tone::Secondary)],
+                    );
                 }
                 (Some(Ok(bytes)), None) => {
                     let text = trf("Freed {size}", &[("size", &format_size(*bytes))]);
-                    value(ui, cy, &text, col_success);
+                    value(
+                        ui,
+                        cy,
+                        row_h,
+                        Face::Regular,
+                        ui_theme::small(),
+                        &text,
+                        col_success,
+                    );
                 }
                 (None, None) => {}
             }
@@ -962,37 +1075,48 @@ impl MobileLauncher {
         if full {
             if let Some(cy) = rows.next(row_h, row_h) {
                 name(ui, cy, row_h, tr("Version"));
-                let version = concat!(
-                    "Meridian ",
-                    env!("CARGO_PKG_VERSION"),
-                    "  ·  Minecraft 26.3"
-                );
-                value(ui, cy, version, palette::body());
+                let version = concat!("Meridian ", env!("CARGO_PKG_VERSION"), " · Minecraft 26.3");
+                value(ui, cy, row_h, Face::Mono, 11.5, version, palette::body());
             }
             if let Some(cy) = rows.next(row_h, row_h) {
                 name(ui, cy, row_h, tr("Open Source"));
                 let links = [
-                    (ButtonId::OpenSourceCode, tr("Source Code")),
-                    (ButtonId::OpenLicenses, tr("Licenses")),
+                    (ButtonId::OpenSourceCode, tr("Source Code"), Tone::Secondary),
+                    (ButtonId::OpenLicenses, tr("Licenses"), Tone::Secondary),
                 ];
-                buttons(ui, hits, cy, &links);
+                buttons(ui, hits, cy, row_h, &links);
             }
             if let Some(cy) = rows.next(row_h, row_h) {
                 name(ui, cy, row_h, tr("Quit Launcher"));
-                buttons(ui, hits, cy, &[(ButtonId::Quit, tr("Quit"))]);
+                buttons(
+                    ui,
+                    hits,
+                    cy,
+                    row_h,
+                    &[(ButtonId::Quit, tr("Quit"), Tone::Danger)],
+                );
             }
             if let Some(cy) = rows.next(row_h, row_h) {
                 name(ui, cy, row_h, tr("Diagnostics"));
                 if self.diagnostics_exporting {
-                    value(ui, cy, tr("Exporting…"), palette::muted());
+                    value(
+                        ui,
+                        cy,
+                        row_h,
+                        Face::Regular,
+                        ui_theme::small(),
+                        tr("Exporting…"),
+                        palette::muted(),
+                    );
                 } else {
                     let btn_x = buttons(
                         ui,
                         hits,
                         cy,
+                        row_h,
                         &[
-                            (ButtonId::OpenHealthModal, tr("Health")),
-                            (ButtonId::ExportDiagnostics, tr("Export")),
+                            (ButtonId::OpenHealthModal, tr("Health"), Tone::Secondary),
+                            (ButtonId::ExportDiagnostics, tr("Export"), Tone::Secondary),
                         ],
                     );
                     if let Some(result) = &self.diagnostics
@@ -1022,7 +1146,7 @@ impl MobileLauncher {
                     "Not an official Minecraft product. Not approved by or associated \
                             with Mojang or Microsoft.",
                 );
-                let fit = truncate_to_fit(p, Face::Regular, ui_theme::small(), note, inner_w);
+                let fit = truncate_to_fit(p, Face::Regular, ui_theme::small(), note, list_w);
                 p.text_line(
                     Face::Regular,
                     ui_theme::small(),
@@ -1034,6 +1158,7 @@ impl MobileLauncher {
                 );
             }
         }
+        draw_list_scrollbar(ui, &rows);
         self.scroll_max.set(rows.skip + rows.below);
     }
     /// "Free up space?": what goes, what stays, and what it costs later.
@@ -1317,27 +1442,19 @@ impl MobileLauncher {
         col_danger: u32,
     ) {
         let compact_v = avail_h < 300.0;
-        let pad = if compact_v { 14.0 } else { 20.0 };
-        let card_h = (if compact_v { 226.0_f32 } else { 286.0 }).min(avail_h);
+        let pad = if compact_v { 14.0 } else { 18.0 };
+        let card_h = (if compact_v { 216.0_f32 } else { 252.0 }).min(avail_h);
         let cy_top = y + ((avail_h - card_h) * 0.5).max(0.0).round();
-        draw_plate(ui, x, cy_top, w, card_h, palette::border());
+        if let Some(p) = ui.paint() {
+            p.rounded(x, cy_top, w, card_h, 16.0, palette::card_solid());
+            p.border(x, cy_top, w, card_h, 16.0, palette::border());
+        }
 
         let inner_x = x + pad;
         let inner_w = (w - pad * 2.0).max(160.0);
-        let hdr_h = if compact_v { 30.0 } else { 36.0 };
+        let hdr_h = 28.0;
         let hdr_y = cy_top + pad;
-        if let Some(p) = ui.paint() {
-            p.text_line(
-                Face::SemiBold,
-                if compact_v { 18.0 } else { 20.0 },
-                hdr_h,
-                inner_x,
-                hdr_y,
-                palette::text(),
-                tr("Runtime Health"),
-            );
-        }
-        let done_w = 78.0;
+        let done_w = 72.0;
         draw_button(
             ui,
             hits,
@@ -1350,17 +1467,50 @@ impl MobileLauncher {
             tr("Done"),
         );
 
-        let cta_h = if compact_v { 34.0 } else { 38.0 };
-        let cta_y = cy_top + card_h - pad - cta_h;
-        let rows_top = hdr_y + hdr_h + if compact_v { 6.0 } else { 10.0 };
-        let rows_bottom = cta_y - if compact_v { 6.0 } else { 10.0 };
-        let row_h = ((rows_bottom - rows_top) / 5.0).floor().clamp(20.0, 34.0);
+        let (badge_lbl, badge_col) = match setup {
+            Setup::Ready => (tr("Healthy"), col_success),
+            Setup::Running(_) => (tr("Installing"), palette::accent_star()),
+            Setup::Needed => (tr("Setup needed"), palette::accent_star()),
+            Setup::Failed { .. } => (tr("Error"), col_danger),
+        };
+        if let Some(p) = ui.paint() {
+            let bw = p.measure(Face::SemiBold, 10.5, badge_lbl) + 16.0;
+            let title_room = (inner_w - done_w - 18.0 - bw).max(48.0);
+            let fit_title = truncate_to_fit(p, Face::SemiBold, 16.5, tr("Runtime Health"), title_room);
+            let tw = p.measure(Face::SemiBold, 16.5, &fit_title);
+            p.text_line(
+                Face::SemiBold,
+                16.5,
+                hdr_h,
+                inner_x,
+                hdr_y,
+                palette::text(),
+                &fit_title,
+            );
+            let bx = inner_x + tw + 10.0;
+            let badge_h = 21.0;
+            let badge_y = hdr_y + ((hdr_h - badge_h) * 0.5).round();
+            p.rounded(bx, badge_y, bw, badge_h, 6.0, color::with_alpha(badge_col, 0.16));
+            p.border(bx, badge_y, bw, badge_h, 6.0, color::with_alpha(badge_col, 0.65));
+            p.text_line(
+                Face::SemiBold,
+                10.5,
+                badge_h,
+                bx + 8.0,
+                badge_y,
+                badge_col,
+                badge_lbl,
+            );
+        }
 
-        let version_val = concat!(
-            "Meridian ",
-            env!("CARGO_PKG_VERSION"),
-            "  ·  Minecraft 26.3"
-        );
+        let cta_h = 32.0;
+        let cta_y = cy_top + card_h - pad - cta_h;
+        let grid_gap_v = if compact_v { 6.0 } else { 10.0 };
+        let rows_top = hdr_y + hdr_h + grid_gap_v;
+        let rows_bottom = cta_y - grid_gap_v;
+        let row_h = ((rows_bottom - rows_top) / 3.0).floor().max(26.0);
+
+        let version_val = concat!("Meridian ", env!("CARGO_PKG_VERSION"), " · MC 26.3");
         let (files_val, files_col) = match setup {
             Setup::Ready => (tr("Ready"), col_success),
             Setup::Running(_) => (tr("Installing"), palette::accent_star()),
@@ -1372,10 +1522,8 @@ impl MobileLauncher {
             .iter()
             .find(|p| p.id == selected_id)
             .or_else(|| profiles.first());
-        let profile_val = active_profile.map_or_else(
-            || selected_id.clone(),
-            |prof| format!("{} ({})", prof.name, profile_stats_line(prof)),
-        );
+        let profile_name = active_profile.map_or_else(|| selected_id.clone(), |p| p.name.clone());
+        let profile_stats = active_profile.map_or_else(String::new, profile_stats_line);
         let cache_val = match self.backend.reclaimable().filter(|&bytes| bytes > 0) {
             Some(bytes) => format_size(bytes),
             None => tr("Clean").to_owned(),
@@ -1390,102 +1538,102 @@ impl MobileLauncher {
                 tr("Modern")
             },
             if self.motion.on.get() {
-                tr("Animations On")
+                tr("Anim On")
             } else {
-                tr("Animations Off")
+                tr("Anim Off")
             }
         );
 
-        let kv_rows: [(&str, String, u32); 5] = [
-            (tr("Version"), version_val.to_owned(), palette::body()),
-            (tr("Game Files"), files_val.to_owned(), files_col),
-            (tr("Active Profile"), profile_val, palette::body()),
-            (tr("Install Cache"), cache_val, palette::body()),
-            (tr("Launcher UI"), ui_val, palette::body()),
+        let cells: [(&str, String, u32); 6] = [
+            ("VERSION", version_val.to_owned(), palette::text()),
+            ("GAME FILES", files_val.to_owned(), files_col),
+            ("ACTIVE PROFILE", profile_name, palette::text()),
+            ("PROFILE STATS", profile_stats, palette::text()),
+            ("INSTALL CACHE", cache_val, palette::text()),
+            ("LAUNCHER UI", ui_val, palette::text()),
         ];
 
         if let Some(p) = ui.paint() {
-            let text_sz = ui_theme::small();
-            for (i, (label, val, val_col)) in kv_rows.iter().enumerate() {
-                let ry = rows_top + i as f32 * row_h;
-                if i + 1 < kv_rows.len() {
+            let col_gap = 16.0;
+            let col_w = (inner_w - col_gap) * 0.5;
+            let key_y_off = if compact_v { 2.0 } else { 4.0 };
+            let val_y_off = if compact_v { 15.0 } else { 19.0 };
+            for (i, (key, val, val_col)) in cells.iter().enumerate() {
+                let row = i / 2;
+                let col = i % 2;
+                let cx = inner_x + col as f32 * (col_w + col_gap);
+                let ry = rows_top + row as f32 * row_h;
+                if row < 2 {
                     p.rounded(
-                        inner_x,
+                        cx,
                         ry + row_h - 1.0,
-                        inner_w,
+                        col_w,
                         1.0,
                         0.0,
                         palette::border_subtle(),
                     );
                 }
-                let lw = p.measure(Face::Medium, text_sz, label);
+                let fit_k = truncate_to_fit(p, Face::Medium, 10.0, key, col_w);
                 p.text_line(
                     Face::Medium,
-                    text_sz,
-                    row_h,
-                    inner_x,
-                    ry,
+                    10.0,
+                    12.0,
+                    cx,
+                    ry + key_y_off,
                     palette::muted(),
-                    label,
+                    &fit_k,
                 );
-                let val_room = (inner_w - lw - 16.0).max(40.0);
-                let fit_v = truncate_to_fit(p, Face::Regular, text_sz, val, val_room);
-                let vw = p.measure(Face::Regular, text_sz, &fit_v);
+                let fit_v = truncate_to_fit(p, Face::Mono, 12.0, val, col_w);
                 p.text_line(
-                    Face::Regular,
-                    text_sz,
-                    row_h,
-                    inner_x + inner_w - vw,
-                    ry,
+                    Face::Mono,
+                    12.0,
+                    16.0,
+                    cx,
+                    ry + val_y_off,
                     *val_col,
                     &fit_v,
                 );
             }
         }
 
-        if self.diagnostics_exporting {
-            if let Some(p) = ui.paint() {
-                p.text_line(
-                    Face::Medium,
-                    ui_theme::sizes().ui,
-                    cta_h,
-                    inner_x,
-                    cta_y,
-                    palette::muted(),
-                    tr("Exporting…"),
-                );
-            }
+        let cta_w = 186.0_f32.min(inner_w * 0.55);
+        let (left_text, left_col) = if self.diagnostics_exporting {
+            (tr("Exporting…").to_owned(), palette::muted())
+        } else if let Some(result) = &self.diagnostics {
+            let (text, ok) = diagnostics_status(result);
+            (text, if ok { col_success } else { col_danger })
         } else {
-            let cta_w = if compact_v { 196.0_f32 } else { 220.0 }.min(inner_w);
+            (tr("Redacted logs & crash reports").to_owned(), palette::muted())
+        };
+        if let Some(p) = ui.paint() {
+            let room = if self.diagnostics_exporting {
+                inner_w
+            } else {
+                (inner_w - cta_w - 12.0).max(40.0)
+            };
+            let fit = truncate_to_fit(p, Face::Regular, 11.0, &left_text, room);
+            p.text_line(
+                Face::Regular,
+                11.0,
+                cta_h,
+                inner_x,
+                cta_y,
+                left_col,
+                &fit,
+            );
+        }
+        if !self.diagnostics_exporting {
             draw_button(
                 ui,
                 hits,
                 ButtonId::ExportDiagnostics,
-                inner_x,
+                inner_x + inner_w - cta_w,
                 cta_y,
                 cta_w,
                 cta_h,
                 Tone::Primary,
                 tr("Export Diagnostics ZIP"),
             );
-            if let Some(result) = &self.diagnostics
-                && let Some(p) = ui.paint()
-            {
-                let (text, ok) = diagnostics_status(result);
-                let ink = if ok { col_success } else { col_danger };
-                let sx = inner_x + cta_w + 12.0;
-                let room = (inner_x + inner_w - sx).max(0.0);
-                let fit = truncate_to_fit(p, Face::Regular, ui_theme::small(), &text, room);
-                p.text_line(
-                    Face::Regular,
-                    ui_theme::small(),
-                    cta_h,
-                    sx,
-                    cta_y,
-                    ink,
-                    &fit,
-                );
-            }
         }
     }
 }
