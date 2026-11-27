@@ -1,4 +1,4 @@
-//! Each account's four saved skin slots (`<root>/skins/<account>/slot-0..3.png` and `slots.json`).
+//! Each account's six saved skin slots (`<root>/skins/<account>/slot-0..5.png` and `slots.json`).
 use super::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -9,13 +9,13 @@ const META: &str = "slots.json";
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Meta {
     /// Each slot's arm type (`Some(true)` for slim, `Some(false)` for classic).
-    slots: [Option<bool>; 4],
-    /// Which slot (0..4) the account is wearing.
+    slots: Vec<Option<bool>>,
+    /// Which slot (0..6) the account is wearing.
     worn: Option<usize>,
 }
 
 #[derive(Default)]
-pub(super) struct Store(Mutex<BTreeMap<String, [Option<SkinSlot>; 4]>>);
+pub(super) struct Store(Mutex<BTreeMap<String, [Option<SkinSlot>; SKIN_SLOTS]>>);
 
 pub(super) fn account_key(entry: &Remembered) -> Option<String> {
     match entry {
@@ -51,7 +51,7 @@ fn read_skin_file(path: &Path) -> Option<(Vec<u8>, Arc<[u8]>)> {
     Some((png, skin))
 }
 
-fn load_from_disk(dir: &Path) -> Option<[Option<SkinSlot>; 4]> {
+fn load_from_disk(dir: &Path) -> Option<[Option<SkinSlot>; SKIN_SLOTS]> {
     let meta_path = dir.join(META);
     if !meta_path.is_file() {
         return None;
@@ -61,7 +61,7 @@ fn load_from_disk(dir: &Path) -> Option<[Option<SkinSlot>; 4]> {
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
     Some(std::array::from_fn(|i| {
-        let slim = meta.slots[i]?;
+        let slim = meta.slots.get(i).copied().flatten()?;
         let (png, skin) = read_skin_file(&dir.join(format!("slot-{i}.png")))?;
         Some(SkinSlot {
             png,
@@ -110,9 +110,9 @@ fn seed_slot(
     }
 }
 
-fn write_meta(dir: &Path, slots: &[Option<SkinSlot>; 4]) -> Result<(), String> {
+fn write_meta(dir: &Path, slots: &[Option<SkinSlot>; SKIN_SLOTS]) -> Result<(), String> {
     let meta = Meta {
-        slots: std::array::from_fn(|i| slots[i].as_ref().map(|s| s.slim)),
+        slots: slots.iter().map(|s| s.as_ref().map(|s| s.slim)).collect(),
         worn: slots
             .iter()
             .position(|s| s.as_ref().is_some_and(|s| s.worn)),
@@ -127,9 +127,9 @@ impl Store {
         root: &Path,
         entry: &Remembered,
         downloaded: impl FnOnce() -> Option<(Arc<[u8]>, Arc<[u8]>)>,
-    ) -> [Option<SkinSlot>; 4] {
+    ) -> [Option<SkinSlot>; SKIN_SLOTS] {
         let Some(key) = account_key(entry) else {
-            return [None, None, None, None];
+            return std::array::from_fn(|_| None);
         };
         if let Some(cached) = self.0.lock().unwrap().get(&key) {
             return cached.clone();
@@ -140,7 +140,7 @@ impl Store {
             return loaded;
         }
         let Some((png, skin, slim)) = seed_slot(root, entry, downloaded()) else {
-            return [None, None, None, None];
+            return std::array::from_fn(|_| None);
         };
         let seeded = [
             Some(SkinSlot {
@@ -149,6 +149,8 @@ impl Store {
                 slim,
                 worn: true,
             }),
+            None,
+            None,
             None,
             None,
             None,
@@ -170,7 +172,7 @@ impl Store {
         slim: bool,
         downloaded: impl FnOnce() -> Option<(Arc<[u8]>, Arc<[u8]>)>,
     ) -> Result<(), String> {
-        if slot >= 4 {
+        if slot >= SKIN_SLOTS {
             return Err("Invalid skin slot.".into());
         }
         if png.len() > account::skins::MAX_PNG {
@@ -247,8 +249,14 @@ mod tests {
         let store = Store::default();
         // Before Setup prepares the default skins (and before the Microsoft skin downloads),
         // slot 1 stays empty rather than locking in a missing skin.
-        assert_eq!(store.get(&root, &steve, || None), [None, None, None, None]);
-        assert_eq!(store.get(&root, &ms, || None), [None, None, None, None]);
+        assert_eq!(
+            store.get(&root, &steve, || None),
+            [None, None, None, None, None, None]
+        );
+        assert_eq!(
+            store.get(&root, &ms, || None),
+            [None, None, None, None, None, None]
+        );
 
         // Once the game's default skin for Steve (`entity/player/wide/efe`) is in resources,
         // slot 1 seeds from it and marks it worn.
@@ -271,19 +279,28 @@ mod tests {
         assert!(ms_slots[0].as_ref().unwrap().slim);
         assert!(ms_slots[0].as_ref().unwrap().worn);
 
-        // Saving into slot 2 keeps slot 1 and moves `worn` to slot 2; Alex's slots stay separate.
+        // Saving into slot 2 and slot 6 keeps prior slots, moves `worn`, and rejects slot 7.
         let png_two = sample_png([90, 100, 110, 255]);
         store
             .save(&root, &steve, 1, png_two.clone(), true, || None)
             .unwrap();
+        let png_six = sample_png([120, 130, 140, 255]);
+        store
+            .save(&root, &steve, 5, png_six.clone(), false, || None)
+            .unwrap();
+        assert!(store.save(&root, &steve, SKIN_SLOTS, png_six.clone(), false, || None).is_err());
+
         let reloaded = Store::default().get(&root, &steve, || None);
         assert!(!reloaded[0].as_ref().unwrap().worn);
         assert_eq!(reloaded[1].as_ref().unwrap().png, png_two);
         assert!(reloaded[1].as_ref().unwrap().slim);
-        assert!(reloaded[1].as_ref().unwrap().worn);
+        assert!(!reloaded[1].as_ref().unwrap().worn);
+        assert_eq!(reloaded[5].as_ref().unwrap().png, png_six);
+        assert!(!reloaded[5].as_ref().unwrap().slim);
+        assert!(reloaded[5].as_ref().unwrap().worn);
         assert_eq!(
             Store::default().get(&root, &alex, || None),
-            [None, None, None, None]
+            [None, None, None, None, None, None]
         );
 
         // A corrupt slot PNG reads as an empty slot while the other slots keep working.
@@ -292,6 +309,27 @@ mod tests {
         let after_corrupt = Store::default().get(&root, &steve, || None);
         assert!(after_corrupt[0].is_some());
         assert!(after_corrupt[1].is_none());
+        assert!(after_corrupt[5].is_some());
+
+        // Legacy 4-slot JSON on disk deserializes cleanly into 6 slots with slots 4..6 padded as None.
+        let legacy = Remembered::Offline {
+            name: "Legacy4".into(),
+        };
+        let legacy_dir = slot_dir(&root, &account_key(&legacy).unwrap());
+        sources::write_file(&legacy_dir.join("slot-0.png"), &png_default).unwrap();
+        sources::write_file(&legacy_dir.join("slot-1.png"), &png_two).unwrap();
+        sources::write_file(
+            &legacy_dir.join(META),
+            br#"{"slots":[false,true,null,null],"worn":1}"#,
+        )
+        .unwrap();
+        let legacy_slots = Store::default().get(&root, &legacy, || None);
+        assert!(legacy_slots[0].is_some());
+        assert!(!legacy_slots[0].as_ref().unwrap().worn);
+        assert!(!legacy_slots[0].as_ref().unwrap().slim);
+        assert!(legacy_slots[1].as_ref().unwrap().worn);
+        assert!(legacy_slots[1].as_ref().unwrap().slim);
+        assert!(legacy_slots[2..].iter().all(Option::is_none));
 
         let _ = fs::remove_dir_all(&root);
     }

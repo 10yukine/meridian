@@ -10,12 +10,6 @@ use crate::launcher_backend::{
 };
 use crate::ui_theme::{self, Face, color};
 
-fn draw_card_accent(ui: &mut Canvas<'_, '_>, x: f32, y: f32, w: f32, col: u32) {
-    if let Some(p) = ui.paint() {
-        p.rounded(x + 14.0, y, (w - 28.0).max(0.0), 2.0, 1.0, col);
-    }
-}
-
 impl MobileLauncher {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_welcome(
@@ -207,10 +201,24 @@ impl MobileLauncher {
         let card_h = needed_h.min(avail_h);
         let cy_top = y + ((avail_h - card_h) * 0.5).max(0.0).round();
         draw_plate(ui, card_x, cy_top, card_w, card_h, palette::border());
-        draw_card_accent(ui, card_x, cy_top, card_w, palette::accent());
 
+        let count = self.offline_name.chars().count();
+        let counter = format!("{count}/16");
+        let counter_col = if !valid && !self.offline_name.is_empty() {
+            col_danger
+        } else {
+            palette::muted()
+        };
         let mut cy = cy_top + pad_y;
         if let Some(p) = ui.paint() {
+            let cw = p.measure(Face::Mono, ui_theme::small(), &counter);
+            let fit_title = truncate_to_fit(
+                p,
+                Face::SemiBold,
+                title_sz,
+                tr("Choose Offline Name"),
+                (inner_w - cw - 12.0).max(60.0),
+            );
             p.text_line(
                 Face::SemiBold,
                 title_sz,
@@ -218,7 +226,16 @@ impl MobileLauncher {
                 inner_x,
                 cy,
                 palette::text(),
-                tr("Choose Offline Name"),
+                &fit_title,
+            );
+            p.text_line(
+                Face::Mono,
+                ui_theme::small(),
+                title_h,
+                inner_x + inner_w - cw,
+                cy,
+                counter_col,
+                &counter,
             );
         }
         cy += title_h;
@@ -318,7 +335,6 @@ impl MobileLauncher {
         let card_h = needed_h.min(avail_h);
         let cy_top = y + ((avail_h - card_h) * 0.5).max(0.0).round();
         draw_plate(ui, card_x, cy_top, card_w, card_h, palette::border());
-        draw_card_accent(ui, card_x, cy_top, card_w, palette::accent());
 
         let mut cy = cy_top + pad_y;
         if let Some(p) = ui.paint() {
@@ -469,7 +485,6 @@ impl MobileLauncher {
                     (pad * 2.0 + dots_h + gap1 + title_h + sub_h + gap2 + btn_h).min(avail_h);
                 let cy_top = y + ((avail_h - card_h) * 0.5).max(0.0).round();
                 draw_plate(ui, card_x, cy_top, card_w, card_h, palette::border());
-                draw_card_accent(ui, card_x, cy_top, card_w, palette::accent());
 
                 let mut cy = cy_top + pad;
                 if let Some(p) = ui.paint() {
@@ -571,7 +586,6 @@ impl MobileLauncher {
                     .min(avail_h);
                 let cy_top = y + ((avail_h - card_h) * 0.5).max(0.0).round();
                 draw_plate(ui, card_x, cy_top, card_w, card_h, palette::border());
-                draw_card_accent(ui, card_x, cy_top, card_w, palette::accent());
 
                 let mut cy = cy_top + pad;
                 if let Some(p) = ui.paint() {
@@ -725,13 +739,6 @@ impl MobileLauncher {
                 let card_h = (content_h + 2.0 * pad).min(avail_h);
                 let cy_top = y + ((avail_h - card_h) * 0.5).max(0.0).round();
                 draw_plate(ui, card_x, cy_top, card_w, card_h, palette::border());
-                draw_card_accent(
-                    ui,
-                    card_x,
-                    cy_top,
-                    card_w,
-                    color::hex(crate::menu_style::get().settings.danger, 220),
-                );
                 let cy = cy_top + pad;
 
                 if let Some(p) = ui.paint() {

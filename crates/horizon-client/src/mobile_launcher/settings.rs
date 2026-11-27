@@ -2,12 +2,13 @@
 
 use super::widgets::{
     Canvas, HitRect, Tone, account_provider_tag, account_short, blank_skin, draw_button,
-    draw_input_box, draw_plate, draw_player_head, draw_skin_3d, draw_switch, format_size, palette,
-    truncate_to_fit, wrap_lines,
+    draw_icon_star_diamond, draw_input_box, draw_plate, draw_player_head, draw_skin_3d,
+    draw_switch, draw_turntable_glow, format_size, palette, profile_stats_line, truncate_to_fit,
+    wrap_lines,
 };
 use super::{ButtonId, MobileLauncher, SettingsTab};
 use crate::launcher_backend::{
-    Account, ImportKind, Language, LanguageDownload, Setup, SkinUpload,
+    Account, ImportKind, Language, LanguageDownload, Profile, SKIN_SLOTS, Setup, SkinUpload,
     i18n::{self, tr, trf},
 };
 use crate::ui_theme::{self, Face, color};
@@ -33,20 +34,13 @@ impl MobileLauncher {
         let ix = x;
         let pad_v = if compact_v { 4.0 } else { 8.0 };
         let cy = y + pad_v;
-
-        // The whole figure, head to feet: the chosen file until it is put on, else the selected
-        // slot's skin, or the account's own (its face alone until that has loaded).
         let tile_h = (y + avail_h - cy - pad_v).max(80.0);
-        // Room for the figure turned and tilted: about 34 pixels tall, 18 wide.
-        let max_texel = (((w * 0.28) - 32.0) / 16.0).floor().max(2.0);
-        let texel = ((tile_h - 20.0) / 34.0).floor().clamp(2.0, max_texel);
-        let tile_w = 16.0 * texel + 32.0;
 
         let slots = account
             .as_ref()
             .map(|a| self.backend.skin_slots(a))
             .unwrap_or_default();
-        let selected_idx = self.skin_slot.min(3);
+        let selected_idx = self.skin_slot.min(SKIN_SLOTS - 1);
         let selected_slot = slots[selected_idx].as_ref();
         let effective_slim = match (
             self.skin_pick.is_some() || self.skin_slim_edited,
@@ -79,9 +73,6 @@ impl MobileLauncher {
         let provider = account
             .as_ref()
             .map_or(tr("Not signed in"), account_provider_tag);
-        let col_gap = if w < 760.0 { 18.0 } else { 24.0 };
-        let tx = ix + tile_w + col_gap;
-        let ctl_w = (w * 0.25).clamp(168.0, 210.0);
         // Opening Skins turns the figure in to where it rests (0.9 s).
         let (page, _, since) = self.page_motion.get();
         let turned = if page == super::Route::Skins {
@@ -90,12 +81,41 @@ impl MobileLauncher {
             1.0
         };
 
+        let ms_or_offline = matches!(
+            account,
+            Some(Account::Microsoft { .. } | Account::Offline { .. })
+        );
+        let ctl_x = ix;
+        let (ctl_w, mid_x, mid_w, wardrobe) = if ms_or_offline {
+            let col_gap = if w < 720.0 { 12.0 } else { 18.0 };
+            let ctl_w = (w * 0.27).clamp(160.0, 224.0);
+            let gw = (w * 0.40).clamp(196.0, 336.0);
+            let gx = ix + w - gw;
+            let mid_x = ctl_x + ctl_w + col_gap;
+            let mid_w = (gx - col_gap - mid_x).max(96.0);
+            (ctl_w, mid_x, mid_w, Some((gx, gw)))
+        } else {
+            let col_gap = if w < 720.0 { 16.0 } else { 24.0 };
+            let ctl_w = (w * 0.36).clamp(180.0, 260.0).min((w - 112.0).max(140.0));
+            let mid_x = ctl_x + ctl_w + col_gap;
+            let mid_w = (ix + w - mid_x).max(96.0);
+            (ctl_w, mid_x, mid_w, None)
+        };
+
+        let texel = ((tile_h - 8.0) / 33.0)
+            .floor()
+            .min(((mid_w - 8.0) / 16.5).floor())
+            .clamp(2.0, 14.0);
+
         if let Some(p) = ui.paint() {
+            let model_cx = mid_x + mid_w * 0.5;
+            let model_cy = cy + tile_h * 0.5;
+            draw_turntable_glow(p, model_cx, model_cy, (tile_h * 0.42).min(mid_w * 0.52));
             if let Some((skin, slim)) = &skin {
                 draw_skin_3d(
                     p,
-                    ix + (tile_w * 0.5).round(),
-                    cy + (tile_h * 0.5).round(),
+                    model_cx.round(),
+                    model_cy.round(),
                     texel,
                     skin,
                     *slim,
@@ -104,56 +124,110 @@ impl MobileLauncher {
                 );
             } else {
                 let head = account.as_ref().and_then(|a| self.backend.player_head(a));
-                let head_sz = (tile_w - 40.0).min(104.0);
+                let head_sz = (mid_w - 16.0).min(tile_h - 16.0).clamp(48.0, 128.0);
                 draw_player_head(
                     p,
-                    ix + ((tile_w - head_sz) * 0.5).round(),
-                    cy + ((tile_h - head_sz) * 0.5).round(),
+                    (model_cx - head_sz * 0.5).round(),
+                    (model_cy - head_sz * 0.5).round(),
                     head_sz,
                     head.as_ref(),
                     name,
                 );
             }
+        }
+
+        let upload = self.backend.skin_upload();
+        let slot_dirty = self.skin_pick.is_some()
+            || selected_slot.is_some_and(|s| s.slim != effective_slim);
+        let show_retry = ms_or_offline
+            && !self.skin_uploading
+            && (self.skin_retry || matches!(&upload, SkinUpload::Failed(_)));
+        let upload_status = if !ms_or_offline {
+            None
+        } else if self.skin_uploading {
+            Some((tr("Putting it on…").to_owned(), palette::muted()))
+        } else {
+            match &upload {
+                SkinUpload::Failed(why) => Some((why.clone(), col_danger)),
+                SkinUpload::Done if !slot_dirty => {
+                    Some((tr("Skin updated.").to_owned(), col_success))
+                }
+                _ => None,
+            }
+        };
+        let status = self
+            .skin_error
+            .clone()
+            .map(|why| (why, col_danger))
+            .or(upload_status);
+
+        let head_h = if compact_v { 46.0 } else { 52.0 };
+        let btn_gap = if compact_v { 6.0 } else { 10.0 };
+        let status_h = if status.is_some() { 22.0 } else { 0.0 };
+        let (btn_h, stack_h) = if ms_or_offline {
+            let n_btns = 2 + usize::from(show_retry);
+            let btn_h = ((tile_h - head_h - status_h - btn_gap * (n_btns as f32 - 1.0))
+                / n_btns as f32)
+                .floor()
+                .clamp(26.0, if compact_v { 36.0 } else { 40.0 });
+            let stack_h =
+                head_h + n_btns as f32 * btn_h + (n_btns as f32 - 1.0) * btn_gap + status_h;
+            (btn_h, stack_h)
+        } else if matches!(account, Some(Account::Ely { .. })) {
+            let btn_h = if compact_v { 36.0_f32 } else { 40.0 }
+                .min((tile_h - head_h - status_h).max(28.0));
+            (btn_h, head_h + btn_h + status_h)
+        } else {
+            (0.0, head_h + status_h)
+        };
+        let start_y = if compact_v {
+            cy
+        } else {
+            (cy + ((tile_h - stack_h) * 0.5).max(0.0))
+                .clamp(cy, (cy + tile_h - stack_h).max(cy))
+                .round()
+        };
+
+        if let Some(p) = ui.paint() {
             let fit_name = truncate_to_fit(p, Face::SemiBold, 20.0, name, ctl_w);
             p.text_line(
                 Face::SemiBold,
                 20.0,
                 26.0,
-                tx,
-                cy + 2.0,
+                ctl_x,
+                start_y,
                 palette::text(),
                 &fit_name,
             );
+            let sub = if ms_or_offline {
+                format!(
+                    "{provider} · Slot {} · {}",
+                    selected_idx + 1,
+                    tr("Auto-saved")
+                )
+            } else {
+                provider.to_owned()
+            };
+            let fit_sub = truncate_to_fit(p, Face::Regular, ui_theme::small(), &sub, ctl_w);
             p.text_line(
                 Face::Regular,
                 ui_theme::small(),
                 18.0,
-                tx,
-                cy + 28.0,
+                ctl_x,
+                start_y + 26.0,
                 palette::muted(),
-                provider,
+                &fit_sub,
             );
         }
 
-        let head_h = if compact_v { 50.0 } else { 58.0 };
-        let mut by = cy + head_h;
-        let btn_gap = if compact_v { 8.0 } else { 10.0 };
-        let max_btn_h = if compact_v { 38.0 } else { 42.0 };
-        let btn_h = ((tile_h - head_h - 24.0 - 2.0 * btn_gap) / 3.0)
-            .floor()
-            .clamp(28.0, max_btn_h);
-        let upload = self.backend.skin_upload();
-        let mut status_room = (x + w - 22.0 - tx).max(0.0);
-        let status = match account {
+        let mut by = start_y + head_h;
+        match account {
             Some(Account::Microsoft { .. } | Account::Offline { .. }) => {
-                let gx = tx + ctl_w + col_gap;
-                status_room = (gx - 8.0 - tx).max(ctl_w);
-
                 draw_button(
                     ui,
                     hits,
                     ButtonId::PickSkin,
-                    tx,
+                    ctl_x,
                     by,
                     ctl_w,
                     btn_h,
@@ -169,7 +243,7 @@ impl MobileLauncher {
                         Some(ButtonId::SkinArms(false)),
                         Some(ButtonId::SkinArms(true)),
                     ],
-                    tx,
+                    ctl_x,
                     by,
                     ctl_w,
                     btn_h,
@@ -178,150 +252,121 @@ impl MobileLauncher {
                 );
                 by += btn_h + btn_gap;
 
-                let slot_dirty = self.skin_pick.is_some()
-                    || selected_slot.is_some_and(|s| s.slim != effective_slim);
-                let dirty = slot_dirty || self.skin_retry || selected_slot.is_some_and(|s| !s.worn);
-                let has_png = self.skin_pick.is_some() || selected_slot.is_some();
-                let can_save = !self.skin_uploading && dirty && has_png;
-
-                if can_save {
+                if show_retry {
                     draw_button(
                         ui,
                         hits,
                         ButtonId::UseSkin,
-                        tx,
+                        ctl_x,
                         by,
                         ctl_w,
                         btn_h,
                         Tone::Primary,
-                        tr("Save"),
+                        tr("Retry Save"),
                     );
-                } else if let Some(p) = ui.paint() {
-                    p.rounded(tx, by, ctl_w, btn_h, 10.0, palette::surface());
-                    p.border(tx, by, ctl_w, btn_h, 10.0, palette::border_subtle());
-                    let label = if self.skin_uploading {
-                        tr("Saving…")
-                    } else {
-                        tr("Save")
-                    };
-                    let tw = p.measure(Face::Medium, ui_theme::sizes().ui, label);
-                    let lx = tx + ((ctl_w - tw) * 0.5).round();
-                    p.text_line(
-                        Face::Medium,
-                        ui_theme::sizes().ui,
-                        btn_h,
-                        lx,
-                        by,
-                        palette::muted(),
-                        label,
-                    );
+                    by += btn_h + btn_gap;
                 }
 
-                // Four saved-skin slots (2x2) on the right.
-                let gw = (x + w - gx).max(120.0);
-                let slot_gap = if compact_v { 8.0 } else { 12.0 };
-                let slot_w = ((gw - slot_gap) * 0.5).floor().max(54.0);
-                let slot_h = ((tile_h - slot_gap) * 0.5).floor().max(44.0);
-                let slot_texel = ((slot_h - 24.0) / 34.0).floor().max(1.5);
-                for (i, slot) in slots.iter().enumerate() {
-                    let sx = gx + (i % 2) as f32 * (slot_w + slot_gap);
-                    let sy = cy + (i / 2) as f32 * (slot_h + slot_gap);
-                    let hit = HitRect {
-                        id: ButtonId::SkinSlot(i),
-                        x: sx,
-                        y: sy,
-                        w: slot_w,
-                        h: slot_h,
-                    };
-                    if let Some(p) = ui.paint() {
-                        let selected = i == selected_idx;
-                        let hovered = hit.contains(p.cursor);
-                        let (fill, border_col) = match (selected, hovered) {
-                            (true, true) => (
-                                color::with_alpha(palette::accent(), 0.26),
-                                palette::accent_star(),
-                            ),
-                            (true, false) => (
-                                color::with_alpha(palette::accent(), 0.18),
-                                palette::accent_star(),
-                            ),
-                            (false, true) => (palette::surface_hover(), palette::accent()),
-                            (false, false) => (palette::card(), palette::border()),
+                if let Some((gx, gw)) = wardrobe {
+                    // Six saved-skin slots (3x2) on the right.
+                    let slot_gap = if compact_v { 6.0 } else { 8.0 };
+                    let slot_w = ((gw - 2.0 * slot_gap) / 3.0).floor().max(54.0);
+                    let slot_h = ((tile_h - slot_gap) * 0.5).floor().max(48.0);
+                    let slot_texel = ((slot_h - 14.0) / 33.0)
+                        .min((slot_w - 10.0) / 17.0)
+                        .clamp(1.5, 6.0);
+                    for (i, slot) in slots.iter().enumerate().take(SKIN_SLOTS) {
+                        let sx = gx + (i % 3) as f32 * (slot_w + slot_gap);
+                        let sy = cy + (i / 3) as f32 * (slot_h + slot_gap);
+                        let hit = HitRect {
+                            id: ButtonId::SkinSlot(i),
+                            x: sx,
+                            y: sy,
+                            w: slot_w,
+                            h: slot_h,
                         };
-                        p.rounded(sx, sy, slot_w, slot_h, 12.0, fill);
-                        p.border(sx, sy, slot_w, slot_h, 12.0, border_col);
+                        if let Some(p) = ui.paint() {
+                            let selected = i == selected_idx;
+                            let hovered = hit.contains(p.cursor);
+                            let (fill, border_col) = match (selected, hovered) {
+                                (true, true) => (
+                                    color::with_alpha(palette::accent(), 0.26),
+                                    palette::accent_star(),
+                                ),
+                                (true, false) => (
+                                    color::with_alpha(palette::accent(), 0.18),
+                                    palette::accent_star(),
+                                ),
+                                (false, true) => (palette::surface_hover(), palette::accent()),
+                                (false, false) => (palette::card(), palette::border()),
+                            };
+                            p.rounded(sx, sy, slot_w, slot_h, 10.0, fill);
+                            p.border(sx, sy, slot_w, slot_h, 10.0, border_col);
 
-                        let fcx = sx + (slot_w * 0.5).round();
-                        let fcy = sy + (slot_h * 0.5 + 4.0).round();
-                        if let Some(saved) = slot {
-                            draw_skin_3d(
-                                p,
-                                fcx,
-                                fcy,
-                                slot_texel,
-                                &saved.skin,
-                                saved.slim,
-                                0.45,
-                                0.18,
-                            );
-                        } else {
-                            draw_skin_3d(p, fcx, fcy, slot_texel, blank_skin(), false, 0.45, 0.18);
-                        }
+                            let fcx = sx + (slot_w * 0.5).round();
+                            let fcy = sy + (slot_h * 0.5 + 4.0).round();
+                            if let Some(saved) = slot {
+                                draw_skin_3d(
+                                    p,
+                                    fcx,
+                                    fcy,
+                                    slot_texel,
+                                    &saved.skin,
+                                    saved.slim,
+                                    0.45,
+                                    0.18,
+                                );
+                            } else {
+                                draw_skin_3d(
+                                    p,
+                                    fcx,
+                                    fcy,
+                                    slot_texel,
+                                    blank_skin(),
+                                    false,
+                                    0.45,
+                                    0.18,
+                                );
+                            }
 
-                        let num = ["1", "2", "3", "4"][i];
-                        let num_ink = if selected {
-                            palette::text()
-                        } else {
-                            palette::muted()
-                        };
-                        p.text_line(
-                            Face::Medium,
-                            ui_theme::small(),
-                            18.0,
-                            sx + 10.0,
-                            sy + 5.0,
-                            num_ink,
-                            num,
-                        );
-                        // Unsaved changes show on Save (primary), not as a dot here.
-                        if slot.as_ref().is_some_and(|s| s.worn) {
-                            let tag = tr("Worn");
-                            let tw = p.measure(Face::Medium, ui_theme::small(), tag);
+                            let num = ["1", "2", "3", "4", "5", "6"][i];
+                            let num_ink = if selected {
+                                palette::text()
+                            } else {
+                                palette::muted()
+                            };
                             p.text_line(
                                 Face::Medium,
                                 ui_theme::small(),
                                 18.0,
-                                sx + slot_w - tw - 10.0,
-                                sy + 5.0,
-                                col_success,
-                                tag,
-                            );
-                        } else if slot.is_none() {
-                            let plus = "+";
-                            let pw = p.measure(Face::SemiBold, 16.0, plus);
-                            p.text_line(
-                                Face::SemiBold,
-                                16.0,
-                                18.0,
-                                sx + slot_w - pw - 10.0,
-                                sy + 5.0,
+                                sx + 7.0,
+                                sy + 4.0,
                                 num_ink,
-                                plus,
+                                num,
                             );
+                            if slot.as_ref().is_some_and(|s| s.worn) {
+                                draw_icon_star_diamond(
+                                    p,
+                                    sx + slot_w - 13.0,
+                                    sy + 12.0,
+                                    12.0,
+                                    col_success,
+                                );
+                            } else if slot.is_none() {
+                                let plus = "+";
+                                let pw = p.measure(Face::SemiBold, 15.0, plus);
+                                p.text_line(
+                                    Face::SemiBold,
+                                    15.0,
+                                    18.0,
+                                    sx + slot_w - pw - 7.0,
+                                    sy + 3.0,
+                                    num_ink,
+                                    plus,
+                                );
+                            }
                         }
-                    }
-                    hits.push(hit);
-                }
-
-                if self.skin_uploading {
-                    Some((tr("Putting it on…").to_owned(), palette::muted()))
-                } else {
-                    match upload {
-                        SkinUpload::Failed(why) => Some((why, col_danger)),
-                        SkinUpload::Done if !slot_dirty => {
-                            Some((tr("Skin updated.").to_owned(), col_success))
-                        }
-                        _ => None,
+                        hits.push(hit);
                     }
                 }
             }
@@ -330,30 +375,26 @@ impl MobileLauncher {
                     ui,
                     hits,
                     ButtonId::OpenElySkins,
-                    tx,
+                    ctl_x,
                     by,
-                    210.0,
+                    ctl_w.min(220.0),
                     btn_h,
                     Tone::Secondary,
                     tr("Change Skin on ely.by"),
                 );
-                None
+                by += btn_h + btn_gap;
             }
-            None => None,
-        };
-        let status = self
-            .skin_error
-            .clone()
-            .map(|why| (why, col_danger))
-            .or(status);
+            None => {}
+        }
+
         if let (Some((text, col)), Some(p)) = (status, ui.paint()) {
-            let fit = truncate_to_fit(p, Face::Regular, ui_theme::small(), &text, status_room);
+            let fit = truncate_to_fit(p, Face::Regular, ui_theme::small(), &text, ctl_w);
             p.text_line(
                 Face::Regular,
                 ui_theme::small(),
                 18.0,
-                tx,
-                by + btn_h + 6.0,
+                ctl_x,
+                by,
                 col,
                 &fit,
             );
@@ -390,9 +431,13 @@ impl MobileLauncher {
             draw_plate(ui, x, cy_top, w, card_h, palette::border());
         }
 
-        let inset = if onboarding { 22.0 } else { 0.0 };
-        let inner_x = x + inset;
-        let inner_w = w - inset * 2.0;
+        let (inner_x, inner_w) = if onboarding {
+            let inset = 22.0;
+            (x + inset, w - inset * 2.0)
+        } else {
+            let shell_w = w.min(740.0);
+            (x + ((w - shell_w) * 0.5).round(), shell_w)
+        };
         let mut cy = cy_top
             + if onboarding {
                 if compact_v { 10.0 } else { 20.0 }
@@ -428,8 +473,8 @@ impl MobileLauncher {
 
         // One list: each row's name on the left, its control in one column on the right that
         // every row shares.
-        let row_h: f32 = if compact_v { 38.0 } else { 42.0 };
-        let ctl_h: f32 = if compact_v { 30.0 } else { 34.0 };
+        let row_h: f32 = if compact_v { 35.0 } else { 42.0 };
+        let ctl_h: f32 = if compact_v { 28.0 } else { 34.0 };
         let col_w = (inner_w * 0.42).clamp(200.0, 320.0);
         let col_x = inner_x + inner_w - col_w;
         let card_end = cy_top + card_h - 6.0;
@@ -443,7 +488,7 @@ impl MobileLauncher {
         let active_tab = if onboarding || typing_args {
             SettingsTab::Launcher
         } else {
-            let tab_h = if compact_v { 28.0 } else { 32.0 };
+            let tab_h = if compact_v { 26.0 } else { 32.0 };
             let mut tx = inner_x;
             for (tab, label) in [
                 (SettingsTab::Launcher, tr("Launcher")),
@@ -468,7 +513,7 @@ impl MobileLauncher {
                 );
                 tx += tw + 6.0;
             }
-            cy += tab_h + 6.0;
+            cy += tab_h + if compact_v { 4.0 } else { 6.0 };
             self.settings_tab
         };
 
@@ -574,7 +619,7 @@ impl MobileLauncher {
                     opts.auto_jump,
                 ),
             ];
-            let g_row_h: f32 = if compact_v { 44.0 } else { 48.0 };
+            let g_row_h: f32 = if compact_v { 40.0 } else { 48.0 };
             let total = items.len() + usize::from(self.game_options_error.is_some());
             let mut rows = Rows {
                 skip: self.page_offset().min(total.saturating_sub(1)),
@@ -601,7 +646,7 @@ impl MobileLauncher {
                             ui_size,
                             20.0,
                             inner_x,
-                            ry + if compact_v { 3.0 } else { 5.0 },
+                            ry + if compact_v { 2.0 } else { 5.0 },
                             palette::text(),
                             &fit_t,
                         );
@@ -612,7 +657,7 @@ impl MobileLauncher {
                             ui_theme::small(),
                             16.0,
                             inner_x,
-                            ry + if compact_v { 23.0 } else { 26.0 },
+                            ry + if compact_v { 20.0 } else { 26.0 },
                             palette::muted(),
                             &fit_d,
                         );
@@ -655,7 +700,7 @@ impl MobileLauncher {
         if active_tab == SettingsTab::Files {
             let profile = self.backend.selected_profile();
             let worlds = self.backend.profile_worlds(&profile);
-            let f_row_h: f32 = if compact_v { 40.0 } else { 44.0 };
+            let f_row_h: f32 = if compact_v { 36.0 } else { 44.0 };
             let status_shown = self.file_busy || self.file_status.is_some();
             let total = 5 + usize::from(status_shown);
             let mut rows = Rows {
@@ -941,8 +986,15 @@ impl MobileLauncher {
                 if self.diagnostics_exporting {
                     value(ui, cy, tr("Exporting…"), palette::muted());
                 } else {
-                    let btn_x =
-                        buttons(ui, hits, cy, &[(ButtonId::ExportDiagnostics, tr("Export"))]);
+                    let btn_x = buttons(
+                        ui,
+                        hits,
+                        cy,
+                        &[
+                            (ButtonId::OpenHealthModal, tr("Health")),
+                            (ButtonId::ExportDiagnostics, tr("Export")),
+                        ],
+                    );
                     if let Some(result) = &self.diagnostics
                         && let Some(p) = ui.paint()
                     {
@@ -1245,6 +1297,195 @@ impl MobileLauncher {
                 hits.push(hit);
             }
             ry += step;
+        }
+    }
+
+    /// Runtime Health modal: version, game files, active profile, install cache, launcher UI,
+    /// and a quick diagnostics ZIP export CTA.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_health_modal(
+        &self,
+        ui: &mut Canvas<'_, '_>,
+        hits: &mut Vec<HitRect>,
+        x: f32,
+        y: f32,
+        w: f32,
+        avail_h: f32,
+        setup: &Setup,
+        profiles: &[Profile],
+        col_success: u32,
+        col_danger: u32,
+    ) {
+        let compact_v = avail_h < 300.0;
+        let pad = if compact_v { 14.0 } else { 20.0 };
+        let card_h = (if compact_v { 226.0_f32 } else { 286.0 }).min(avail_h);
+        let cy_top = y + ((avail_h - card_h) * 0.5).max(0.0).round();
+        draw_plate(ui, x, cy_top, w, card_h, palette::border());
+
+        let inner_x = x + pad;
+        let inner_w = (w - pad * 2.0).max(160.0);
+        let hdr_h = if compact_v { 30.0 } else { 36.0 };
+        let hdr_y = cy_top + pad;
+        if let Some(p) = ui.paint() {
+            p.text_line(
+                Face::SemiBold,
+                if compact_v { 18.0 } else { 20.0 },
+                hdr_h,
+                inner_x,
+                hdr_y,
+                palette::text(),
+                tr("Runtime Health"),
+            );
+        }
+        let done_w = 78.0;
+        draw_button(
+            ui,
+            hits,
+            ButtonId::CloseHealthModal,
+            inner_x + inner_w - done_w,
+            hdr_y,
+            done_w,
+            hdr_h,
+            Tone::Secondary,
+            tr("Done"),
+        );
+
+        let cta_h = if compact_v { 34.0 } else { 38.0 };
+        let cta_y = cy_top + card_h - pad - cta_h;
+        let rows_top = hdr_y + hdr_h + if compact_v { 6.0 } else { 10.0 };
+        let rows_bottom = cta_y - if compact_v { 6.0 } else { 10.0 };
+        let row_h = ((rows_bottom - rows_top) / 5.0).floor().clamp(20.0, 34.0);
+
+        let version_val = concat!(
+            "Meridian ",
+            env!("CARGO_PKG_VERSION"),
+            "  ·  Minecraft 26.3"
+        );
+        let (files_val, files_col) = match setup {
+            Setup::Ready => (tr("Ready"), col_success),
+            Setup::Running(_) => (tr("Installing"), palette::accent_star()),
+            Setup::Needed => (tr("Not installed"), palette::muted()),
+            Setup::Failed { .. } => (tr("Failed"), col_danger),
+        };
+        let selected_id = self.backend.selected_profile();
+        let active_profile = profiles
+            .iter()
+            .find(|p| p.id == selected_id)
+            .or_else(|| profiles.first());
+        let profile_val = active_profile.map_or_else(
+            || selected_id.clone(),
+            |prof| format!("{} ({})", prof.name, profile_stats_line(prof)),
+        );
+        let cache_val = match self.backend.reclaimable().filter(|&bytes| bytes > 0) {
+            Some(bytes) => format_size(bytes),
+            None => tr("Clean").to_owned(),
+        };
+        let lang = self.backend.language();
+        let ui_val = format!(
+            "{} · {} · {}",
+            lang.name(),
+            if ui_theme::pixel_font() {
+                tr("Pixel")
+            } else {
+                tr("Modern")
+            },
+            if self.motion.on.get() {
+                tr("Animations On")
+            } else {
+                tr("Animations Off")
+            }
+        );
+
+        let kv_rows: [(&str, String, u32); 5] = [
+            (tr("Version"), version_val.to_owned(), palette::body()),
+            (tr("Game Files"), files_val.to_owned(), files_col),
+            (tr("Active Profile"), profile_val, palette::body()),
+            (tr("Install Cache"), cache_val, palette::body()),
+            (tr("Launcher UI"), ui_val, palette::body()),
+        ];
+
+        if let Some(p) = ui.paint() {
+            let text_sz = ui_theme::small();
+            for (i, (label, val, val_col)) in kv_rows.iter().enumerate() {
+                let ry = rows_top + i as f32 * row_h;
+                if i + 1 < kv_rows.len() {
+                    p.rounded(
+                        inner_x,
+                        ry + row_h - 1.0,
+                        inner_w,
+                        1.0,
+                        0.0,
+                        palette::border_subtle(),
+                    );
+                }
+                let lw = p.measure(Face::Medium, text_sz, label);
+                p.text_line(
+                    Face::Medium,
+                    text_sz,
+                    row_h,
+                    inner_x,
+                    ry,
+                    palette::muted(),
+                    label,
+                );
+                let val_room = (inner_w - lw - 16.0).max(40.0);
+                let fit_v = truncate_to_fit(p, Face::Regular, text_sz, val, val_room);
+                let vw = p.measure(Face::Regular, text_sz, &fit_v);
+                p.text_line(
+                    Face::Regular,
+                    text_sz,
+                    row_h,
+                    inner_x + inner_w - vw,
+                    ry,
+                    *val_col,
+                    &fit_v,
+                );
+            }
+        }
+
+        if self.diagnostics_exporting {
+            if let Some(p) = ui.paint() {
+                p.text_line(
+                    Face::Medium,
+                    ui_theme::sizes().ui,
+                    cta_h,
+                    inner_x,
+                    cta_y,
+                    palette::muted(),
+                    tr("Exporting…"),
+                );
+            }
+        } else {
+            let cta_w = if compact_v { 196.0_f32 } else { 220.0 }.min(inner_w);
+            draw_button(
+                ui,
+                hits,
+                ButtonId::ExportDiagnostics,
+                inner_x,
+                cta_y,
+                cta_w,
+                cta_h,
+                Tone::Primary,
+                tr("Export Diagnostics ZIP"),
+            );
+            if let Some(result) = &self.diagnostics
+                && let Some(p) = ui.paint()
+            {
+                let (text, ok) = diagnostics_status(result);
+                let ink = if ok { col_success } else { col_danger };
+                let sx = inner_x + cta_w + 12.0;
+                let room = (inner_x + inner_w - sx).max(0.0);
+                let fit = truncate_to_fit(p, Face::Regular, ui_theme::small(), &text, room);
+                p.text_line(
+                    Face::Regular,
+                    ui_theme::small(),
+                    cta_h,
+                    sx,
+                    cta_y,
+                    ink,
+                    &fit,
+                );
+            }
         }
     }
 }

@@ -21,7 +21,7 @@ mod widgets;
 
 use crate::launcher_backend::{
     Account, Backend, ELY_SKINS, GameOptions, ImportKind, Language, LanguageDownload, ModSearch,
-    NEEDS_OWNER, PickedSkin, Profile, ProfileState, Setup, SignIn, SkinUpload, VANILLA,
+    NEEDS_OWNER, PickedSkin, Profile, ProfileState, SKIN_SLOTS, Setup, SignIn, SkinUpload, VANILLA,
     i18n::{self, tr, trf},
 };
 use crate::menu_style;
@@ -78,8 +78,6 @@ struct Page<'a> {
     y: f32,
     w: f32,
     h: f32,
-    modal_x: f32,
-    modal_w: f32,
     setup: &'a Setup,
     profiles: &'a [Profile],
     accounts: &'a [Account],
@@ -129,7 +127,6 @@ pub(super) enum SettingsTab {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Route {
     Home,
-    Install,
     Mods,
     Skins,
     AccountSwitcher,
@@ -194,6 +191,10 @@ enum ButtonId {
     // Install screen
     CancelSetup,
     RetrySetup,
+    CloseInstallModal,
+    // System health modal
+    OpenHealthModal,
+    CloseHealthModal,
     // Account switcher
     SwitchAccount(usize),
     RemoveAccount(usize),
@@ -260,6 +261,7 @@ enum ClosedDialog {
     FreeSpace { bytes: u64 },
     Language,
     Remove { name: String, worlds: usize },
+    Health,
 }
 
 /// Interactive Meridian launcher backed by [`Backend`].
@@ -271,6 +273,8 @@ pub struct MobileLauncher {
     profile_popup_open: bool,
     language_popup_open: bool,
     language_scroll: usize,
+    install_modal_open: bool,
+    health_modal_open: bool,
     /// Whether the active atlas has the prepared pack's font sheets (Unifont / pixel bitmap).
     pub(super) pack_font_ready: Cell<bool>,
     // Auth & account addition
@@ -350,7 +354,7 @@ pub struct MobileLauncher {
     profile_rename: Option<(String, String)>,
     /// The skin file chosen on Skins.
     skin_pick: Option<PickedSkin>,
-    /// Which of the account's four skin slots is selected (0..4).
+    /// Which of the account's six skin slots is selected (0..SKIN_SLOTS).
     skin_slot: usize,
     /// Put the chosen skin on with slim arms (the player's choice; Classic at first).
     skin_slim: bool,
@@ -421,6 +425,8 @@ impl MobileLauncher {
             profile_popup_open: false,
             language_popup_open: false,
             language_scroll: 0,
+            install_modal_open: false,
+            health_modal_open: false,
             pack_font_ready: Cell::new(false),
             adding_account: false,
             accounts_before_add: 0,
@@ -531,14 +537,28 @@ impl MobileLauncher {
             .unwrap_or(false);
     }
 
+    /// Saves and equips `png` into `slot_idx` with `slim` arms, marking upload in progress.
+    fn auto_save_skin(&mut self, slot_idx: usize, png: Vec<u8>, slim: bool) {
+        self.skin_slim = slim;
+        self.skin_slim_edited = false;
+        self.skin_retry = false;
+        self.skin_error = None;
+        self.backend.save_skin_slot(slot_idx, png, slim);
+        self.skin_uploading = true;
+    }
+
     /// Once a frame: takes the skin file the platform's picker handed over.
     /// Whether anything changed.
     pub fn poll(&mut self) -> bool {
         let mut changed = true;
         match self.backend.take_picked_skin() {
             Some(Ok(pick)) => {
+                let png = pick.png.clone();
                 self.skin_pick = Some(pick);
                 self.skin_error = None;
+                if !self.skin_uploading {
+                    self.auto_save_skin(self.skin_slot.min(SKIN_SLOTS - 1), png, self.skin_slim);
+                }
             }
             Some(Err(why)) => self.skin_error = Some(why),
             None => changed = false,
@@ -551,7 +571,7 @@ impl MobileLauncher {
                 self.skin_pick = None;
                 self.skin_retry = false;
             } else {
-                let slot = self.skin_slot.min(3);
+                let slot = self.skin_slot.min(SKIN_SLOTS - 1);
                 if self
                     .backend
                     .account()
@@ -567,7 +587,7 @@ impl MobileLauncher {
             && !self.skin_slim_edited
             && self.skin_pick.is_none()
             && let Some(account) = self.backend.account()
-            && let Some(slot) = &self.backend.skin_slots(&account)[self.skin_slot.min(3)]
+            && let Some(slot) = &self.backend.skin_slots(&account)[self.skin_slot.min(SKIN_SLOTS - 1)]
             && self.skin_slim != slot.slim
         {
             self.skin_slim = slot.slim;
@@ -681,7 +701,17 @@ impl MobileLauncher {
     /// tabs sideways, Settings' rows or Home's game log.
     pub fn scroll(&mut self, delta_x: f32, delta_y: f32) {
         let row = match (self.profile_popup_open, self.route) {
-            _ if self.confirm_free_space || self.confirm_remove_profile.is_some() => return,
+            _ if self.confirm_free_space
+                || self.confirm_remove_profile.is_some()
+                || self.health_modal_open
+                || (self.install_modal_open
+                    && matches!(
+                        self.backend.setup(),
+                        Setup::Running(_) | Setup::Failed { .. }
+                    )) =>
+            {
+                return;
+            }
             _ if self.language_popup_open => 36.0,
             (true, _) => 34.0,
             (false, Route::Skins) => {
@@ -743,7 +773,6 @@ impl MobileLauncher {
             }
             (false, Route::Home) => 16.0,
             (false, Route::Settings) => 50.0,
-            _ => return,
         };
         self.scroll_carry += delta_y;
         let rows = (self.scroll_carry / row).trunc();
@@ -1061,6 +1090,15 @@ impl MobileLauncher {
         ) {
             self.language_popup_open = false;
         }
+        if !matches!(id, ButtonId::OpenHealthModal | ButtonId::ExportDiagnostics) {
+            self.health_modal_open = false;
+        }
+        if !matches!(
+            id,
+            ButtonId::InstallSelected | ButtonId::ViewInstallScreen | ButtonId::RetrySetup
+        ) {
+            self.install_modal_open = false;
+        }
         self.log_copied = false;
 
         match id {
@@ -1141,10 +1179,17 @@ impl MobileLauncher {
                     self.backend.setup(),
                     Setup::Running(_) | Setup::Failed { .. }
                 ) {
-                    self.route = Route::Install;
-                } else {
-                    self.route = Route::Home;
+                    self.install_modal_open = true;
                 }
+            }
+            ButtonId::CloseInstallModal => {
+                self.install_modal_open = false;
+            }
+            ButtonId::OpenHealthModal => {
+                self.health_modal_open = true;
+            }
+            ButtonId::CloseHealthModal => {
+                self.health_modal_open = false;
             }
             ButtonId::OpenMods => {
                 self.profile_popup_open = false;
@@ -1320,7 +1365,7 @@ impl MobileLauncher {
                             self.backend.start_setup();
                         }
                     }
-                    self.route = Route::Install;
+                    self.install_modal_open = true;
                 } else if profiles.iter().any(|p| p.id == sel_id) {
                     self.backend.install_profile(&sel_id);
                 }
@@ -1340,11 +1385,11 @@ impl MobileLauncher {
             ButtonId::RetrySetup => {
                 self.status_note = None;
                 self.backend.start_setup();
-                self.route = Route::Install;
+                self.install_modal_open = true;
             }
             ButtonId::CancelSetup => {
                 self.backend.cancel_setup();
-                self.route = Route::Home;
+                self.install_modal_open = false;
             }
             ButtonId::SwitchAccount(idx) => {
                 if let Err(err) = self.backend.switch_account(idx) {
@@ -1513,9 +1558,22 @@ impl MobileLauncher {
             ButtonId::SkinArms(slim) => {
                 self.skin_slim = slim;
                 self.skin_slim_edited = true;
+                if !self.skin_uploading {
+                    let idx = self.skin_slot.min(SKIN_SLOTS - 1);
+                    let png = self.skin_pick.as_ref().map(|p| p.png.clone()).or_else(|| {
+                        self.backend.account().and_then(|a| {
+                            self.backend.skin_slots(&a)[idx]
+                                .as_ref()
+                                .map(|s| s.png.clone())
+                        })
+                    });
+                    if let Some(png) = png {
+                        self.auto_save_skin(idx, png, slim);
+                    }
+                }
             }
             ButtonId::SkinSlot(idx) => {
-                let idx = idx.min(3);
+                let idx = idx.min(SKIN_SLOTS - 1);
                 self.skin_slot = idx;
                 self.skin_pick = None;
                 self.skin_error = None;
@@ -1527,13 +1585,16 @@ impl MobileLauncher {
                     .and_then(|a| self.backend.skin_slots(&a)[idx].clone());
                 if let Some(slot) = filled {
                     self.skin_slim = slot.slim;
+                    if !slot.worn && !self.skin_uploading {
+                        self.auto_save_skin(idx, slot.png, slot.slim);
+                    }
                 } else {
                     return Some(Action::PickSkin);
                 }
             }
             ButtonId::UseSkin => {
                 if !self.skin_uploading {
-                    let slot_idx = self.skin_slot.min(3);
+                    let slot_idx = self.skin_slot.min(SKIN_SLOTS - 1);
                     let saved = self
                         .backend
                         .account()
@@ -1838,10 +1899,14 @@ impl MobileLauncher {
         let dock_y = y1 - bottom_h;
 
         let mut bg_hits = Vec::new();
-        // A question over the page: the page shows, blurred, and only the question takes taps.
+        // A question or modal over the page: the page shows, blurred, and only the overlay takes taps.
+        let install_active =
+            self.install_modal_open && matches!(setup, Setup::Running(_) | Setup::Failed { .. });
         let popup = self.confirm_free_space
             || self.confirm_remove_profile.is_some()
-            || self.language_popup_open;
+            || self.language_popup_open
+            || install_active
+            || self.health_modal_open;
 
         // Profile pop-up (0.20 s in, 0.13 s out) and Accounts (0.33 s) openness: shared by the
         // dock's rotating chevrons and the profile pop-up itself.
@@ -1871,7 +1936,19 @@ impl MobileLauncher {
             } else {
                 &mut hits
             };
-            self.draw_top_bar(ui, chrome_hits, ui_w, x0, x1, y0, top_h, pad);
+            self.draw_top_bar(
+                ui,
+                chrome_hits,
+                ui_w,
+                x0,
+                x1,
+                y0,
+                top_h,
+                pad,
+                &setup,
+                col_success,
+                col_danger,
+            );
         }
         let (prof_x, prof_w) = if typing {
             (0.0, 0.0)
@@ -1908,7 +1985,6 @@ impl MobileLauncher {
         let main_w = (safe_w - pad * 2.0).max(280.0);
         let main_h = (dock_y - main_y - v_margin).max(0.0);
         let modal_w = main_w.min(if wide_w { 720.0 } else { 600.0 });
-        let modal_x = main_x + ((main_w - modal_w) * 0.5).round();
 
         let top_hits = if self.profile_popup_open || popup {
             &mut bg_hits
@@ -1921,8 +1997,6 @@ impl MobileLauncher {
             y: main_y,
             w: main_w,
             h: main_h,
-            modal_x,
-            modal_w,
             setup: &setup,
             profiles: &profiles,
             accounts: &accounts,
@@ -1932,21 +2006,17 @@ impl MobileLauncher {
             col_danger,
         };
         // Changing pages fades through: the old page fades out (0.10 s, drifting 6 dp), then the
-        // new one fades in (0.26 s) rising 12 dp from the side it sits on in the rail. Home and
-        // its install card zoom instead; Accounts comes up from the dock.
+        // new one fades in (0.26 s) rising 12 dp from the side it sits on in the rail. Accounts
+        // comes up from the dock.
         let (before, since) = motion::changed(&self.page_motion, self.route);
         let rank = |route: Route| match route {
-            Route::Home | Route::Install => 0,
+            Route::Home => 0,
             Route::Mods => 1,
             Route::Skins => 2,
             Route::Settings => 3,
             Route::AccountSwitcher => 4,
         };
         let down = rank(self.route) >= rank(before);
-        let zoom = matches!(
-            (before, self.route),
-            (Route::Home, Route::Install) | (Route::Install, Route::Home)
-        );
         let (cx, cy) = (main_x + main_w * 0.5, main_y + main_h * 0.5);
         let out = self.motion.ease(since, 0.0, 0.10);
         if before != self.route && out < 1.0 && matches!(ui, Canvas::Draw(_)) {
@@ -1954,23 +2024,13 @@ impl MobileLauncher {
             self.draw_page(before, ui, &mut Vec::new(), &page);
             self.scroll_max.set(0);
             let drift = if down { -6.0 } else { 6.0 } * out;
-            let (dy, scale) = if zoom {
-                (0.0, 1.0 - 0.03 * out)
-            } else {
-                (drift, 1.0)
-            };
-            motion::shape(ui, start, 1.0 - out, 0.0, dy, scale, cx, cy);
+            motion::shape(ui, start, 1.0 - out, 0.0, drift, 1.0, cx, cy);
         }
         let shown = self.motion.ease(since, 0.07, 0.26);
         let start = motion::mark(ui);
         self.draw_page(self.route, ui, top_hits, &page);
         let rise = (1.0 - shown) * if down { 12.0 } else { -12.0 };
-        let (dy, scale) = if zoom {
-            (0.0, 0.97 + 0.03 * shown)
-        } else {
-            (rise, 1.0)
-        };
-        motion::shape(ui, start, shown, 0.0, dy, scale, cx, cy);
+        motion::shape(ui, start, shown, 0.0, rise, 1.0, cx, cy);
 
         let (was_dialog, dialog_since) = motion::changed(&self.dialog_motion, popup);
         let entered = was_onboarding && !onboarding;
@@ -2015,6 +2075,38 @@ impl MobileLauncher {
                 self.draw_remove_confirm(
                     ui, &mut hits, pop_x, pop_y, pop_w, pop_h, name, worlds, col_danger,
                 );
+            } else if self.health_modal_open {
+                *self.last_dialog.borrow_mut() = Some(ClosedDialog::Health);
+                self.draw_health_modal(
+                    ui,
+                    &mut hits,
+                    pop_x,
+                    pop_y,
+                    pop_w,
+                    pop_h,
+                    &setup,
+                    &profiles,
+                    col_success,
+                    col_danger,
+                );
+            } else if install_active {
+                *self.last_dialog.borrow_mut() = None;
+                match &setup {
+                    Setup::Running(progress) => self.draw_setup_running(
+                        ui,
+                        &mut hits,
+                        pop_x,
+                        pop_y,
+                        pop_w,
+                        pop_h,
+                        progress,
+                        col_success,
+                    ),
+                    Setup::Failed { stage, error } => self.draw_setup_failed(
+                        ui, &mut hits, pop_x, pop_y, pop_w, pop_h, *stage, error, col_danger,
+                    ),
+                    _ => {}
+                }
             }
             let scale = 0.96 + 0.04 * shown;
             motion::shape(
@@ -2118,6 +2210,18 @@ impl MobileLauncher {
                     ClosedDialog::Remove { ref name, worlds } => self.draw_remove_confirm(
                         ui, &mut inert, pop_x, pop_y, pop_w, pop_h, name, worlds, col_danger,
                     ),
+                    ClosedDialog::Health => self.draw_health_modal(
+                        ui,
+                        &mut inert,
+                        pop_x,
+                        pop_y,
+                        pop_w,
+                        pop_h,
+                        &setup,
+                        &profiles,
+                        col_success,
+                        col_danger,
+                    ),
                 }
                 self.scroll_max.set(saved_scroll);
                 let scale = 0.96 + 0.04 * out;
@@ -2163,41 +2267,18 @@ impl MobileLauncher {
         a: &Page<'_>,
     ) {
         match route {
-            Route::Install => match a.setup {
-                Setup::Running(progress) => self.draw_setup_running(
-                    ui,
-                    hits,
-                    a.modal_x,
-                    a.y,
-                    a.modal_w,
-                    a.h,
-                    progress,
-                    a.col_success,
-                ),
-                Setup::Failed { stage, error } => self.draw_setup_failed(
-                    ui,
-                    hits,
-                    a.modal_x,
-                    a.y,
-                    a.modal_w,
-                    a.h,
-                    *stage,
-                    error,
-                    a.col_danger,
-                ),
-                Setup::Needed | Setup::Ready => self.draw_home(
-                    ui,
-                    hits,
-                    a.x,
-                    a.y,
-                    a.w,
-                    a.h,
-                    a.setup,
-                    a.profiles,
-                    a.col_success,
-                    a.col_danger,
-                ),
-            },
+            Route::Home => self.draw_home(
+                ui,
+                hits,
+                a.x,
+                a.y,
+                a.w,
+                a.h,
+                a.setup,
+                a.profiles,
+                a.col_success,
+                a.col_danger,
+            ),
             Route::AccountSwitcher => self.draw_account_switcher(
                 ui,
                 hits,
@@ -2242,18 +2323,6 @@ impl MobileLauncher {
                 a.h,
                 false,
                 a.setup,
-                a.col_success,
-                a.col_danger,
-            ),
-            Route::Home => self.draw_home(
-                ui,
-                hits,
-                a.x,
-                a.y,
-                a.w,
-                a.h,
-                a.setup,
-                a.profiles,
                 a.col_success,
                 a.col_danger,
             ),
@@ -2335,8 +2404,8 @@ impl MobileLauncher {
         );
     }
 
-    /// The top bar: the logo, a divider, then Home, Mods, Skins and Settings left-aligned after
-    /// it. Its background spans the screen from its top; the controls stay in the safe area
+    /// The top bar: logo on the left, centered segmented nav capsule, compact status pill on the
+    /// right. Its background spans the screen from its top; the controls stay in the safe area
     /// (`x0..x1`, from `y0`).
     #[allow(clippy::too_many_arguments)]
     fn draw_top_bar(
@@ -2349,6 +2418,9 @@ impl MobileLauncher {
         y0: f32,
         top_h: f32,
         pad: f32,
+        setup: &Setup,
+        col_success: u32,
+        col_danger: u32,
     ) {
         let (left, right) = (x0 + pad, x1 - pad);
         let logo = (top_h - 14.0).clamp(22.0, 30.0);
@@ -2364,16 +2436,6 @@ impl MobileLauncher {
                 palette::border_subtle(),
             );
             draw_north_star_badge(p, left, logo_y, logo);
-            let div_h = (logo * 0.65).round();
-            let div_y = y0 + ((top_h - div_h) * 0.5).round();
-            p.rounded(
-                left + logo + 12.0,
-                div_y,
-                1.0,
-                div_h,
-                0.0,
-                palette::border_subtle(),
-            );
         }
         hits.push(HitRect {
             id: ButtonId::GoHome,
@@ -2383,27 +2445,123 @@ impl MobileLauncher {
             h: logo,
         });
 
-        let nav_h = (top_h - 10.0).clamp(24.0, 32.0);
-        let nav_y = y0 + ((top_h - nav_h) * 0.5).round();
-        let gap = 6.0;
-        let nav_x = left + logo + 24.0;
-        let item_w = (((right - nav_x).max(160.0) - gap * 3.0) * 0.25)
-            .floor()
-            .clamp(56.0, 104.0);
+        // Right-side compact status pill chip.
+        let (chip_label, dot_col, chip_clickable) = match setup {
+            Setup::Running(prog) => {
+                let pct = (stage_fraction(prog) * 100.0).round() as u32;
+                (
+                    trf(
+                        "{stage} {pct}%",
+                        &[("stage", stage_name(prog.stage)), ("pct", &pct.to_string())],
+                    ),
+                    palette::accent_star(),
+                    true,
+                )
+            }
+            Setup::Failed { .. } => (tr("Setup failed").to_owned(), col_danger, true),
+            Setup::Ready => ("MC 26.3".to_owned(), col_success, false),
+            Setup::Needed => ("MC 26.3".to_owned(), palette::muted(), false),
+        };
+        let chip_h = (top_h - 16.0).clamp(22.0, 28.0);
+        let chip_y = y0 + ((top_h - chip_h) * 0.5).round();
+        let chip_text_w = ui.ro().measure(Face::Medium, ui_theme::small(), &chip_label);
+        let chip_w = (10.0 + 6.0 + 6.0 + chip_text_w + 10.0).ceil();
+        let chip_x = right - chip_w;
+        let chip_hit = HitRect {
+            id: ButtonId::ViewInstallScreen,
+            x: chip_x,
+            y: chip_y,
+            w: chip_w,
+            h: chip_h,
+        };
+        if let Some(p) = ui.paint() {
+            let hovered = chip_clickable && chip_hit.contains(p.cursor);
+            let fill = if hovered {
+                palette::surface_hover()
+            } else {
+                palette::surface()
+            };
+            let bdr = if hovered {
+                palette::accent_star()
+            } else if matches!(setup, Setup::Failed { .. }) {
+                color::with_alpha(col_danger, 0.70)
+            } else if matches!(setup, Setup::Running(_)) {
+                color::with_alpha(palette::accent_star(), 0.55)
+            } else {
+                palette::border_subtle()
+            };
+            let radius = chip_h * 0.5;
+            p.rounded(chip_x, chip_y, chip_w, chip_h, radius, fill);
+            p.border(chip_x, chip_y, chip_w, chip_h, radius, bdr);
+            p.rounded(
+                chip_x + 10.0,
+                chip_y + ((chip_h - 6.0) * 0.5).round(),
+                6.0,
+                6.0,
+                3.0,
+                dot_col,
+            );
+            p.text_line(
+                Face::Medium,
+                ui_theme::small(),
+                chip_h,
+                chip_x + 22.0,
+                chip_y,
+                if chip_clickable {
+                    palette::text()
+                } else {
+                    palette::body()
+                },
+                &chip_label,
+            );
+        }
+        if chip_clickable {
+            hits.push(chip_hit);
+        }
 
-        // Home, Mods, Skins, Settings.
+        // Centered outer segmented nav capsule.
+        let pill_h = (top_h - 6.0).clamp(28.0, 38.0);
+        let pill_y = y0 + ((top_h - pill_h) * 0.5).round();
+        let nav_h = pill_h - 6.0;
+        let nav_y = pill_y + 3.0;
+        let gap = 4.0;
+        let nav_min_x = left + logo + 10.0;
+        let nav_max_x = chip_x - 10.0;
+        let avail_nav = (nav_max_x - nav_min_x).max(0.0);
+        let item_w = ((avail_nav - 6.0 - 3.0 * gap) * 0.25)
+            .floor()
+            .clamp(54.0, 104.0);
+        let nav_w = 4.0 * item_w + 3.0 * gap + 6.0;
+        let pill_x = ((x0 + x1 - nav_w) * 0.5)
+            .round()
+            .clamp(nav_min_x, (nav_max_x - nav_w).max(nav_min_x));
+        let nav_x = pill_x + 3.0;
+        if let Some(p) = ui.paint() {
+            let cap_r = (pill_h * 0.5).min(18.0);
+            p.rounded(pill_x, pill_y, nav_w, pill_h, cap_r, palette::surface());
+            p.border(
+                pill_x,
+                pill_y,
+                nav_w,
+                pill_h,
+                cap_r,
+                palette::border_subtle(),
+            );
+        }
+
+        // Home, Profiles, Skins, Settings.
         let page = self.route;
         let nav_items = [
             (
                 ButtonId::GoHome,
                 RailIcon::Home,
                 tr("Home"),
-                matches!(page, Route::Home | Route::Install),
+                page == Route::Home,
             ),
             (
                 ButtonId::OpenMods,
                 RailIcon::Mods,
-                tr("Mods"),
+                tr("Profiles"),
                 page == Route::Mods,
             ),
             (
@@ -2472,20 +2630,15 @@ impl MobileLauncher {
         let bar_h = (h - if tight_dock { 8.0 } else { 14.0 }).clamp(36.0, 50.0);
         let by = y + ((h - bar_h) * 0.5).round();
         let gap = if compact_w { 10.0 } else { 14.0 };
-        let acct_w = if narrow {
+        let side_w = if narrow {
             152.0
         } else if compact_w {
             168.0
         } else {
-            200.0
+            192.0
         };
-        let play_w = if narrow {
-            144.0
-        } else if compact_w {
-            156.0
-        } else {
-            180.0
-        };
+        let acct_w = side_w;
+        let play_w = side_w;
         let play_x = right - play_w;
 
         let mid_left = pad + acct_w + gap;

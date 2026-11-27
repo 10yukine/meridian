@@ -1,14 +1,11 @@
 //! Mod Manager: profile name tabs, per-mod ON/OFF + Remove controls, and Horizon registry browser.
 
 use super::widgets::{
-    Canvas, HitRect, Tone, draw_button, draw_icon_box, draw_input_box, draw_tab_with_tools,
-    format_size, palette, truncate_to_fit, wrap_lines,
+    Canvas, HitRect, Tone, draw_button, draw_icon_box, draw_input_box, draw_m3_switch,
+    draw_tab_with_tools, format_size, palette, truncate_to_fit, wrap_lines,
 };
 use super::{ButtonId, MobileLauncher};
-use crate::launcher_backend::{
-    ModSearch, Profile, ProfileMod, VANILLA,
-    i18n::{tr, trf},
-};
+use crate::launcher_backend::{ModSearch, Profile, ProfileMod, VANILLA, i18n::tr};
 use crate::ui_theme::{self, Face, color};
 use std::time::Instant;
 
@@ -347,6 +344,8 @@ impl MobileLauncher {
         let pw = w;
         let mut py = y;
         if let Some(p) = ui.paint() {
+            let title = tr("Mods in Profile");
+            let fit_title = truncate_to_fit(p, Face::SemiBold, 15.0, title, pw);
             p.text_line(
                 Face::SemiBold,
                 15.0,
@@ -354,11 +353,30 @@ impl MobileLauncher {
                 px,
                 py,
                 palette::text(),
-                &trf(
-                    "Profile Mods ({count})",
-                    &[("count", &mods.len().to_string())],
-                ),
+                &fit_title,
             );
+            if !mods.is_empty() {
+                let enabled = mods.iter().filter(|m| m.enabled).count();
+                let total_size: u64 = mods.iter().map(|m| m.info.size).sum();
+                let summary = if total_size > 0 {
+                    format!("{enabled}/{} · {}", mods.len(), format_size(total_size))
+                } else {
+                    format!("{enabled}/{}", mods.len())
+                };
+                let tw = p.measure(Face::SemiBold, 15.0, &fit_title);
+                let sw = p.measure(Face::Regular, 11.5, &summary);
+                if tw + 10.0 + sw <= pw {
+                    p.text_line(
+                        Face::Regular,
+                        11.5,
+                        22.0,
+                        px + pw - sw,
+                        py,
+                        palette::muted(),
+                        &summary,
+                    );
+                }
+            }
         }
         py += 24.0;
 
@@ -426,17 +444,18 @@ impl MobileLauncher {
         let end = (start + per_page).min(mods.len());
 
         let rem_w = 78.0;
-        let tog_w = 50.0;
+        let switch_w = 44.0;
+        let switch_h = 24.0;
         for (i, pm) in mods.iter().enumerate().skip(start).take(end - start) {
             if py + row_h > rows_limit + 0.5 {
                 break;
             }
             let row_start = super::motion::mark(ui);
+            let fixed = pm.local || pm.builtin;
             if let Some(p) = ui.paint() {
                 p.rounded(px, py + row_h - 1.0, pw, 1.0, 0.0, palette::border_subtle());
                 // A built-in or local mod has no Remove: its file can't be fetched from the registry.
-                let fixed = pm.local || pm.builtin;
-                let max_nw = (pw - if fixed { 0.0 } else { rem_w } - tog_w - 26.0).max(46.0);
+                let max_nw = (pw - if fixed { 0.0 } else { rem_w + 8.0 } - switch_w - 24.0).max(46.0);
                 let fit_n = truncate_to_fit(p, Face::Medium, 14.0, &pm.info.name, max_nw);
                 p.text_line(
                     Face::Medium,
@@ -467,7 +486,8 @@ impl MobileLauncher {
             }
             let bh = 32.0;
             let by = py + ((row_h - bh) * 0.5).round();
-            let tog_right = if pm.local || pm.builtin {
+            let switch_y = py + ((row_h - switch_h) * 0.5).round();
+            let switch_right = if fixed {
                 px + pw - 6.0
             } else {
                 draw_button(
@@ -481,22 +501,18 @@ impl MobileLauncher {
                     Tone::Danger,
                     tr("Remove"),
                 );
-                px + pw - 12.0 - rem_w
+                px + pw - 14.0 - rem_w
             };
-            draw_button(
+            let switch_x = switch_right - switch_w;
+            draw_m3_switch(
                 ui,
                 hits,
                 ButtonId::ToggleProfileMod(i),
-                tog_right - tog_w,
-                by,
-                tog_w,
-                bh,
-                if pm.enabled {
-                    Tone::Banner
-                } else {
-                    Tone::Secondary
-                },
-                if pm.enabled { tr("ON") } else { tr("OFF") },
+                switch_x,
+                switch_y,
+                switch_w,
+                switch_h,
+                pm.enabled,
             );
             if added_id == Some(pm.info.id.as_str()) {
                 let shown = self.motion.ease(added_since, 0.0, 0.32);
@@ -540,8 +556,11 @@ impl MobileLauncher {
         let ultra_pane = h < 84.0;
         let mut py = y + if ultra_pane { 6.0 } else { 8.0 };
 
+        let search = self.backend.mod_search();
         if !ultra_pane {
             if let Some(p) = ui.paint() {
+                let title = tr("Horizon Registry");
+                let fit_title = truncate_to_fit(p, Face::SemiBold, 15.0, title, pw);
                 p.text_line(
                     Face::SemiBold,
                     15.0,
@@ -549,8 +568,24 @@ impl MobileLauncher {
                     px,
                     py,
                     palette::text(),
-                    tr("Horizon Registry"),
+                    &fit_title,
                 );
+                if let ModSearch::Done(results) = &search {
+                    let count = format!("({})", results.len());
+                    let tw = p.measure(Face::SemiBold, 15.0, &fit_title);
+                    let cw = p.measure(Face::Regular, 12.0, &count);
+                    if tw + 6.0 + cw <= pw {
+                        p.text_line(
+                            Face::Regular,
+                            12.0,
+                            22.0,
+                            px + tw + 6.0,
+                            py,
+                            palette::muted(),
+                            &count,
+                        );
+                    }
+                }
             }
             py += 22.0;
         }
@@ -593,7 +628,7 @@ impl MobileLauncher {
         );
         py += search_h + 6.0;
 
-        match self.backend.mod_search() {
+        match search {
             ModSearch::Idle | ModSearch::Searching => {
                 if let Some(p) = ui.paint() {
                     p.text_line(

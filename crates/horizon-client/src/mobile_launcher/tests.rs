@@ -6,20 +6,20 @@ use super::{
 use crate::hud::{HudAtlas, HudBatch};
 use crate::launcher_backend::{
     Account, Backend, ELY_SKINS, GameOptions, Head, ImportKind, Language, LanguageDownload,
-    ModInfo, ModSearch, PickedSkin, Profile, ProfileMod, ProfileState, Progress, Setup, SignIn,
-    SkinSlot, SkinUpload, Stage, VANILLA, i18n, profile_id, valid_offline_name,
+    ModInfo, ModSearch, PickedSkin, Profile, ProfileMod, ProfileState, Progress, SKIN_SLOTS, Setup,
+    SignIn, SkinSlot, SkinUpload, Stage, VANILLA, i18n, profile_id, valid_offline_name,
 };
 use crate::ui_theme::Ui;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 /// The stub's skin side, shared with the test: the file the picker "chose", the uploads asked
-/// for, each account's four slots, and how the last upload went.
+/// for, each account's six slots, and how the last upload went.
 #[derive(Default)]
 struct SkinStub {
     picked: Option<Result<PickedSkin, String>>,
     uploads: Vec<(Vec<u8>, bool)>,
-    slots: BTreeMap<String, [Option<SkinSlot>; 4]>,
+    slots: BTreeMap<String, [Option<SkinSlot>; SKIN_SLOTS]>,
     status: SkinUpload,
 }
 
@@ -215,7 +215,7 @@ impl Backend for StubBackend {
     fn skin_upload(&self) -> SkinUpload {
         self.skins.lock().unwrap().status.clone()
     }
-    fn skin_slots(&self, account: &Account) -> [Option<SkinSlot>; 4] {
+    fn skin_slots(&self, account: &Account) -> [Option<SkinSlot>; SKIN_SLOTS] {
         let key = format!("{account:?}");
         self.skins
             .lock()
@@ -227,7 +227,7 @@ impl Backend for StubBackend {
     }
     fn save_skin_slot(&mut self, slot: usize, png: Vec<u8>, slim: bool) {
         if let Some(account) = self.account()
-            && slot < 4
+            && slot < SKIN_SLOTS
         {
             let key = format!("{account:?}");
             let mut skins = self.skins.lock().unwrap();
@@ -420,7 +420,8 @@ fn offline_flow_leads_to_home_and_starts_install() {
         })
     );
     click_button(&mut launcher, size, ButtonId::InstallSelected);
-    assert_eq!(launcher.route, Route::Install);
+    assert!(launcher.install_modal_open);
+    assert_eq!(launcher.route, Route::Home);
     assert!(matches!(launcher.backend.setup(), Setup::Running(_)));
 }
 
@@ -430,15 +431,43 @@ fn settings_navigation_preserves_running_setup_progress() {
     let size = [1040, 700];
     launcher.backend.sign_in_offline("Steve").unwrap();
     launcher.backend.start_setup();
-    launcher.route = Route::Install;
+    launcher.install_modal_open = true;
+
+    // Minimizing the install modal keeps setup running in the background.
+    click_button(&mut launcher, size, ButtonId::CloseInstallModal);
+    assert!(!launcher.install_modal_open);
+    assert!(matches!(launcher.backend.setup(), Setup::Running(_)));
 
     click_button(&mut launcher, size, ButtonId::OpenSettings);
     assert_eq!(launcher.route, Route::Settings);
     assert!(matches!(launcher.backend.setup(), Setup::Running(_)));
 
+    // Reopening from the status chip / View progress pill restores the modal.
     click_button(&mut launcher, size, ButtonId::ViewInstallScreen);
-    assert_eq!(launcher.route, Route::Install);
+    assert!(launcher.install_modal_open);
     assert!(matches!(launcher.backend.setup(), Setup::Running(_)));
+
+    // Cancelling setup stops the install and closes the modal.
+    click_button(&mut launcher, size, ButtonId::CancelSetup);
+    assert!(!launcher.install_modal_open);
+    assert!(matches!(launcher.backend.setup(), Setup::Needed));
+
+    // RetrySetup after a failure restarts setup and keeps the modal open.
+    let mut failed = MobileLauncher::new(Box::new(StubBackend {
+        accounts: vec![Account::Offline {
+            name: "Steve".into(),
+        }],
+        active: Some(0),
+        setup: Setup::Failed {
+            stage: Stage::Download,
+            error: "Network timeout".into(),
+        },
+        ..StubBackend::default()
+    }));
+    failed.install_modal_open = true;
+    click_button(&mut failed, size, ButtonId::RetrySetup);
+    assert!(failed.install_modal_open);
+    assert!(matches!(failed.backend.setup(), Setup::Running(_)));
 }
 
 #[test]
@@ -701,10 +730,32 @@ fn all_screens_fit_without_overlap_on_desktop_and_phone_landscape() {
             }),
             ..StubBackend::default()
         }));
-        installing.route = Route::Install;
+        installing.install_modal_open = true;
         assert_hits_fit_without_overlap(&installing, size, "install-running");
+        click_button(&mut installing, size, ButtonId::CloseInstallModal);
+        assert_hits_fit_without_overlap(&installing, size, "home-during-install");
         click_button(&mut installing, size, ButtonId::OpenSettings);
         assert_hits_fit_without_overlap(&installing, size, "settings-during-install");
+        with_ui(size, (0.0, 0.0), |ui| {
+            installing.layout(&mut Canvas::Hit(ui));
+        });
+        installing.scroll(0.0, -10_000.0);
+        click_button(&mut installing, size, ButtonId::OpenHealthModal);
+        assert_hits_fit_without_overlap(&installing, size, "health-modal");
+
+        let mut install_failed = MobileLauncher::new(Box::new(StubBackend {
+            accounts: vec![Account::Offline {
+                name: "Steve".into(),
+            }],
+            active: Some(0),
+            setup: Setup::Failed {
+                stage: Stage::Download,
+                error: "Connection timed out.".into(),
+            },
+            ..StubBackend::default()
+        }));
+        install_failed.install_modal_open = true;
+        assert_hits_fit_without_overlap(&install_failed, size, "install-failed");
     }
 }
 
@@ -973,56 +1024,100 @@ fn settings_frees_the_install_cache_only_when_asked_and_installed() {
 
 #[test]
 fn the_top_bar_lists_the_pages_left_to_right_after_the_logo() {
-    let launcher = MobileLauncher::new(Box::new(StubBackend {
-        accounts: vec![Account::Offline {
-            name: "Steve".into(),
-        }],
-        active: Some(0),
-        setup: Setup::Ready,
-        ..StubBackend::default()
-    }));
+    assert_eq!(i18n::tr("Profiles"), "Profiles");
 
-    for size in [[1040, 700], [914, 411], [856, 384]] {
-        with_ui(size, (0.0, 0.0), |ui| {
-            let hits = launcher.layout(&mut Canvas::Hit(ui));
-            let find = |id: ButtonId| -> Vec<&super::widgets::HitRect> {
-                hits.iter().filter(|h| h.id == id).collect()
-            };
-            // The logo and the Home tab both go Home; the logo comes first.
-            let home = find(ButtonId::GoHome);
-            assert_eq!(home.len(), 2, "{size:?}");
-            let (logo, home) = (home[0], home[1]);
-            let tabs = [
-                home,
-                find(ButtonId::OpenMods)[0],
-                find(ButtonId::OpenSkins)[0],
-                find(ButtonId::OpenSettings)[0],
-            ];
-            assert!(
-                logo.x + logo.w < home.x,
-                "{size:?}: the tabs follow the logo"
-            );
-            let step = tabs[1].x - tabs[0].x;
-            for pair in tabs.windows(2) {
-                assert_eq!(pair[0].y, pair[1].y, "{size:?}: one row");
+    for (setup, safe) in [
+        (Setup::Ready, SafeInsets::default()),
+        (Setup::Ready, SafeInsets::PHONE),
+        (
+            Setup::Running(Progress {
+                stage: Stage::Download,
+                done: 268_800_000,
+                total: 672_000_000,
+                bytes_per_second: 67_200_000,
+                note: None,
+            }),
+            SafeInsets::PHONE,
+        ),
+    ] {
+        let mut launcher = MobileLauncher::new(Box::new(StubBackend {
+            accounts: vec![Account::Offline {
+                name: "Steve".into(),
+            }],
+            active: Some(0),
+            setup: setup.clone(),
+            ..StubBackend::default()
+        }));
+        launcher.set_safe_insets(safe);
+
+        for size in [[1040, 700], [914, 411], [856, 384]] {
+            assert_hits_fit_without_overlap(&launcher, size, "top-bar");
+            with_ui(size, (0.0, 0.0), |ui| {
+                let hits = launcher.layout(&mut Canvas::Hit(ui));
+                let find = |id: ButtonId| -> Vec<&super::widgets::HitRect> {
+                    hits.iter().filter(|h| h.id == id).collect()
+                };
+                // The logo and the Home tab both go Home; the logo sits on the left.
+                let home = find(ButtonId::GoHome);
+                assert_eq!(home.len(), 2, "{size:?}");
+                let (logo, home) = (home[0], home[1]);
+                let tabs = [
+                    home,
+                    find(ButtonId::OpenMods)[0],
+                    find(ButtonId::OpenSkins)[0],
+                    find(ButtonId::OpenSettings)[0],
+                ];
                 assert!(
-                    step > 0.0 && (pair[1].x - pair[0].x - step).abs() < 0.5,
-                    "{size:?}: evenly spaced, left to right"
+                    logo.x >= safe.left - 0.5 && logo.x + logo.w < tabs[0].x,
+                    "{size:?}: the centered pill sits strictly after the logo"
                 );
-            }
-            // The bar is at the top, above everything else that takes a tap.
-            let bar_bottom = tabs[0].y + tabs[0].h;
-            let below = hits
-                .iter()
-                .filter(|h| !tabs.iter().any(|t| std::ptr::eq(*t, *h)) && !std::ptr::eq(*h, logo));
-            for h in below {
+                let step = tabs[1].x - tabs[0].x;
+                for pair in tabs.windows(2) {
+                    assert_eq!(pair[0].y, pair[1].y, "{size:?}: one row");
+                    assert!(
+                        step > 0.0 && (pair[1].x - pair[0].x - step).abs() < 0.5,
+                        "{size:?}: evenly spaced, left to right"
+                    );
+                }
+                let pill_left = tabs[0].x;
+                let pill_right = tabs[3].x + tabs[3].w;
                 assert!(
-                    h.y >= bar_bottom,
-                    "{size:?}: {:?} sits in the top bar",
-                    h.id
+                    pill_left >= safe.left - 0.5 && pill_right <= ui.w - safe.right + 0.5,
+                    "{size:?}: centered pill stays inside safe insets"
                 );
-            }
-        });
+                let bar_bottom = tabs[0].y + tabs[0].h;
+                let top_chip = find(ButtonId::ViewInstallScreen)
+                    .into_iter()
+                    .find(|h| h.y < bar_bottom);
+                if let Some(chip) = top_chip {
+                    assert!(
+                        pill_right < chip.x && chip.x + chip.w <= ui.w - safe.right + 0.5,
+                        "{size:?}: status chip sits right of the centered pill inside safe insets"
+                    );
+                } else {
+                    // Without a wide status chip, the segmented pill sits centered within safe insets.
+                    let safe_mid = (safe.left + (ui.w - safe.right)) * 0.5;
+                    let pill_mid = (pill_left + pill_right) * 0.5;
+                    assert!(
+                        (pill_mid - safe_mid).abs() <= 2.0,
+                        "{size:?}: expected pill centered ({pill_mid} vs {safe_mid})"
+                    );
+                }
+                // The bar is at the top, above everything else that takes a tap.
+                let below = hits.iter().filter(|h| {
+                    !tabs.iter().any(|t| std::ptr::eq(*t, *h))
+                        && !std::ptr::eq(*h, logo)
+                        && top_chip.is_none_or(|c| !std::ptr::eq(*h, c))
+                });
+                for h in below {
+                    assert!(
+                        h.y >= bar_bottom,
+                        "{size:?}: {:?} sits in the top bar",
+                        h.id
+                    );
+                }
+            });
+        }
     }
 }
 
@@ -1097,10 +1192,31 @@ fn an_iphone_safe_area_keeps_every_control_inside_it() {
             inside(&l, label);
         }
         click_button(&mut l, size, ButtonId::CloseProfilePopup);
-        // A question over the page.
+        // A question or modal over the page.
         l.confirm_free_space = true;
         inside(&l, "question");
         l.confirm_free_space = false;
+        l.health_modal_open = true;
+        inside(&l, "health-modal");
+        l.health_modal_open = false;
+
+        let mut modal_install = MobileLauncher::new(Box::new(StubBackend {
+            accounts: vec![Account::Offline {
+                name: "Steve".into(),
+            }],
+            active: Some(0),
+            setup: Setup::Running(Progress {
+                stage: Stage::Download,
+                done: 268_800_000,
+                total: 672_000_000,
+                bytes_per_second: 67_200_000,
+                note: None,
+            }),
+            ..StubBackend::default()
+        }));
+        modal_install.set_safe_insets(safe);
+        modal_install.install_modal_open = true;
+        inside(&modal_install, "install-modal");
         // Before sign-in: the welcome card and its top bar.
         let mut welcome = MobileLauncher::new(Box::new(StubBackend::default()));
         welcome.set_safe_insets(safe);
@@ -1291,24 +1407,23 @@ fn skins_put_on_a_chosen_png_and_send_ely_to_its_website() {
     l.poll();
     assert!(!ids(&l).contains(&ButtonId::UseSkin));
 
+    // Picking a skin PNG immediately saves and equips it in the selected slot.
     skins.lock().unwrap().picked = Some(Ok(PickedSkin {
         png: b"skin.png".to_vec(),
         face: [7; 8 * 8 * 4],
         skin: vec![9; 64 * 64 * 4].into(),
     }));
     l.poll();
-    // Classic until the player picks Slim.
     assert!(!l.skin_slim);
+    assert!(l.skin_uploading);
+    assert_eq!(
+        skins.lock().unwrap().uploads,
+        vec![(b"skin.png".to_vec(), false)]
+    );
     for size in [[914, 411], [856, 384], [2400, 1080]] {
         assert_hits_fit_without_overlap(&l, size, "skin-chosen");
     }
-    click_button(&mut l, size, ButtonId::SkinArms(true));
-    click_button(&mut l, size, ButtonId::UseSkin);
-    assert_eq!(
-        skins.lock().unwrap().uploads,
-        vec![(b"skin.png".to_vec(), true)]
-    );
-    // While it goes on there is no second button to tap.
+    // While it goes on there is no retry button to tap.
     assert!(!ids(&l).contains(&ButtonId::UseSkin));
     skins.lock().unwrap().status = SkinUpload::Done;
     l.poll();
@@ -1316,6 +1431,15 @@ fn skins_put_on_a_chosen_png_and_send_ely_to_its_website() {
         l.skin_pick.is_none(),
         "uploaded: the account's own head shows it"
     );
+
+    // Flipping SkinArms immediately saves and re-uploads with Slim arms.
+    click_button(&mut l, size, ButtonId::SkinArms(true));
+    assert_eq!(
+        skins.lock().unwrap().uploads,
+        vec![(b"skin.png".to_vec(), false), (b"skin.png".to_vec(), true)]
+    );
+    skins.lock().unwrap().status = SkinUpload::Done;
+    l.poll();
 
     skins.lock().unwrap().picked = Some(Err("Choose a 64x64 PNG skin.".into()));
     l.poll();
@@ -1339,7 +1463,9 @@ fn skins_put_on_a_chosen_png_and_send_ely_to_its_website() {
         ids(&l).contains(&ButtonId::PickSkin),
         "offline: kept on this phone"
     );
-    assert!(ids(&l).contains(&ButtonId::SkinSlot(0)));
+    for slot in 0..SKIN_SLOTS {
+        assert!(ids(&l).contains(&ButtonId::SkinSlot(slot)));
+    }
 }
 
 #[test]
@@ -1367,6 +1493,9 @@ fn skin_slots_select_preview_save_and_keep_failed_uploads() {
 
     click_button(&mut l, size, ButtonId::OpenSkins);
     assert_eq!(l.skin_slot, 0);
+    for slot in 0..SKIN_SLOTS {
+        assert!(ids(&l).contains(&ButtonId::SkinSlot(slot)));
+    }
 
     // Tapping an empty slot selects it and opens the file picker straight away.
     assert_eq!(
@@ -1375,64 +1504,72 @@ fn skin_slots_select_preview_save_and_keep_failed_uploads() {
     );
     assert_eq!(l.skin_slot, 1);
 
-    // Save writes the picked skin into the selected slot (slot 2) and puts it on.
+    // Picking a skin PNG immediately calls save_skin_slot for slot 2 (index 1) and puts it on.
     skins.lock().unwrap().picked = Some(Ok(PickedSkin {
         png: b"slot-two.png".to_vec(),
         face: [7; 8 * 8 * 4],
         skin: vec![9; 64 * 64 * 4].into(),
     }));
     l.poll();
-    click_button(&mut l, size, ButtonId::SkinArms(true));
-    click_button(&mut l, size, ButtonId::UseSkin);
+    assert_eq!(skins.lock().unwrap().uploads.len(), 1);
     skins.lock().unwrap().status = SkinUpload::Done;
     l.poll();
     let slots = l.backend.skin_slots(&steve);
     assert!(slots[0].is_none());
     assert_eq!(slots[1].as_ref().unwrap().png, b"slot-two.png");
-    assert!(slots[1].as_ref().unwrap().slim);
+    assert!(!slots[1].as_ref().unwrap().slim);
     assert!(slots[1].as_ref().unwrap().worn);
     assert!(!ids(&l).contains(&ButtonId::UseSkin));
 
-    // Flipping the arms switch on an already-saved slot turns Save on and updates that slot.
-    click_button(&mut l, size, ButtonId::SkinArms(false));
-    assert!(ids(&l).contains(&ButtonId::UseSkin));
-    click_button(&mut l, size, ButtonId::UseSkin);
+    // Flipping the arms switch immediately calls save_skin_slot and updates that slot.
+    click_button(&mut l, size, ButtonId::SkinArms(true));
+    assert_eq!(skins.lock().unwrap().uploads.len(), 2);
     skins.lock().unwrap().status = SkinUpload::Done;
     l.poll();
-    assert!(!l.backend.skin_slots(&steve)[1].as_ref().unwrap().slim);
+    assert!(l.backend.skin_slots(&steve)[1].as_ref().unwrap().slim);
 
-    // Saving a new skin in slot 1 while the upload fails still keeps the file in slot 1 and
-    // leaves Save enabled so the player can retry.
+    // Picking a new skin into slot 6 (index 5) when upload fails keeps it in slot 5 and shows
+    // the retry button (ButtonId::UseSkin) so the player can retry.
     assert_eq!(
-        click_button(&mut l, size, ButtonId::SkinSlot(0)),
+        click_button(&mut l, size, ButtonId::SkinSlot(5)),
         Some(Action::PickSkin)
     );
     skins.lock().unwrap().picked = Some(Ok(PickedSkin {
-        png: b"slot-one.png".to_vec(),
+        png: b"slot-six.png".to_vec(),
         face: [7; 8 * 8 * 4],
         skin: vec![9; 64 * 64 * 4].into(),
     }));
     l.poll();
-    click_button(&mut l, size, ButtonId::UseSkin);
+    assert_eq!(skins.lock().unwrap().uploads.len(), 3);
     skins.lock().unwrap().status = SkinUpload::Failed("Rate limited.".into());
     l.poll();
     assert_eq!(
-        l.backend.skin_slots(&steve)[0].as_ref().unwrap().png,
-        b"slot-one.png"
+        l.backend.skin_slots(&steve)[5].as_ref().unwrap().png,
+        b"slot-six.png"
     );
     assert!(
         ids(&l).contains(&ButtonId::UseSkin),
-        "Save stays on to retry"
+        "Retry button stays on after failed upload"
     );
 
-    // Tapping a filled slot previews it and sets the arms switch to its saved model without
-    // uploading until Save is pressed.
+    // Tapping the retry button (UseSkin) retries saving/uploading the picked skin.
+    click_button(&mut l, size, ButtonId::UseSkin);
+    assert_eq!(skins.lock().unwrap().uploads.len(), 4);
+    assert!(l.skin_uploading);
+    skins.lock().unwrap().status = SkinUpload::Done;
+    l.poll();
+    assert!(!ids(&l).contains(&ButtonId::UseSkin));
+    assert!(l.backend.skin_slots(&steve)[5].as_ref().unwrap().worn);
+
+    // Tapping a filled non-worn slot immediately calls save_skin_slot and equips it.
     let uploads_before = skins.lock().unwrap().uploads.len();
-    click_button(&mut l, size, ButtonId::SkinArms(true));
     click_button(&mut l, size, ButtonId::SkinSlot(1));
     assert_eq!(l.skin_slot, 1);
-    assert!(!l.skin_slim);
-    assert_eq!(skins.lock().unwrap().uploads.len(), uploads_before);
+    assert!(l.skin_slim);
+    assert_eq!(skins.lock().unwrap().uploads.len(), uploads_before + 1);
+    skins.lock().unwrap().status = SkinUpload::Done;
+    l.poll();
+    assert!(l.backend.skin_slots(&steve)[1].as_ref().unwrap().worn);
 }
 
 #[test]
@@ -2900,4 +3037,90 @@ fn signin_progress_starting_and_code_fit_and_copy_code() {
         );
         assert!(code_screen.code_copied);
     }
+}
+
+#[test]
+fn runtime_health_modal_opens_exports_diagnostics_and_closes() {
+    let mut l = MobileLauncher::new(Box::new(StubBackend {
+        accounts: vec![Account::Offline {
+            name: "Steve".into(),
+        }],
+        active: Some(0),
+        setup: Setup::Ready,
+        reclaim: 500_000_000,
+        ..StubBackend::default()
+    }));
+    let size = [914, 411];
+    click_button(&mut l, size, ButtonId::OpenSettings);
+    assert!(!l.health_modal_open);
+    with_ui(size, (0.0, 0.0), |ui| {
+        l.layout(&mut Canvas::Hit(ui));
+    });
+    l.scroll(0.0, -10_000.0);
+
+    click_button(&mut l, size, ButtonId::OpenHealthModal);
+    assert!(l.health_modal_open);
+    for s in [[856, 384], [914, 411], [1040, 700]] {
+        assert_hits_fit_without_overlap(&l, s, "runtime-health-modal");
+    }
+
+    assert_eq!(
+        click_button(&mut l, size, ButtonId::ExportDiagnostics),
+        Some(Action::ExportDiagnostics)
+    );
+    assert!(l.health_modal_open);
+    assert!(l.moving());
+
+    l.diagnostics_saved(Ok("meridian-diagnostics-health.zip".into()));
+    assert!(!l.moving());
+    assert_hits_fit_without_overlap(&l, size, "runtime-health-modal-after-export");
+
+    click_button(&mut l, size, ButtonId::CloseHealthModal);
+    assert!(!l.health_modal_open);
+}
+
+#[test]
+fn pixel_font_toggle_switches_theme_and_draws_pixelated_logo_cleanly() {
+    crate::ui_theme::set_pixel_font(false);
+    let mut l = MobileLauncher::new(Box::new(StubBackend {
+        accounts: vec![Account::Offline {
+            name: "Steve".into(),
+        }],
+        active: Some(0),
+        setup: Setup::Ready,
+        ..StubBackend::default()
+    }));
+    let size = [914, 411];
+    assert!(!crate::ui_theme::pixel_font());
+
+    click_button(&mut l, size, ButtonId::OpenSettings);
+    click_button(&mut l, size, ButtonId::ToggleLauncherFont);
+    assert!(crate::ui_theme::pixel_font());
+
+    // Draw both signed-in shell and onboarding bar with the pixelated North Star logo across viewports.
+    let onboarding = MobileLauncher::new(Box::new(StubBackend::default()));
+    for s in [[856, 384], [914, 411], [1040, 700], [2400, 1080]] {
+        assert_hits_fit_without_overlap(&l, s, "pixel-font-settings");
+        with_ui(s, (0.0, 0.0), |ui| {
+            l.draw(ui);
+            assert!(!ui.batch.vertices.is_empty());
+        });
+        assert_hits_fit_without_overlap(&onboarding, s, "pixel-font-onboarding");
+        with_ui(s, (0.0, 0.0), |ui| {
+            onboarding.draw(ui);
+            assert!(!ui.batch.vertices.is_empty());
+        });
+    }
+
+    click_button(&mut l, size, ButtonId::GoHome);
+    assert_hits_fit_without_overlap(&l, size, "pixel-font-home");
+    with_ui(size, (0.0, 0.0), |ui| {
+        l.draw(ui);
+        assert!(!ui.batch.vertices.is_empty());
+    });
+
+    click_button(&mut l, size, ButtonId::OpenSettings);
+    click_button(&mut l, size, ButtonId::ToggleLauncherFont);
+    assert!(!crate::ui_theme::pixel_font());
+    crate::ui_theme::set_pixel_font(false);
 }

@@ -234,7 +234,10 @@ pub struct PickedSkin {
     pub skin: std::sync::Arc<[u8]>,
 }
 
-/// One of an account's four saved skin slots on Skins.
+/// Number of saved skin slots per account on Skins.
+pub const SKIN_SLOTS: usize = 6;
+
+/// One of an account's six saved skin slots on Skins.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SkinSlot {
     pub png: Vec<u8>,
@@ -324,11 +327,11 @@ pub trait Backend: Send {
     fn player_skin(&self, _account: &Account) -> Option<(std::sync::Arc<[u8]>, bool)> {
         None
     }
-    /// The account's four saved skin slots on Skins.
-    fn skin_slots(&self, _account: &Account) -> [Option<SkinSlot>; 4] {
-        [None, None, None, None]
+    /// The account's six saved skin slots on Skins.
+    fn skin_slots(&self, _account: &Account) -> [Option<SkinSlot>; SKIN_SLOTS] {
+        std::array::from_fn(|_| None)
     }
-    /// Keeps `png` and `slim` in `slot` (0..4) for the active account and puts it on
+    /// Keeps `png` and `slim` in `slot` (0..6) for the active account and puts it on
     /// ([`Self::use_skin`]).
     fn save_skin_slot(&mut self, slot: usize, png: Vec<u8>, slim: bool) {
         let _ = slot;

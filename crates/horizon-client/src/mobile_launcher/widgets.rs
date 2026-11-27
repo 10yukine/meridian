@@ -296,11 +296,125 @@ pub(super) fn draw_meridian_north_star(p: &mut Ui, x: f32, y: f32, size: f32) {
     }
 }
 
+/// Pixel-art construction of `Meridian Logo/03 North Star - Pixelated.svg` (`PIXEL_LOGO`),
+/// mapped from viewBox `(2.5, 2.0, 28.0, 28.0)` into `(x, y, size)` via GPU quads.
+pub(super) fn draw_meridian_north_star_pixel(p: &mut Ui, x: f32, y: f32, size: f32) {
+    let k = p.density / p.batch.scale;
+    let (vx, vy, vw) = (2.5_f32, 2.0_f32, 28.0_f32);
+    let rect = |p: &mut Ui, rx: f32, ry: f32, rw: f32, rh: f32, col: u32| {
+        let x0 = (x + (rx - vx) / vw * size) * k;
+        let y0 = (y + (ry - vy) / vw * size) * k;
+        let x1 = (x + (rx + rw - vx) / vw * size) * k;
+        let y1 = (y + (ry + rh - vy) / vw * size) * k;
+        p.batch
+            .fill_quad(p.atlas, [[x0, y0], [x1, y0], [x1, y1], [x0, y1]], col);
+    };
+
+    let gray_hi = color::hex(0x8c8a96, 255);
+    let gray = palette::logo_gray();
+    let gray_lo = color::hex(0x5e5c68, 255);
+    let white = palette::text();
+    let white_lo = color::hex(0xdcd8eb, 255);
+    let star_dark = color::hex(0x734fd1, 255);
+    let star_mid = palette::accent();
+    let star_hi = palette::accent_star();
+    let star_core = color::hex(0xefe8ff, 255);
+    let orbit_deep = color::hex(0x5d3bb0, 255);
+    let orbit_dim = color::hex(0x6b45c7, 255);
+    let orbit_mid = color::hex(0x7e56dc, 255);
+    let orbit_shade = color::hex(0x835be6, 255);
+    let orbit = palette::accent();
+    let orbit_hi = palette::accent_star();
+
+    // Left pillar
+    for (rx, ry, rw, rh, col) in [
+        (9.0, 8.0, 1.0, 12.0, gray_hi),
+        (9.0, 20.0, 1.0, 1.0, gray),
+        (10.0, 9.0, 1.0, 13.0, gray),
+        (11.0, 10.0, 1.0, 13.0, gray),
+        (12.0, 11.0, 1.0, 13.0, gray_lo),
+    ] {
+        rect(p, rx, ry, rw, rh, col);
+    }
+
+    // Right pillar
+    for (rx, ry, rw, rh, col) in [
+        (20.0, 11.0, 1.0, 13.0, white),
+        (21.0, 10.0, 1.0, 13.0, white),
+        (22.0, 9.0, 1.0, 13.0, white),
+        (23.0, 8.0, 1.0, 1.0, white),
+        (23.0, 9.0, 1.0, 12.0, white_lo),
+    ] {
+        rect(p, rx, ry, rw, rh, col);
+    }
+
+    // North star
+    for (rx, ry, rw, rh, col) in [
+        (15.0, 12.0, 1.0, 1.0, star_dark),
+        (17.0, 12.0, 1.0, 1.0, star_dark),
+        (15.0, 14.0, 1.0, 1.0, star_dark),
+        (17.0, 14.0, 1.0, 1.0, star_dark),
+        (16.0, 11.0, 1.0, 1.0, star_mid),
+        (16.0, 15.0, 1.0, 1.0, star_mid),
+        (14.0, 13.0, 1.0, 1.0, star_mid),
+        (18.0, 13.0, 1.0, 1.0, star_mid),
+        (16.0, 12.0, 1.0, 1.0, star_hi),
+        (16.0, 14.0, 1.0, 1.0, star_hi),
+        (15.0, 13.0, 1.0, 1.0, star_hi),
+        (17.0, 13.0, 1.0, 1.0, star_hi),
+        (16.0, 13.0, 1.0, 1.0, star_core),
+    ] {
+        rect(p, rx, ry, rw, rh, col);
+    }
+
+    // Orbit ring
+    for (rx, ry, rw, rh, col) in [
+        (15.0, 10.0, 1.0, 1.0, orbit_deep),
+        (15.0, 9.0, 1.0, 1.0, orbit_mid),
+        (16.0, 8.0, 1.0, 1.0, orbit),
+        (17.0, 6.0, 1.0, 2.0, orbit),
+        (18.0, 5.0, 1.0, 1.0, orbit),
+        (19.0, 4.0, 1.0, 1.0, orbit),
+        (20.0, 3.0, 2.0, 1.0, orbit_hi),
+        (20.0, 4.0, 2.0, 1.0, orbit),
+        (21.0, 5.0, 1.0, 5.0, orbit),
+        (22.0, 5.0, 1.0, 2.0, orbit_hi),
+        (22.0, 7.0, 1.0, 3.0, orbit),
+        (21.0, 10.0, 1.0, 2.0, orbit),
+        (20.0, 12.0, 2.0, 1.0, orbit),
+        (20.0, 13.0, 1.0, 1.0, orbit),
+        (19.0, 14.0, 2.0, 1.0, orbit),
+        (19.0, 15.0, 1.0, 1.0, orbit),
+        (18.0, 16.0, 2.0, 1.0, orbit),
+        (18.0, 17.0, 1.0, 1.0, orbit),
+        (17.0, 18.0, 2.0, 1.0, orbit),
+        (17.0, 19.0, 1.0, 1.0, orbit),
+        (16.0, 20.0, 2.0, 1.0, orbit),
+        (16.0, 21.0, 1.0, 1.0, orbit),
+        (15.0, 22.0, 2.0, 1.0, orbit),
+        (15.0, 23.0, 1.0, 1.0, orbit),
+        (14.0, 24.0, 2.0, 1.0, orbit),
+        (13.0, 25.0, 2.0, 1.0, orbit),
+        (12.0, 26.0, 2.0, 1.0, orbit),
+        (10.0, 27.0, 3.0, 1.0, orbit),
+        (10.0, 28.0, 2.0, 1.0, orbit_shade),
+        (9.0, 24.0, 1.0, 3.0, orbit),
+        (10.0, 23.0, 1.0, 1.0, orbit_shade),
+        (10.0, 22.0, 1.0, 1.0, orbit_dim),
+    ] {
+        rect(p, rx, ry, rw, rh, col);
+    }
+}
+
 /// Framed Meridian North Star logo tile anchored at the top-left of the launcher rail.
 /// The North Star logo in a `size` square, on its own (no plate behind it).
 pub(super) fn draw_north_star_badge(p: &mut Ui, x: f32, y: f32, size: f32) {
     let pad = (size * 0.08).round();
-    draw_meridian_north_star(p, x + pad, y + pad, size - pad * 2.0);
+    if ui_theme::pixel_font() {
+        draw_meridian_north_star_pixel(p, x + pad, y + pad, size - pad * 2.0);
+    } else {
+        draw_meridian_north_star(p, x + pad, y + pad, size - pad * 2.0);
+    }
 }
 
 /// The rail icons' line, `t` thick from `a` to `b` (UI units), with round ends and joins.
@@ -357,9 +471,20 @@ pub(super) fn draw_icon_home(p: &mut Ui, cx: f32, cy: f32, sz: f32, col: u32) {
 }
 
 /// Tabler's `puzzle`.
+#[allow(dead_code)]
 pub(super) fn draw_icon_mods(p: &mut Ui, cx: f32, cy: f32, sz: f32, col: u32) {
     let piece = "M4 7h3a1 1 0 0 0 1 -1v-1a2 2 0 0 1 4 0v1a1 1 0 0 0 1 1h3a1 1 0 0 1 1 1v3a1 1 0 0 0 1 1h1a2 2 0 0 1 0 4h-1a1 1 0 0 0 -1 1v3a1 1 0 0 1 -1 1h-3a1 1 0 0 1 -1 -1v-1a2 2 0 0 0 -4 0v1a1 1 0 0 1 -1 1h-3a1 1 0 0 1 -1 -1v-3a1 1 0 0 1 1 -1h1a2 2 0 0 0 0 -4h-1a1 1 0 0 1 -1 -1v-3a1 1 0 0 1 1 -1";
     tabler(p, cx, cy, sz, &[piece], col);
+}
+
+/// Tabler's `stack-2`.
+pub(super) fn draw_icon_profiles(p: &mut Ui, cx: f32, cy: f32, sz: f32, col: u32) {
+    let paths = [
+        "M12 4l-8 4l8 4l8 -4l-8 -4",
+        "M4 12l8 4l8 -4",
+        "M4 16l8 4l8 -4",
+    ];
+    tabler(p, cx, cy, sz, &paths, col);
 }
 
 /// Tabler's `shirt`.
@@ -594,6 +719,24 @@ pub(super) fn draw_icon_chevron(p: &mut Ui, cx: f32, cy: f32, sz: f32, col: u32,
     let t = (sz * 0.20).clamp(1.3, 1.8);
     stroke(p, pts[0], pts[1], t, col);
     stroke(p, pts[1], pts[2], t, col);
+}
+
+/// Crisp 4-point concave diamond star centred at `(cx, cy)` using 4 kite quads.
+pub(super) fn draw_icon_star_diamond(p: &mut Ui, cx: f32, cy: f32, size: f32, col: u32) {
+    let k = p.density / p.batch.scale;
+    let r = size * 0.5;
+    let w = r * 0.28;
+    let c = [cx * k, cy * k];
+    let pt = |dx: f32, dy: f32| [(cx + dx) * k, (cy + dy) * k];
+    let arms = [
+        [c, pt(-w, -w), pt(0.0, -r), pt(w, -w)],
+        [c, pt(w, -w), pt(r, 0.0), pt(w, w)],
+        [c, pt(w, w), pt(0.0, r), pt(-w, w)],
+        [c, pt(-w, w), pt(-r, 0.0), pt(-w, -w)],
+    ];
+    for quad in arms {
+        p.batch.fill_quad(p.atlas, quad, col);
+    }
 }
 
 pub(super) fn draw_player_head(
@@ -877,6 +1020,21 @@ pub(super) fn skin_quads(
     quads
 }
 
+/// Soft ambient radial glow behind the 3D skin turntable, drawn as 4 unclipped concentric discs.
+pub(super) fn draw_turntable_glow(p: &mut Ui, cx: f32, cy: f32, radius: f32) {
+    for (factor, alpha) in [(1.0_f32, 0.03_f32), (0.76, 0.05), (0.54, 0.07), (0.34, 0.09)] {
+        let r = radius * factor;
+        p.rounded(
+            cx - r,
+            cy - r,
+            r * 2.0,
+            r * 2.0,
+            r,
+            color::with_alpha(palette::accent(), alpha),
+        );
+    }
+}
+
 /// The skin on the player model ([`skin_quads`]), its middle at (`cx`, `cy`), `texel` pixels
 /// to a skin pixel.
 #[allow(clippy::too_many_arguments)]
@@ -1150,6 +1308,47 @@ pub(super) fn draw_switch(
     }
 }
 
+/// Material 3 pill toggle switch with sliding circular thumb.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_m3_switch(
+    ui: &mut Canvas<'_, '_>,
+    hits: &mut Vec<HitRect>,
+    id: ButtonId,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    enabled: bool,
+) {
+    let hit = HitRect { id, x, y, w, h };
+    if let Some(p) = ui.paint() {
+        let hovered = hit.contains(p.cursor);
+        let radius = h * 0.5;
+        let (track_fill, track_border) = match (enabled, hovered) {
+            (true, false) => (palette::accent_fill(), palette::accent_star()),
+            (true, true) => (palette::accent_fill_hover(), palette::accent_star()),
+            (false, false) => (palette::surface(), palette::border()),
+            (false, true) => (
+                palette::surface_hover(),
+                color::with_alpha(palette::accent_star(), 0.55),
+            ),
+        };
+        p.rounded(x, y, w, h, radius, track_fill);
+        p.border(x, y, w, h, radius, track_border);
+
+        let (d, thumb_col) = if enabled {
+            ((h - 6.0).max(10.0), palette::text())
+        } else {
+            ((h - 8.0).max(8.0), palette::muted())
+        };
+        let pad = (h - d) * 0.5;
+        let tx = if enabled { x + w - pad - d } else { x + pad };
+        let ty = y + pad;
+        p.rounded(tx, ty, d, d, d * 0.5, thumb_col);
+    }
+    hits.push(hit);
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_play_button(
     ui: &mut Canvas<'_, '_>,
@@ -1203,8 +1402,8 @@ pub(super) fn draw_play_button(
 }
 
 /// A top bar item: its icon and label side by side, or the icon alone below 72 dp. The selected
-/// one gets a plate, a glow and a mark under it, one piece (its vertex range is returned) that
-/// slides between items; icons and labels recolour at once.
+/// one gets a pill plate and subtle glow, one piece (its vertex range is returned) that slides
+/// between items; icons and labels recolour at once.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_nav_item(
     ui: &mut Canvas<'_, '_>,
@@ -1222,27 +1421,17 @@ pub(super) fn draw_nav_item(
     let mut piece = None;
     if let Some(p) = ui.paint() {
         let hovered = hit.contains(p.cursor);
+        let r = (h * 0.5).min(14.0);
         if active {
             let start = p.batch.vertices.len();
             let glow = color::with_alpha(palette::accent(), 0.12);
-            p.rounded(x - 2.0, y - 2.0, w + 4.0, h + 4.0, 12.0, glow);
-            p.rounded(x, y, w, h, 10.0, color::with_alpha(palette::accent(), 0.20));
-            let edge = color::with_alpha(palette::accent_star(), 0.75);
-            p.border(x, y, w, h, 10.0, edge);
-            let inset = (w * 0.22).clamp(10.0, 22.0);
-            let mark_w = (w - inset * 2.0).max(12.0);
-            p.rounded(
-                x + inset,
-                y + h + 2.0,
-                mark_w,
-                2.5,
-                1.25,
-                palette::accent_star(),
-            );
+            p.rounded(x - 2.0, y - 2.0, w + 4.0, h + 4.0, r + 2.0, glow);
+            p.rounded(x, y, w, h, r, color::with_alpha(palette::accent(), 0.22));
+            let edge = color::with_alpha(palette::accent_star(), 0.78);
+            p.border(x, y, w, h, r, edge);
             piece = Some(start..p.batch.vertices.len());
         } else if hovered {
-            p.rounded(x, y, w, h, 10.0, palette::surface());
-            p.border(x, y, w, h, 10.0, palette::border());
+            p.rounded(x, y, w, h, r, palette::surface_hover());
         }
         let ink = if active {
             palette::text()
@@ -1269,7 +1458,7 @@ pub(super) fn draw_nav_item(
         let (icon_cx, icon_cy) = (start_x + icon_sz * 0.5, y + h * 0.5);
         match icon {
             RailIcon::Home => draw_icon_home(p, icon_cx, icon_cy, icon_sz, icon_col),
-            RailIcon::Mods => draw_icon_mods(p, icon_cx, icon_cy, icon_sz, icon_col),
+            RailIcon::Mods => draw_icon_profiles(p, icon_cx, icon_cy, icon_sz, icon_col),
             RailIcon::Skins => draw_icon_skins(p, icon_cx, icon_cy, icon_sz, icon_col),
             RailIcon::Settings => draw_icon_settings(p, icon_cx, icon_cy, icon_sz, icon_col),
         }

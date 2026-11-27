@@ -759,7 +759,7 @@ impl Backend for Real {
         Some((self.heads.skin(player)?, slim))
     }
 
-    fn skin_slots(&self, player: &Account) -> [Option<SkinSlot>; 4] {
+    fn skin_slots(&self, player: &Account) -> [Option<SkinSlot>; SKIN_SLOTS] {
         let entry = {
             let state = self.identity.lock().unwrap();
             state
@@ -770,7 +770,7 @@ impl Backend for Real {
                 .cloned()
         };
         let Some(entry) = entry else {
-            return [None, None, None, None];
+            return std::array::from_fn(|_| None);
         };
         self.skin_slots.get(&self.root, &entry, || {
             self.player_head(player);
