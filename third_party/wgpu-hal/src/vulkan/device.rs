@@ -696,6 +696,22 @@ impl super::Device {
         Ok(raw)
     }
 
+    fn should_relax_half(label: &crate::Label<'_>) -> bool {
+        label.is_some_and(|l| l.ends_with("#half"))
+    }
+
+    fn relax_stage_spv(
+        spv: Vec<u32>,
+        naga_stage: naga::ShaderStage,
+        relax_half: bool,
+    ) -> Vec<u32> {
+        if relax_half && naga_stage == naga::ShaderStage::Fragment {
+            super::relaxed::relax(&spv)
+        } else {
+            spv
+        }
+    }
+
     fn compile_stage(
         &self,
         stage: &crate::ProgrammableStage<super::ShaderModule>,
@@ -708,6 +724,7 @@ impl super::Device {
             super::ShaderModule::Intermediate {
                 ref naga_shader,
                 runtime_checks,
+                relax_half,
             } => {
                 let pipeline_options = naga::back::spv::PipelineOptions {
                     entry_point: stage.entry_point.to_owned(),
@@ -782,6 +799,7 @@ impl super::Device {
                     naga::back::spv::write_vec(&module, &info, options, Some(&pipeline_options))
                 }
                 .map_err(|e| crate::PipelineError::Linkage(stage_flags, format!("{e}")))?;
+                let spv = Self::relax_stage_spv(spv, naga_stage, relax_half);
                 self.create_shader_module_impl(&spv, &None)?
             }
         };
@@ -1857,6 +1875,7 @@ impl crate::Device for super::Device {
         desc: &crate::ShaderModuleDescriptor,
         shader: crate::ShaderInput,
     ) -> Result<super::ShaderModule, crate::ShaderError> {
+        let relax_half = Self::should_relax_half(&desc.label);
         let shader_module = match shader {
             crate::ShaderInput::Naga(naga_shader)
                 if self
@@ -1868,6 +1887,7 @@ impl crate::Device for super::Device {
                 super::ShaderModule::Intermediate {
                     naga_shader,
                     runtime_checks: desc.runtime_checks,
+                    relax_half,
                 }
             }
             crate::ShaderInput::Naga(naga_shader) => {
@@ -1896,10 +1916,17 @@ impl crate::Device for super::Device {
                     None,
                 )
                 .map_err(|e| crate::ShaderError::Compilation(format!("{e}")))?;
+                let spv = if relax_half {
+                    super::relaxed::relax(&spv)
+                } else {
+                    spv
+                };
                 super::ShaderModule::Raw(self.create_shader_module_impl(&spv, &desc.label)?)
             }
             crate::ShaderInput::SpirV(data) => {
-                super::ShaderModule::Raw(self.create_shader_module_impl(data, &desc.label)?)
+                let relaxed = relax_half.then(|| super::relaxed::relax(data));
+                let spv = relaxed.as_deref().unwrap_or(data);
+                super::ShaderModule::Raw(self.create_shader_module_impl(spv, &desc.label)?)
             }
             crate::ShaderInput::MetalLib { .. }
             | crate::ShaderInput::Msl { .. }
@@ -3121,4 +3148,40 @@ impl super::DeviceShared {
 struct ImageWithoutMemory {
     raw: vk::Image,
     requirements: vk::MemoryRequirements,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Device;
+
+    #[test]
+    fn separate_entry_points_relaxes_only_half_labeled_fragment_stages() {
+        assert!(Device::should_relax_half(&Some("Horizon terrain#half")));
+        assert!(!Device::should_relax_half(&Some("Horizon terrain")));
+        assert!(!Device::should_relax_half(&None));
+
+        // Minimal SPIR-V: header + OpTypeFloat(32) %1 + OpFAdd %1 %4 %2 %3
+        let spv = vec![
+            0x0723_0203,
+            0x0001_0000,
+            0,
+            6,
+            0,
+            (3 << 16) | 22, // OpTypeFloat %1 32
+            1,
+            32,
+            (5 << 16) | 129, // OpFAdd %1 %4 %2 %3
+            1,
+            4,
+            2,
+            3,
+        ];
+        // Under SEPARATE_ENTRY_POINTS, Vertex stays untouched while Fragment gains RelaxedPrecision.
+        let vert = Device::relax_stage_spv(spv.clone(), naga::ShaderStage::Vertex, true);
+        assert_eq!(vert, spv);
+        let frag = Device::relax_stage_spv(spv.clone(), naga::ShaderStage::Fragment, true);
+        assert!(frag.len() > spv.len());
+        let unlabelled = Device::relax_stage_spv(spv.clone(), naga::ShaderStage::Fragment, false);
+        assert_eq!(unlabelled, spv);
+    }
 }

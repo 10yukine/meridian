@@ -32,6 +32,7 @@ mod device;
 mod disk_cache;
 mod drm;
 mod instance;
+mod relaxed;
 mod sampler;
 mod semaphore_list;
 mod swapchain;
@@ -1173,6 +1174,7 @@ pub enum ShaderModule {
     Intermediate {
         naga_shader: crate::NagaShader,
         runtime_checks: wgt::ShaderRuntimeChecks,
+        relax_half: bool,
     },
 }
 

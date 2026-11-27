@@ -19,7 +19,18 @@ impl Celestial {
         vertex: &[Option<wgpu::VertexBufferLayout<'_>>],
         (format, linear): (wgpu::TextureFormat, bool),
     ) -> Self {
+        let component = |src_factor, dst_factor, operation| wgpu::BlendComponent {
+            src_factor,
+            dst_factor,
+            operation,
+        };
+        use wgpu::{BlendFactor as F, BlendOperation as Op};
+        let added_blend = wgpu::BlendState {
+            color: component(F::One, F::One, Op::Add),
+            alpha: component(F::Zero, F::OneMinusSrcAlpha, Op::Add),
+        };
         let pipeline = |label, entry, blend, write_mask| {
+            let constants = super::linear_blend::frame_constants(format, linear);
             kept.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(layout),
@@ -45,7 +56,7 @@ impl Celestial {
                     module: shader,
                     entry_point: Some(entry),
                     compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: &super::linear_blend::frame_constants(format, linear),
+                        constants: &constants,
                         ..Default::default()
                     },
                     targets: &[Some(wgpu::ColorTargetState {
@@ -58,21 +69,12 @@ impl Celestial {
                 cache: None,
             })
         };
-        let component = |src_factor, dst_factor, operation| wgpu::BlendComponent {
-            src_factor,
-            dst_factor,
-            operation,
-        };
-        use wgpu::{BlendFactor as F, BlendOperation as Op};
         // RenderPipelines.CELESTIAL: additive (src alpha, one), with the colour premultiplied
         // in fs_sky_celestial. The frame's alpha is left alone: nothing reads it here.
         let added = pipeline(
             "Celestial bodies",
             "fs_sky_celestial",
-            wgpu::BlendState {
-                color: component(F::One, F::One, Op::Add),
-                alpha: component(F::Zero, F::OneMinusSrcAlpha, Op::Add),
-            },
+            added_blend,
             wgpu::ColorWrites::ALL,
         );
         // The float frame clamps neither the fragment's alpha nor the factor, so the sky's
@@ -102,6 +104,67 @@ impl Celestial {
             ]
         });
         Self { added, sun }
+    }
+
+    /// Celestial bodies at the far plane, for the sky drawn after solid terrain (`late_sky`).
+    pub(super) fn late_pipeline(
+        &self,
+        kept: &super::reuse::On<'_>,
+        layout: &wgpu::PipelineLayout,
+        shader: &wgpu::ShaderModule,
+        vertex: &[Option<wgpu::VertexBufferLayout<'_>>],
+        (format, linear): (wgpu::TextureFormat, bool),
+    ) -> Option<wgpu::RenderPipeline> {
+        use wgpu::{BlendFactor as F, BlendOperation as Op};
+        let constants = super::linear_blend::frame_constants(format, linear);
+        kept.try_create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Late celestial bodies"),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some("vs_entity_sky"),
+                compilation_options: Default::default(),
+                buffers: vertex,
+            },
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some("fs_sky_celestial"),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &constants,
+                    ..Default::default()
+                },
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: F::One,
+                            dst_factor: F::One,
+                            operation: Op::Add,
+                        },
+                        alpha: wgpu::BlendComponent {
+                            src_factor: F::Zero,
+                            dst_factor: F::OneMinusSrcAlpha,
+                            operation: Op::Add,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
     }
 
     /// The Overworld's sun and moon (`Game::celestial_geometry`: the sun's quad first, unless a

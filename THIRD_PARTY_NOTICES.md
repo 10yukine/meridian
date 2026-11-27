@@ -530,6 +530,12 @@ and thermal integration from Starling `v0.9.0` (`crates/horizon-client/src/andro
 `crates/horizon-client/src/ha_launcher/device_runtime.rs`, and
 `packaging/android/java/io/github/juanluci/starling/StarlingActivity.java`, MIT).
 
+`third_party/wgpu-hal/src/vulkan/relaxed.rs` and `#half` SPIR-V precision relaxation in
+`third_party/wgpu-hal/src/vulkan/device.rs`, together with `crates/horizon-client-render/src/gfx/{adreno,solid_paths,late_sky}.rs`,
+`flat::quad_ranges`, `arena::{page_ceiling, prewarm, keep_spare}`, and WGSL settled/late-sky
+entry points adapt mobile GPU optimization paths from Starling `v0.9.0` (`69b9e41d00`,
+`1658ff78ff`, `5bcaf00013`) and Vasysik's Horizon Android (`acfb2bae43`, `8c08d71508`, MIT).
+
 ## PCG3D hash
 
 `hash3` in `crates/horizon-client-render/src/hdr.wgsl`, the noise HDR10 output's dither is made from, is the

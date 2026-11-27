@@ -73,6 +73,9 @@ override SPRITE_SPLIT: u32 = 2048u;
 // branch never taken costs Apple GPUs ~15% of a solid pixel's time (gfx.rs's
 // `SolidPipeline`).
 override HDR_LIGHTING: bool = true;
+// Solid terrain in a frame whose instances are all whole sections, without RGSS
+// (gfx/solid_paths.rs): the same pixels from less work.
+override SETTLED_TERRAIN: bool = false;
 // A sprite sampled with the given gradients, from whichever array holds its layer.
 fn sprite_grad(uv: vec2<f32>, layer: u32, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
     let l = i32(layer % SPRITE_SPLIT);
@@ -116,7 +119,11 @@ fn sample_nearest(uv: vec2<f32>, layer: u32, pixel: vec2<f32>, du: vec2<f32>, dv
     let texel_coords = uv / pixel;
     let center = round(texel_coords) - 0.5;
     var offset = texel_coords - center;
-    offset = (offset - 0.5) * pixel / max(texel_screen, vec2(1e-12)) + 0.5;
+    if SETTLED_TERRAIN {
+        offset = (offset - 0.5) * (pixel * inverseSqrt(max(du * du + dv * dv, vec2(1e-24)))) + 0.5;
+    } else {
+        offset = (offset - 0.5) * pixel / max(texel_screen, vec2(1e-12)) + 0.5;
+    }
     offset = clamp(offset, vec2(0.0), vec2(1.0));
     let at = (center + offset) * pixel;
     if tiled {
@@ -187,10 +194,10 @@ fn sprite_at(tiled: vec2<f32>, layer: u32, du: vec2<f32>, dv: vec2<f32>) -> vec4
     let uv = tile_uv(tiled);
     // The wrap shifts a face's UVs by whole blocks, so half of one tells a tile's face from a
     // block's (whose UVs stay inside its sprite).
-    let tiled_face = any(tiled - uv >= vec2(0.5));
+    let tiled_face = !SETTLED_TERRAIN && any(tiled - uv >= vec2(0.5));
     let pixel = vec2(1.0 / globals.filtering.y);
     let texel_screen = sqrt(du * du + dv * dv);
-    if u32(globals.filtering.x) == 1u {
+    if !SETTLED_TERRAIN && u32(globals.filtering.x) == 1u {
         return sample_rgss(uv, layer, pixel, du, dv, texel_screen, tiled_face);
     }
     return sample_nearest(uv, layer, pixel, du, dv, texel_screen, tiled_face);
@@ -311,6 +318,7 @@ fn faded(code: u32, local: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>) -> bool {
 // tile's drew over it, two waters, opaque. A tile's UV step is 1/32, a
 // section's 1/32768 (`terrain_uv`).
 fn fade_depth(clip: vec4<f32>, w: f32) -> vec4<f32> {
+    if SETTLED_TERRAIN { return clip; }
     let code = fade_code(w);
     let tile = instance_step(w) > 0.001;
     var scale = select(1.0, 1.0 - 2e-3, tile);
@@ -749,7 +757,9 @@ struct TerrainMsaa {
     let in = from_wire(wire);
     let texel = sprite(in.uv, in.layer & 0x7fffu);
     var color = texel * in.color;
-    color = mix(globals.fog_color * vec4(1.0, 1.0, 1.0, color.a), color, in.visibility);
+    if !SETTLED_TERRAIN {
+        color = mix(globals.fog_color * vec4(1.0, 1.0, 1.0, color.a), color, in.visibility);
+    }
     return solid_finish(in, texel, color);
 }
 // The water mirror (gfx.rs's reflection pass): what lies below the water plane
@@ -758,6 +768,27 @@ struct TerrainMsaa {
     let in = from_wire(wire);
     if in.height < globals.fog_ends.w { discard; }
     return solid_color(in);
+}
+// `fs_solid` for a frame with nothing fading (gfx/solid_paths.rs): `faded` would leave nothing out.
+@fragment fn fs_cutout_static(wire: TerrainWire) -> @location(0) vec4<f32> {
+    let in = from_wire(wire);
+    let texel = sprite(in.uv, in.layer & 0x7fffu);
+    var color = texel * in.color;
+    if !SETTLED_TERRAIN {
+        color = mix(globals.fog_color * vec4(1.0, 1.0, 1.0, color.a), color, in.visibility);
+    }
+    if color.a < 0.5 && (in.layer & 0x8000u) == 0u { discard; }
+    return solid_finish(in, texel, color);
+}
+@fragment fn fs_cutout_static_sdr(wire: TerrainWire) -> @location(0) vec4<f32> {
+    let in = from_wire(wire);
+    let texel = sprite(in.uv, in.layer & 0x7fffu);
+    var color = texel * in.color;
+    if !SETTLED_TERRAIN {
+        color = mix(globals.fog_color * vec4(1.0, 1.0, 1.0, color.a), color, in.visibility);
+    }
+    if color.a < 0.5 && (in.layer & 0x8000u) == 0u { discard; }
+    return solid_finish(in, texel, color);
 }
 fn solid_color(in: TerrainOut) -> vec4<f32> {
     let s = solid_uncut(in);
@@ -778,7 +809,9 @@ fn solid_uncut(in: TerrainOut) -> SolidUncut {
     let texel = sprite(in.uv, in.layer & 0x7fffu);
     var color = texel * in.color;
     // terrain.fsh: the fade-in mixes toward the fog colour.
-    color = mix(globals.fog_color * vec4(1.0, 1.0, 1.0, color.a), color, in.visibility);
+    if !SETTLED_TERRAIN {
+        color = mix(globals.fog_color * vec4(1.0, 1.0, 1.0, color.a), color, in.visibility);
+    }
     return SolidUncut(texel, color);
 }
 // The rest of a solid pixel's colour once it is kept: emission and fog.
@@ -1079,6 +1112,10 @@ struct SunriseOut {
 }
 @vertex fn vs_sunrise(@location(0) clip: vec4<f32>, @location(1) weight: f32) -> SunriseOut {
     return SunriseOut(clip, weight);
+}
+// At the far plane, for the sky drawn after solid terrain (gfx/late_sky.rs).
+@vertex fn vs_sunrise_late(@location(0) clip: vec4<f32>, @location(1) weight: f32) -> SunriseOut {
+    return SunriseOut(vec4(clip.xy, 0.0, clip.w), weight);
 }
 @fragment fn fs_sunrise(in: SunriseOut) -> @location(0) vec4<f32> {
     return vec4(sky_finished(globals.sunrise.rgb).rgb, in.weight * globals.sunrise.a);

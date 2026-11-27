@@ -471,11 +471,40 @@ fn translucent_split(batching: bool, flat_draws: bool, terrain: bool, shadow: bo
     batching && !(flat_draws && (terrain || shadow))
 }
 
+/// Split solid terrain into opaque and cutout passes where discards break early-Z (Apple
+/// Metal and Qualcomm Adreno Vulkan).
+fn splits_solid(info: &wgpu::AdapterInfo) -> bool {
+    info.backend == wgpu::Backend::Metal || adreno::adreno_vulkan(info)
+}
+
+/// Indirect multi-draws: off on Android where per-section direct indexed draws avoid slower or
+/// broken indirect drivers (`HORIZON_INDIRECT_DRAWS=1` restores indirect draws for A/B testing).
+fn indirect_draws_wanted() -> bool {
+    match std::env::var("HORIZON_INDIRECT_DRAWS").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => !cfg!(target_os = "android"),
+    }
+}
+
+/// Appends `#half` to the terrain shader label on Android Vulkan (`HORIZON_FP16=0` disables).
+fn terrain_shader_label(info: &wgpu::AdapterInfo) -> &'static str {
+    if cfg!(target_os = "android")
+        && info.backend == wgpu::Backend::Vulkan
+        && std::env::var("HORIZON_FP16").as_deref() != Ok("0")
+    {
+        "Horizon terrain#half"
+    } else {
+        "Horizon terrain"
+    }
+}
+
 /// The compact layout of solid quads, unless `HORIZON_PACKED_QUADS=0` (A/B checks).
 fn packed_wanted() -> bool {
     std::env::var("HORIZON_PACKED_QUADS").as_deref() != Ok("0")
 }
 
+mod adreno;
 pub(crate) mod animate;
 mod arena;
 pub mod capture;
@@ -493,6 +522,8 @@ pub mod external;
 mod flat;
 mod frame_gen;
 mod frustum;
+mod late_sky;
+mod solid_paths;
 mod gpu_culling;
 mod hdr;
 mod hdr_icc;
@@ -1432,9 +1463,14 @@ pub struct Renderer {
     /// `solid` split in two passes for the world pass (terrain.wgsl's `opaque_quad`).
     solid_opaque: SolidPipeline,
     solid_cutout: SolidPipeline,
+    solid_paths: Option<solid_paths::SolidPaths>,
+    solid_paths_sdr: Option<solid_paths::SolidPaths>,
+    solid_settled_single: Option<wgpu::RenderPipeline>,
+    settled_single_on: bool,
     translucent: wgpu::RenderPipeline,
     /// Flat section draws (`flat`), where multi-draw is emulated.
     flat: Option<flat::Flat>,
+    pub flat_quad_cache_on: bool,
     /// Sections upload their solid quads in the compact layout (`mesher::packed`): the solid
     /// passes read the arena themselves (`flat`) and no shader pack reads it as vertices.
     packed_quads: bool,
@@ -1494,6 +1530,8 @@ pub struct Renderer {
     /// Clears the world pass's depth to the far plane so the first-person hand draws in the
     /// same pass (`hand_in_world`), as the hand's own pass would clear it.
     depth_reset: wgpu::RenderPipeline,
+    late_sky: Option<late_sky::LateSky>,
+    pub late_sky_on: bool,
     lines: wgpu::RenderPipeline,
     lines_secondary: wgpu::RenderPipeline,
     /// A resource pack's `core/rendertype_lines`, which draws the block outline in their place.
@@ -1707,6 +1745,7 @@ pub struct Renderer {
     indirect_capacity: u64,
     /// Indirect draws may set `first_instance` (the section origin).
     pub multi_draw: bool,
+    pub indirect_capable: bool,
     /// Per-frame scratch, kept to avoid allocating every frame.
     visible: Vec<resident::Visible>,
     visible_lods: Vec<lod::Visible>,
@@ -2536,8 +2575,9 @@ impl Renderer {
             .is_none()
             .then(|| timing::SubmitTimer::new(&device))
             .flatten();
+        let adapter_info = adapter.get_info();
         let shader = kept.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Horizon terrain"),
+            label: Some(terrain_shader_label(&adapter_info)),
             source: wgpu::ShaderSource::Wgsl(terrain_shader().into()),
         });
         let entry = |binding, visibility, ty| wgpu::BindGroupLayoutEntry {
@@ -4187,16 +4227,18 @@ impl Renderer {
             .flags
             .contains(wgpu::DownlevelFlags::INDIRECT_EXECUTION);
         let flat_wanted = flat::wanted(&adapter, &device);
-        // Metal draws solid terrain in two passes (`split_solid`): meshes put all
-        // their opaque quads first, so each pass draws its part in a run or two.
-        crate::mesher::group_parts(adapter.get_info().backend == wgpu::Backend::Metal);
+        // Metal and Adreno Vulkan split solid terrain into opaque and cutout passes (`splits_solid`).
+        crate::mesher::group_parts(splits_solid(&adapter_info));
         // Readable as storage where flat draws run: a shader pack's terrain program reads them.
-        let arena = arena::Arena::new(
+        let mut arena = arena::Arena::new(
             &device,
             std::mem::size_of::<TerrainVertex>() as u64,
             1 << 20,
             flat_wanted,
         );
+        if cfg!(target_os = "android") {
+            arena.prewarm(&device);
+        }
         // Sections as one index list per frame where multi-draw is emulated.
         let mut flat = flat_wanted.then(|| {
             let buffers = [Some(wgpu::VertexBufferLayout {
@@ -4204,18 +4246,18 @@ impl Renderer {
                 step_mode: wgpu::VertexStepMode::Vertex,
                 attributes: &TERRAIN_ATTRIBUTES,
             })];
-            let info = adapter.get_info();
+            let info = &adapter_info;
             // Metal's per-section path drops cutout leaves (the canopy above trunks vanishes),
             // and cave culling can drop the listed count below MIN_SECTIONS on a normal view:
             // so Metal draws vanilla terrain flat at any count.
-            let min_sections = if flat::is_broken_intel_vulkan(&info)
-                || flat::is_adreno_dx12(&info)
+            let min_sections = if flat::is_broken_intel_vulkan(info)
+                || flat::is_adreno_dx12(info)
                 || info.backend == wgpu::Backend::Metal
                 || std::env::var("HORIZON_FLAT_DRAWS").as_deref() == Ok("1")
             {
                 0
-            } else if flat::for_vanilla(&info) {
-                flat::MIN_SECTIONS
+            } else if flat::for_vanilla(info) {
+                flat::vanilla_min_sections(info)
             } else {
                 // Only a shader pack's terrain and shadow pass draw flat here.
                 usize::MAX
@@ -4284,6 +4326,73 @@ impl Renderer {
             }
             None => (solid, solid_opaque, solid_cutout, solid_mirror, flipped),
         };
+        let solid_paths_wanted = std::env::var("HORIZON_SOLID_PATHS").as_deref() != Ok("0");
+        let make_solid_paths = |constants: &[(&str, f64)], cutout_fragment: &str| {
+            (solid_paths_wanted && adreno::adreno_vulkan(&adapter_info))
+                .then(|| {
+                    solid_paths::SolidPaths::new(
+                        &adreno::TerrainModule {
+                            kept: &kept,
+                            shader: &shader,
+                            format: frame_format,
+                            linear: linear_light,
+                            constants,
+                        },
+                        cutout_fragment,
+                        &bindings,
+                        &layout,
+                        flat.as_ref().map(|flat| &flat.draw_layout),
+                        &terrain_buffers,
+                        flat.is_some(),
+                    )
+                })
+                .flatten()
+        };
+        let solid_paths = make_solid_paths(&sprite_constants, "fs_cutout_static");
+        let solid_paths_sdr = make_solid_paths(&plain_constants, "fs_cutout_static_sdr");
+        let solid_settled_single = (solid_paths_wanted
+            && cfg!(target_os = "android")
+            && adapter_info.backend == wgpu::Backend::Vulkan
+            && adapter_info.vendor == 0x13b5
+            && !splits_solid(&adapter_info))
+        .then(|| {
+            let constants = [
+                plain_constants[0],
+                plain_constants[1],
+                plain_constants[2],
+                ("SETTLED_TERRAIN", 1.0),
+            ];
+            let terrain = adreno::TerrainModule {
+                kept: &kept,
+                shader: &shader,
+                format: frame_format,
+                linear: linear_light,
+                constants: &constants,
+            };
+            let pulled_layout = flat.as_ref().map(|flat| {
+                kept.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("Settled terrain layout (pulled)"),
+                    bind_group_layouts: &[Some(&bindings), Some(&flat.draw_layout)],
+                    ..Default::default()
+                })
+            });
+            let origins = [None, terrain_buffers[1].clone()];
+            let (layout, vertex, buffers) = match pulled_layout.as_ref() {
+                Some(layout) => (layout, "vs_section", origins.as_slice()),
+                None => (&layout, "vs_terrain", terrain_buffers.as_slice()),
+            };
+            terrain.pipeline(
+                layout,
+                "Settled terrain single pass",
+                vertex,
+                "fs_cutout_static",
+                buffers,
+                Some(wgpu::Face::Back),
+                true,
+                None,
+            )
+        })
+        .flatten();
         // The solid quads in the compact layout where every pass reads it; the first world
         // frames settle it for the picked pack (`follow_packed_layout`).
         let packed_quads = flat.is_some() && !pack_starts_wide && packed_wanted();
@@ -4313,10 +4422,11 @@ impl Renderer {
                 hdr_output.is_some(),
             )
         });
-        let multi_draw = device
+        let indirect_capable = device
             .features()
             .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE)
             && indirect_execution;
+        let multi_draw = indirect_capable && indirect_draws_wanted();
         let translucent = match &flat {
             Some(f) if translucent_pulled(&adapter.get_info(), multi_draw, true) => {
                 let layout = kept.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -4339,7 +4449,7 @@ impl Renderer {
             }
             _ => translucent,
         };
-        let batchable = translucent_batchable(&adapter.get_info(), multi_draw);
+        let batchable = translucent_batchable(&adapter.get_info(), indirect_capable);
         crate::graphics::offer_translucent_batching(batchable);
         let translucent_batching = batchable && translucent_batching;
         let gpu_culling_offer = gpu_culling::offer(
@@ -4385,7 +4495,7 @@ impl Renderer {
         let indirect = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Section draws"),
             size: 1024 * 20,
-            usage: if multi_draw {
+            usage: if indirect_capable {
                 wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST
             } else {
                 wgpu::BufferUsages::COPY_DST
@@ -4396,7 +4506,6 @@ impl Renderer {
         // frame however few its draws and little it hides, `shader` tests in
         // the shader as on Metal (A/B checks).
         let cull_env = std::env::var("HORIZON_GPU_CULL");
-        let adapter_info = adapter.get_info();
         let cull = cull::Cull::supported(&adapter, &device)
             .filter(|_| occlusion_culling_requested(&adapter_info, cull_env.as_deref().ok()))
             .map(|depth_test| match cull_env.as_deref() {
@@ -4423,6 +4532,24 @@ impl Renderer {
             overlay_format,
         );
         let panorama = panorama::Panorama::new(&device, frame_format, panorama_faces);
+        let late_sky = late_sky::wanted(&adapter_info)
+            .then(|| {
+                late_sky::LateSky::new(
+                    &adreno::TerrainModule {
+                        kept: &kept,
+                        shader: &shader,
+                        format: frame_format,
+                        linear: linear_light,
+                        constants: &sprite_constants,
+                    },
+                    &layout,
+                    (&sunrise_buffers, sunrise_blend),
+                    (&celestial, &entity_layout, &entity_shader, &entity_vertex),
+                    &stars,
+                )
+            })
+            .flatten();
+        let late_sky_on = late_sky::on_by_default(&adapter_info.name);
         drop(pipelines_step);
         reuse.finish(generation);
         if previous.is_some() {
@@ -4488,8 +4615,13 @@ impl Renderer {
             solid,
             solid_opaque,
             solid_cutout,
+            solid_paths,
+            solid_paths_sdr,
+            solid_settled_single,
+            settled_single_on: true,
             translucent,
             flat_on: flat.is_some(),
+            flat_quad_cache_on: true,
             packed_quads,
             terrain_looks: false,
             ray_looks: false,
@@ -4513,6 +4645,8 @@ impl Renderer {
             sunrise_buffer,
             dark_disc,
             depth_reset,
+            late_sky,
+            late_sky_on,
             lines,
             lines_secondary,
             core_lines: None,
@@ -4658,6 +4792,7 @@ impl Renderer {
             indirect,
             indirect_capacity: 1024,
             multi_draw,
+            indirect_capable,
             visible: Vec::new(),
             visible_lods: Vec::new(),
             shadow_visible: Vec::new(),
@@ -8327,7 +8462,7 @@ impl Renderer {
         // ones (`Part`), each solid pass drawing its own: `[..opaque_draws]`,
         // then the rest; phase 2 likewise. A fading list's quads all draw in the
         // cutout pass.
-        let split_solid = self.info.backend == wgpu::Backend::Metal && !msaa_on;
+        let split_solid = splits_solid(&self.info) && !msaa_on;
         let parts = |fading: bool| -> &'static [(u8, Quads)] {
             match (split_solid, fading) {
                 (false, _) => &[(0, Quads::All)],
@@ -8338,7 +8473,7 @@ impl Renderer {
         let (mut opaque_draws, mut phase2_opaque) = (0, 0);
         debug_assert!(
             !(split_solid && gpu_frame),
-            "GPU culling is never offered on Metal"
+            "GPU culling is never offered alongside split solid passes"
         );
         // In a GPU frame the GPU draws the solid quads of the whole sections within the
         // render distance that have records (`SectionGpu::gpu_draws_solid`), and the walk
@@ -9341,6 +9476,12 @@ impl Renderer {
                 let lods = &self.lods;
                 let (sorted, lists) = (&self.sorted_indices, &self.world_views.sections);
                 let phase2 = self.cull.as_ref().filter(|_| culling).map(|c| &c.phase2);
+                let cache_quads = self.flat_quad_cache_on
+                    && adreno::adreno_vulkan(&self.info)
+                    && self.external.is_none()
+                    && self.pack_post.is_none()
+                    && self.hdr.is_none()
+                    && phase2.is_none();
                 crate::spans::time("flatten", || {
                     flat.prepare(
                         &self.device,
@@ -9371,6 +9512,7 @@ impl Renderer {
                                 Some((id, lod::instance(v.origin, v.fade)))
                             })),
                         |page| sorted.buffer(page).clone(),
+                        cache_quads,
                         self.own_timing.as_mut(),
                     )
                 })
@@ -9861,10 +10003,29 @@ impl Renderer {
             let multisampled = m.msaa.filter(|_| msaa.is_some());
             multisampled.map_or(m.solid, |(solid, _)| solid)
         });
-        // Two solid passes only where a discard costs the GPU its hidden surface
-        // removal: Apple's tiled GPUs, behind Metal. Elsewhere the second pass
-        // would double the solid draw calls and vertex work for nothing.
-        let split_solid = self.info.backend == wgpu::Backend::Metal && !msaa_on;
+        // Two solid passes where a discard costs early-Z (Apple Metal, Adreno Vulkan).
+        let split_solid = splits_solid(&self.info) && !msaa_on;
+        let settled_single = self.solid_settled_single.as_ref().filter(|_| {
+            self.settled_single_on
+                && !hdr
+                && !frame.title
+                && !msaa_on
+                && !gpu_frame
+                && self.external.is_none()
+                && self.pack_post.is_none()
+                && solid_paths::can_use_settled(&self.origins, self.texture_filtering)
+        });
+        let solid_passes = (material.is_none() && split_solid && !frame.title)
+            .then(|| {
+                let paths = if hdr {
+                    self.solid_paths.as_ref()
+                } else {
+                    self.solid_paths_sdr.as_ref().or(self.solid_paths.as_ref())
+                }?;
+                Some(paths.for_frame(&self.origins, self.texture_filtering))
+            })
+            .flatten()
+            .unwrap_or_default();
         let translucent_pipeline = material.map_or(&self.translucent, |m| m.translucent);
         let pack_flat = material.and_then(|m| m.flat);
         let pack_flat_msaa = material
@@ -9947,7 +10108,28 @@ impl Renderer {
             );
             pass.set_bind_group(0, &self.group, &[]);
             pack_frame(&mut pass);
-            if frame.title || (sky_visible && (frame.skybox || frame.end_sky)) {
+            let late_sky = self.late_sky.as_ref().filter(|_| {
+                self.late_sky_on
+                    && !frame.title
+                    && frame.skybox
+                    && !frame.end_sky
+                    && !msaa_on
+                    && !vis_frame
+                    && !mesh_frame
+                    && !gpu_frame
+                    && self.external.is_none()
+                    && self.pack_post.is_none()
+                    && mirror.is_none()
+                    && cull.is_none()
+                    && !self
+                        .core_sky
+                        .as_ref()
+                        .is_some_and(|c| c.draws_disc() || c.draws_stars())
+                    && !self.custom_sky.is_drawing()
+                    && !(world_primitives && !pack_draws_sky && !pack_draws_terrain)
+                    && !(hdr_gain && self.hdr.as_ref().is_some_and(|h| h.lighting))
+            });
+            if late_sky.is_none() && (frame.title || (sky_visible && (frame.skybox || frame.end_sky))) {
                 pass.stage(self.own_timing.as_mut(), "sky");
                 let native_sky = !frame.title
                     && frame.skybox
@@ -10160,9 +10342,17 @@ impl Renderer {
                             0..phase2_calls,
                         )],
                         None if split_solid => &[
-                            (flat.solid_opaque.get(hdr), 0..opaque, 0..phase2_split),
                             (
-                                flat.solid_cutout.get(hdr),
+                                solid_passes
+                                    .opaque(true)
+                                    .unwrap_or_else(|| flat.solid_opaque.get(hdr)),
+                                0..opaque,
+                                0..phase2_split,
+                            ),
+                            (
+                                solid_passes
+                                    .cutout(true)
+                                    .unwrap_or_else(|| flat.solid_cutout.get(hdr)),
                                 cutout..flat.phase1_calls,
                                 phase2_split..phase2_calls,
                             ),
@@ -10230,16 +10420,27 @@ impl Renderer {
                     let passes: &[(&wgpu::RenderPipeline, Draws, Draws)] = match material {
                         None if split_solid => &[
                             (
-                                self.solid_opaque.get(hdr),
+                                solid_passes
+                                    .opaque(false)
+                                    .unwrap_or_else(|| self.solid_opaque.get(hdr)),
                                 0..opaque,
                                 phase1_draws..phase2_cutout,
                             ),
                             (
-                                self.solid_cutout.get(hdr),
+                                solid_passes
+                                    .cutout(false)
+                                    .unwrap_or_else(|| self.solid_cutout.get(hdr)),
                                 cutout..phase1_draws,
                                 phase2_cutout..solid_draws,
                             ),
                         ],
+                        None => &[(
+                            settled_single
+                                .filter(|_| !vis_frame && !mesh_frame)
+                                .unwrap_or(solid_pipeline),
+                            0..phase1_draws,
+                            phase1_draws..solid_draws,
+                        )],
                         _ => &[(solid_pipeline, 0..phase1_draws, phase1_draws..solid_draws)],
                     };
                     // The solid pipelines, a native material's too, read the page themselves.
@@ -10412,6 +10613,33 @@ impl Renderer {
             } else if surface.is_some() {
                 drop(pass);
                 pass = plain_pass(&mut encoder);
+            }
+            if let Some(sky) = late_sky.filter(|_| sky_visible) {
+                pass.stage(self.own_timing.as_mut(), "sky");
+                pass.set_pipeline(&sky.sky);
+                pass.draw(0..3, 0..1);
+                if frame.sky.sunrise_color[3] > 0.001 {
+                    pass.set_pipeline(&sky.sunrise);
+                    pass.set_vertex_buffer(0, self.sunrise_buffer.slice(..));
+                    pass.draw(0..sunrise_fan::VERTICES as u32, 0..1);
+                }
+                if celestial_vertices > 0 {
+                    pass.set_pipeline(&sky.celestial);
+                    pass.set_bind_group(0, &self.entity_group, &[]);
+                    pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.set_vertex_buffer(0, self.celestial_buffer.slice(..));
+                    pass.draw_indexed(0..(celestial_vertices as u32 / 4) * 6, 0, 0..1);
+                    pass.set_bind_group(0, &self.group, &[]);
+                }
+                if frame.stars.is_some() {
+                    self.stars.draw_through(&mut pass, &sky.stars);
+                    pass.set_bind_group(0, &self.group, &[]);
+                }
+                if frame.dark_disc {
+                    pass.set_pipeline(&sky.dark_disc);
+                    pass.draw(0..3, 0..1);
+                }
+                pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
             }
             // RenderLevelStageEvent.AfterOpaqueBlocks: after solid and cutout terrain, before
             // entities.
@@ -11386,6 +11614,9 @@ impl Renderer {
                 Some(copy_frame(&self.device, &mut encoder, &texture, size))
             });
         let first_frame = self.first_frame == FirstFrame::Submit;
+        if flat_frame && let Some(flat) = &mut self.flat {
+            flat.submitted();
+        }
         // Finished, submitted and presented on the submit thread when nothing after the
         // submission needs this one: screenshots' readbacks, the error scopes (one per
         // thread), the first frame's startup log, VSync's frame callback, a reconfigure.

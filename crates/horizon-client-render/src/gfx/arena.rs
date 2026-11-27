@@ -120,6 +120,12 @@ pub struct Arena {
     pages: Vec<Option<Page>>,
     stride: u64,
     page_limit: u64,
+    /// Vertices past which a page stops growing and the arena starts another
+    /// (`page_ceiling`: 32 MiB on 64-bit Android).
+    growth_limit: Option<u64>,
+    /// A spare buffer of `initial_capacity` vertices reused after clear/trim or prewarmed.
+    spare: Option<wgpu::Buffer>,
+    keeps_spare: bool,
     /// `page_limit` without looks, and the most slots a page's looks hold in the device's
     /// largest storage binding (`set_looks`).
     plain_limit: u64,
@@ -218,11 +224,19 @@ impl Arena {
             bytes = bytes.min(limits.max_storage_buffer_binding_size);
         }
         let page_limit = (bytes / stride) / GRAIN * GRAIN;
-        let capacity = capacity.next_multiple_of(GRAIN).min(page_limit);
+        let growth_bytes = page_ceiling(page_bytes);
+        let growth_limit = (growth_bytes < page_bytes)
+            .then(|| ((bytes.min(growth_bytes) / stride) / GRAIN * GRAIN).max(GRAIN));
+        let capacity = capacity
+            .next_multiple_of(GRAIN)
+            .min(growth_limit.map_or(page_limit, |limit| limit.min(page_limit)));
         Self {
             pages: Vec::new(),
             stride,
             page_limit,
+            growth_limit,
+            spare: None,
+            keeps_spare: page_bytes == PAGE_BYTES,
             plain_limit: page_limit,
             look_limit: limits.max_storage_buffer_binding_size / LOOK_BYTES / GRAIN * GRAIN,
             initial_capacity: capacity,
@@ -235,6 +249,42 @@ impl Arena {
             video_memory_full: false,
             #[cfg(test)]
             look_memory: None,
+        }
+    }
+
+    fn ceiling(&self) -> u64 {
+        self.growth_limit
+            .map_or(self.page_limit, |limit| limit.min(self.page_limit))
+    }
+
+    fn take_spare(&mut self, capacity: u64) -> Option<wgpu::Buffer> {
+        if capacity == self.initial_capacity {
+            self.spare.take()
+        } else {
+            None
+        }
+    }
+
+    fn keep_spare(&mut self, page: Page) -> Option<wgpu::Buffer> {
+        if self.keeps_spare
+            && self.spare.is_none()
+            && !page.host
+            && page.capacity == self.initial_capacity
+        {
+            self.spare = Some(page.buffer);
+            None
+        } else {
+            Some(page.buffer)
+        }
+    }
+
+    /// Prewarms the first page buffer ahead of chunk uploads so initial terrain does not stall.
+    pub fn prewarm(&mut self, device: &wgpu::Device) {
+        if !self.keeps_spare || self.spare.is_some() || self.pages.iter().any(Option::is_some) {
+            return;
+        }
+        if let Some((buffer, false)) = self.create(device, self.initial_capacity, false) {
+            self.spare = Some(buffer);
         }
     }
     /// A buffer of `capacity` vertices in video memory or, when that is full,
@@ -507,13 +557,14 @@ impl Arena {
             return Some(found);
         }
         let last = self.pages.len().saturating_sub(1);
+        let ceiling = self.ceiling();
         if let Some(page) = self.pages.last().and_then(Option::as_ref)
-            && page.capacity < self.page_limit
+            && page.capacity < ceiling
             && self.closing != Some(last as u32)
         {
             let current = page.capacity;
-            let grown = self.grown(current, len);
-            if (grown - current >= len || grown == self.page_limit)
+            let grown = self.grown(current, len).min(ceiling);
+            if (grown - current >= len || grown == ceiling)
                 && self.grow(device, encoder, last, grown)
                 && let Some(start) = self.pages[last].as_mut().unwrap().free.take(len)
             {
@@ -526,12 +577,18 @@ impl Arena {
             1 << 20
         }
         .max(len)
-        .min(self.page_limit);
+        .min(ceiling);
         // A page just large enough when memory is short, for its buffer or its looks.
-        let (((buffer, host), looks), capacity) = match self.new_page(device, capacity) {
-            Some(made) => (made, capacity),
-            None if capacity > len => (self.new_page(device, len)?, len),
-            None => return None,
+        let (((buffer, host), looks), capacity) = match self.take_spare(capacity) {
+            Some(buffer) => match self.look_buffer(device, capacity) {
+                Some(looks) => (((buffer, false), looks), capacity),
+                None => return None,
+            },
+            None => match self.new_page(device, capacity) {
+                Some(made) => (made, capacity),
+                None if capacity > len => (self.new_page(device, len)?, len),
+                None => return None,
+            },
         };
         let mut free = FreeList::new(capacity);
         let start = free.take(len).expect("a new page fits one section");
@@ -815,13 +872,14 @@ impl Arena {
     /// the buffers of the pages it emptied, for a [`Graveyard`].
     pub fn trim(&mut self) -> Vec<wgpu::Buffer> {
         let mut released = Vec::new();
-        for page in &mut self.pages {
-            if page
+        for i in 0..self.pages.len() {
+            if self.pages[i]
                 .as_ref()
                 .is_some_and(|p| p.free.0.len() == 1 && p.free.0.get(&0) == Some(&p.capacity))
-                && let Some(p) = page.take()
+                && let Some(p) = self.pages[i].take()
+                && let Some(buf) = self.keep_spare(p)
             {
-                released.push(p.buffer);
+                released.push(buf);
             }
         }
         if self.closing.is_some_and(|page| !self.has_page(page)) {
@@ -836,8 +894,28 @@ impl Arena {
     /// Drops every page; gives back their buffers, for a [`Graveyard`].
     pub fn clear(&mut self) -> Vec<wgpu::Buffer> {
         self.closing = None;
-        self.pages.drain(..).flatten().map(|p| p.buffer).collect()
+        let pages: Vec<Page> = self.pages.drain(..).flatten().collect();
+        pages
+            .into_iter()
+            .filter_map(|p| self.keep_spare(p))
+            .collect()
     }
+}
+
+/// 32 MiB ceiling on 64-bit Android for `PAGE_BYTES` arenas (prevents large synchronous
+/// driver buffer growth allocations), matching Vasysik/horizon-android (`acfb2bae43`/`8c08d71508`).
+#[cfg(all(target_os = "android", target_pointer_width = "64"))]
+fn page_ceiling(page_bytes: u64) -> u64 {
+    if page_bytes == PAGE_BYTES {
+        32 << 20
+    } else {
+        page_bytes
+    }
+}
+
+#[cfg(not(all(target_os = "android", target_pointer_width = "64")))]
+fn page_ceiling(page_bytes: u64) -> u64 {
+    page_bytes
 }
 
 /// Frames a released page waits before it is freed: by then the GPU is done with the frames that
