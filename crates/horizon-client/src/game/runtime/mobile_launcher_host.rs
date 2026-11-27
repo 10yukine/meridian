@@ -767,7 +767,6 @@ impl Host {
 
     /// A finger past [`DRAG`] scrolls the page by as much as it moves; one that didn't taps.
     fn touch(&mut self, event_loop: &ActiveEventLoop, phase: TouchPhase, id: u64, at: (f64, f64)) {
-        let scale = f64::from(self.batch().scale);
         // The page follows the finger in the launcher's own units (dp).
         let density = f64::from(self.with_ui(|_, ui| ui.density));
         match (phase, &mut self.finger) {
@@ -781,9 +780,9 @@ impl Host {
             }
             (TouchPhase::Moved, Some(finger)) if finger.id == id => {
                 let moved = (at.0 - finger.down.0).hypot(at.1 - finger.down.1);
-                if !finger.dragging && moved >= DRAG * scale {
+                if !finger.dragging && moved >= DRAG * density {
                     finger.dragging = true;
-                    finger.last = at;
+                    // Include the threshold-crossing motion in the first scroll update.
                     // Where it went down decides what it moves (on Mods: a list's pages or the tabs).
                     let down = (finger.down.0 / density, finger.down.1 / density);
                     self.screen.drag_from((down.0 as f32, down.1 as f32));

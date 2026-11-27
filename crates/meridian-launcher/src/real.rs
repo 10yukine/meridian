@@ -62,6 +62,7 @@ struct Identity {
     shelf: Shelf,
     sign_in: SignIn,
     session: Option<Session>,
+    cape_generation: u64,
 }
 
 impl Identity {
@@ -94,6 +95,7 @@ impl Identity {
         };
         shelf.active = Some(index);
         self.commit(shelf, path)?;
+        self.cape_generation = self.cape_generation.wrapping_add(1);
         self.sign_in = SignIn::Done(account.clone());
         Ok(account)
     }
@@ -113,6 +115,7 @@ pub struct Real {
     /// The install cache's bytes ([`launch::install_cache_size`]), or [`MEASURING`].
     reclaimable: Arc<AtomicU64>,
     skin_upload: Arc<Mutex<SkinUpload>>,
+    capes: Arc<Mutex<(u64, CapeState)>>,
     language: Arc<Mutex<Language>>,
     language_download: Arc<Mutex<LanguageDownload>>,
     language_cached: Arc<Mutex<u128>>,
@@ -161,6 +164,7 @@ impl Real {
             base_ready: Arc::new(AtomicBool::new(ready)),
             reclaimable: Arc::new(AtomicU64::new(if ready { MEASURING } else { 0 })),
             skin_upload: Arc::default(),
+            capes: Arc::default(),
             language: Arc::new(Mutex::new(saved_lang)),
             language_download: Arc::default(),
             language_cached: Arc::new(Mutex::new(lang_cached)),
@@ -297,6 +301,96 @@ impl Drop for Real {
     }
 }
 
+impl Real {
+    // None loads; Some(None) hides; Some(Some(id)) wears an owned cape.
+    fn cape_worker(&mut self, change: Option<Option<String>>) {
+        let identity = self.identity.clone();
+        let status = self.capes.clone();
+        let (uuid, secrets, generation) = {
+            let mut state = identity.lock().unwrap();
+            state.cape_generation = state.cape_generation.wrapping_add(1);
+            match &state.session {
+                Some(Session::Microsoft(profile, secrets)) => {
+                    (profile.uuid.clone(), secrets.clone(), state.cape_generation)
+                }
+                _ => return,
+            }
+        };
+        *status.lock().unwrap() = (generation, CapeState::Loading);
+        let status_worker = status.clone();
+        let account_file = self.account_file.clone();
+        if std::thread::Builder::new()
+            .name("launcher-capes".into())
+            .spawn(move || {
+                let ep = account::Endpoints::live();
+                let result = (|| {
+                    let secrets = if secrets.expired() {
+                        let client = account::client_id().ok_or(account::NOT_CONFIGURED)?;
+                        let ms = account::refresh(&ep, &client, secrets.refresh_token())?;
+                        let (profile, refreshed) = account::finish_sign_in(&ep, ms)?;
+                        let mut state = identity.lock().unwrap();
+                        if state.cape_generation != generation || profile.uuid != uuid {
+                            return Err("Account changed.".into());
+                        }
+                        let item =
+                            Session::Microsoft(profile.clone(), refreshed.clone()).remembered();
+                        let mut shelf = state.shelf.clone();
+                        let i = shelf.active.ok_or("Account changed.")?;
+                        shelf.entries[i] = item;
+                        state.commit(shelf, account_file.as_deref())?;
+                        state.session = Some(Session::Microsoft(profile, refreshed.clone()));
+                        refreshed
+                    } else {
+                        secrets
+                    };
+                    match change {
+                        None => account::capes::inventory(&ep, &secrets, &uuid),
+                        Some(id) => {
+                            account::capes::change(&ep, &secrets, &uuid, id.as_deref(), || {
+                                identity.lock().unwrap().cape_generation == generation
+                            })
+                        }
+                    }
+                })();
+                let mut state = identity.lock().unwrap();
+                if state.cape_generation != generation {
+                    return;
+                }
+                let result = result.and_then(|capes| {
+                    if let Some(Session::Microsoft(profile, _)) = &mut state.session {
+                        if profile.uuid != uuid {
+                            return Err("Account changed.".into());
+                        }
+                        profile.cape = capes.iter().find(|c| c.active).and_then(|c| c.url.clone());
+                        let item = state.session.as_ref().unwrap().remembered();
+                        let mut shelf = state.shelf.clone();
+                        if let Some(i) = shelf.active {
+                            shelf.entries[i] = item;
+                        }
+                        state.commit(shelf, account_file.as_deref())?;
+                        Ok(capes)
+                    } else {
+                        Err("Account changed.".into())
+                    }
+                });
+                *status_worker.lock().unwrap() = (
+                    generation,
+                    match result {
+                        Ok(capes) => CapeState::Ready(capes),
+                        Err(error) => CapeState::Failed(error),
+                    },
+                );
+            })
+            .is_err()
+        {
+            *status.lock().unwrap() = (
+                generation,
+                CapeState::Failed("Could not start the cape request.".into()),
+            );
+        }
+    }
+}
+
 impl Backend for Real {
     fn account(&self) -> Option<Account> {
         let state = self.identity.lock().unwrap();
@@ -389,6 +483,7 @@ impl Backend for Real {
             state.commit(shelf, self.account_file.as_deref())?;
             self.cancel_sign_in();
             state.session = None;
+            state.cape_generation = state.cape_generation.wrapping_add(1);
             state.sign_in = SignIn::Idle;
         }
         self.restore_active();
@@ -418,6 +513,7 @@ impl Backend for Real {
             // Cancel any index-based restoration, whose target shifted on removal.
             self.cancel_sign_in();
             if active_removed {
+                state.cape_generation = state.cape_generation.wrapping_add(1);
                 state.session = None;
             }
             state.sign_in = SignIn::Idle;
@@ -733,6 +829,37 @@ impl Backend for Real {
         self.skin_upload.lock().unwrap().clone()
     }
 
+    fn load_capes(&mut self) {
+        if matches!(self.capes(), CapeState::Loading) {
+            return;
+        }
+        self.cape_worker(None);
+    }
+
+    fn capes(&self) -> CapeState {
+        let identity = self.identity.lock().unwrap();
+        let state = self.capes.lock().unwrap();
+        if state.0 == identity.cape_generation
+            && matches!(identity.session, Some(Session::Microsoft(..)))
+        {
+            state.1.clone()
+        } else {
+            CapeState::Idle
+        }
+    }
+
+    fn use_cape(&mut self, id: Option<String>) {
+        let allowed = match self.capes() {
+            CapeState::Ready(capes) => id
+                .as_ref()
+                .is_none_or(|id| capes.iter().any(|c| &c.id == id)),
+            _ => false,
+        };
+        if allowed {
+            self.cape_worker(Some(id));
+        }
+    }
+
     fn player_skin(&self, player: &Account) -> Option<(Arc<[u8]>, bool)> {
         let slim = {
             let state = self.identity.lock().unwrap();
@@ -787,8 +914,7 @@ impl Backend for Real {
                 .and_then(|i| state.shelf.entries.get(i).cloned())
         };
         let Some(entry) = active else {
-            *self.skin_upload.lock().unwrap() =
-                SkinUpload::Failed("No active account.".into());
+            *self.skin_upload.lock().unwrap() = SkinUpload::Failed("No active account.".into());
             return;
         };
         let player = entry.account();
@@ -826,13 +952,25 @@ impl Backend for Real {
     }
 
     fn export_diagnostics(&mut self, extras: &[(&str, String)]) -> Result<PathBuf, String> {
-        let players: Vec<String> = self.accounts().into_iter().map(|a| match a {
-            Account::Microsoft { name } | Account::Ely { name } | Account::Offline { name } => name,
-        })
+        let players: Vec<String> = self
+            .accounts()
+            .into_iter()
+            .map(|a| match a {
+                Account::Microsoft { name } | Account::Ely { name } | Account::Offline { name } => {
+                    name
+                }
+            })
             .collect();
-        let profiles: Vec<String> =
-            self.profiles().into_iter().filter(|p| p.id != VANILLA).map(|p| p.name).collect();
-        let hide = diagnostics::Hide { players: &players, profiles: &profiles };
+        let profiles: Vec<String> = self
+            .profiles()
+            .into_iter()
+            .filter(|p| p.id != VANILLA)
+            .map(|p| p.name)
+            .collect();
+        let hide = diagnostics::Hide {
+            players: &players,
+            profiles: &profiles,
+        };
         diagnostics::export(&self.root, extras, &hide)
     }
 

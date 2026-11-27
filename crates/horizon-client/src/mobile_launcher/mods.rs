@@ -2,15 +2,87 @@
 
 use super::widgets::{
     Canvas, HitRect, Tone, draw_button, draw_icon_box, draw_icon_check, draw_icon_trash_button,
-    draw_input_box, draw_m3_switch, draw_tab_with_tools, format_size, palette, truncate_to_fit,
-    wrap_lines,
+    draw_input_box, draw_m3_switch, draw_plate, draw_tab_with_tools, format_size, palette,
+    truncate_to_fit, wrap_lines,
 };
 use super::{ButtonId, MobileLauncher};
-use crate::launcher_backend::{ModSearch, Profile, ProfileMod, VANILLA, i18n::tr};
+use crate::launcher_backend::{ModInfo, ModSearch, Profile, ProfileMod, VANILLA, i18n::tr};
 use crate::ui_theme::{self, Face, color};
 use std::time::Instant;
 
 impl MobileLauncher {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_mod_details(
+        &self,
+        ui: &mut Canvas<'_, '_>,
+        hits: &mut Vec<HitRect>,
+        x: f32,
+        y: f32,
+        w: f32,
+        avail_h: f32,
+        info: &ModInfo,
+    ) {
+        let pad = 16.0;
+        let line_h = 19.0;
+        let inner_w = w - pad * 2.0;
+        let description = if info.description.trim().is_empty() {
+            tr("No description available.")
+        } else {
+            &info.description
+        };
+        let lines = wrap_lines(ui.ro(), Face::Regular, 12.0, description, inner_w);
+        let lines_fit = ((avail_h - 94.0) / line_h).floor().max(0.0) as usize;
+        let lines = &lines[..lines.len().min(lines_fit)];
+        let h = (94.0 + lines.len() as f32 * line_h).min(avail_h);
+        let top = y + (avail_h - h) * 0.5;
+        let ix = x + pad;
+        draw_plate(ui, x, top, w, h, palette::border());
+        if let Some(p) = ui.paint() {
+            let title = truncate_to_fit(p, Face::SemiBold, 17.0, &info.name, inner_w - 90.0);
+            p.text_line(
+                Face::SemiBold,
+                17.0,
+                36.0,
+                ix,
+                top + pad,
+                palette::text(),
+                &title,
+            );
+            let meta = format!("v{} · {}", info.version, format_size(info.size));
+            p.text_line(
+                Face::Mono,
+                ui_theme::small(),
+                18.0,
+                ix,
+                top + 55.0,
+                palette::muted(),
+                &meta,
+            );
+            for (i, line) in lines.iter().enumerate() {
+                p.text_line(
+                    Face::Regular,
+                    12.0,
+                    line_h,
+                    ix,
+                    top + 77.0 + i as f32 * line_h,
+                    palette::body(),
+                    line,
+                );
+            }
+        }
+        draw_button(
+            ui,
+            hits,
+            ButtonId::CloseModDetails,
+            ix + inner_w - 74.0,
+            top + pad,
+            74.0,
+            36.0,
+            Tone::Secondary,
+            tr("Done"),
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_mods_view(
         &self,
@@ -450,6 +522,13 @@ impl MobileLauncher {
             }
             let row_start = super::motion::mark(ui);
             let fixed = pm.local || pm.builtin;
+            hits.push(HitRect {
+                id: ButtonId::OpenProfileModDetails(i),
+                x: px,
+                y: py,
+                w: (pw - switch_w - if fixed { 16.0 } else { trash_sz + 24.0 }).max(0.0),
+                h: row_h,
+            });
             if let Some(p) = ui.paint() {
                 p.rounded(px, py + row_h - 1.0, pw, 1.0, 0.0, palette::border_subtle());
                 // A built-in or local mod has no Remove: its file can't be fetched from the registry.
@@ -585,11 +664,7 @@ impl MobileLauncher {
         }
 
         let search_btn_w = 56.0;
-        let search_h = if compact_v || ultra_pane {
-            30.0
-        } else {
-            32.0
-        };
+        let search_h = if compact_v || ultra_pane { 30.0 } else { 32.0 };
         draw_input_box(
             ui,
             hits,
@@ -616,7 +691,11 @@ impl MobileLauncher {
             search_btn_w,
             search_h,
             Tone::Secondary,
-            tr("Find"),
+            if matches!(&search, ModSearch::Failed(_)) {
+                tr("Retry")
+            } else {
+                tr("Find")
+            },
         );
         py += search_h + 6.0;
 
@@ -636,7 +715,6 @@ impl MobileLauncher {
             }
             ModSearch::Failed(err) => {
                 if let Some(p) = ui.paint() {
-                    let fit = truncate_to_fit(p, Face::Regular, ui_theme::small(), &err, pw);
                     p.text_line(
                         Face::Regular,
                         ui_theme::small(),
@@ -644,8 +722,26 @@ impl MobileLauncher {
                         px,
                         py + 6.0,
                         col_danger,
-                        &fit,
+                        tr("Horizon registry unavailable."),
                     );
+                    let reason = err
+                        .split_once(": status ")
+                        .map_or(err.as_str(), |(_, status)| status);
+                    for (i, line) in wrap_lines(p, Face::Regular, ui_theme::small(), reason, pw)
+                        .iter()
+                        .take(((y + h - py - 28.0) / 16.0).floor().max(0.0) as usize)
+                        .enumerate()
+                    {
+                        p.text_line(
+                            Face::Regular,
+                            ui_theme::small(),
+                            16.0,
+                            px,
+                            py + 28.0 + i as f32 * 16.0,
+                            palette::muted(),
+                            line,
+                        );
+                    }
                 }
             }
             ModSearch::Done(results) => {
@@ -681,6 +777,13 @@ impl MobileLauncher {
                         break;
                     }
                     let already = profile_mods.iter().any(|pm| pm.info.id == m.id);
+                    hits.push(HitRect {
+                        id: ButtonId::OpenRegistryModDetails(i),
+                        x: px,
+                        y: py,
+                        w: (pw - if already { 0.0 } else { 72.0 }).max(0.0),
+                        h: row_h,
+                    });
                     if let Some(p) = ui.paint() {
                         p.rounded(px, py + row_h - 1.0, pw, 1.0, 0.0, palette::border_subtle());
                         let max_nw = (pw - 82.0).max(46.0);
@@ -905,8 +1008,13 @@ fn draw_vanilla_note(
         ey += badge_h;
 
         if heading_h > 0.0 {
-            let heading =
-                truncate_to_fit(p, Face::SemiBold, if compact_v { 17.0 } else { 19.0 }, tr("Vanilla plays without mods"), (w - 12.0).max(80.0));
+            let heading = truncate_to_fit(
+                p,
+                Face::SemiBold,
+                if compact_v { 17.0 } else { 19.0 },
+                tr("Vanilla plays without mods"),
+                (w - 12.0).max(80.0),
+            );
             let h_sz = if compact_v { 17.0 } else { 19.0 };
             let hw = p.measure(Face::SemiBold, h_sz, &heading);
             p.text_line(

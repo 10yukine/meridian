@@ -2,15 +2,71 @@
 
 use super::widgets::{
     Canvas, HitRect, Tone, account_provider_tag, account_short, draw_button, draw_input_box,
-    draw_plate, draw_player_head, palette, truncate_to_fit, wrap_lines,
+    draw_plate, draw_player_head, draw_scrollbar, palette, truncate_to_fit, wrap_lines,
 };
-use super::{ButtonId, ElyField, MobileLauncher};
+use super::{AuthForm, ButtonId, ElyField, MobileLauncher, motion};
 use crate::launcher_backend::{
     Account, NEEDS_OWNER, NOT_APPROVED, SignIn, i18n::tr, valid_offline_name,
 };
 use crate::ui_theme::{self, Face, color};
 
+#[allow(clippy::too_many_arguments)]
+fn clip_auth_form(
+    ui: &mut Canvas<'_, '_>,
+    hits: &mut Vec<HitRect>,
+    first_vertex: usize,
+    first_hit: usize,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+) {
+    if let Some(p) = ui.paint() {
+        let scale = p.density / p.batch.scale;
+        p.batch.clip_since(
+            first_vertex,
+            x * scale,
+            y * scale,
+            (x + w) * scale,
+            (y + h) * scale,
+        );
+    }
+    let mut end = first_hit;
+    for i in first_hit..hits.len() {
+        let bottom = (hits[i].y + hits[i].h).min(y + h);
+        hits[i].y = hits[i].y.max(y);
+        hits[i].h = bottom - hits[i].y;
+        if hits[i].h > 0.0 {
+            hits.swap(end, i);
+            end += 1;
+        }
+    }
+    hits.truncate(end);
+}
+
 impl MobileLauncher {
+    /// Keep the focused field in view when focus or the visible height changes.
+    /// Once it is visible, the user can scroll freely to the other controls.
+    fn auth_form_offset(
+        &self,
+        form: AuthForm,
+        needed_h: f32,
+        visible_h: f32,
+        field_top: f32,
+        field_h: f32,
+    ) -> f32 {
+        let max_scroll = (needed_h - visible_h).max(0.0);
+        self.auth_scroll_max.set(max_scroll);
+        let view = (form, self.ely_field, visible_h);
+        let mut offset = self.auth_scroll.get().clamp(0.0, max_scroll);
+        if self.auth_view.replace(Some(view)) != Some(view) {
+            let min = (field_top + field_h - visible_h).max(0.0);
+            offset = offset.max(min).min(field_top).min(max_scroll);
+        }
+        self.auth_scroll.set(offset);
+        offset
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_welcome(
         &self,
@@ -184,23 +240,31 @@ impl MobileLauncher {
         let valid = valid_offline_name(self.offline_name.trim());
         let card_w = w.min(520.0);
         let card_x = x + ((w - card_w) * 0.5).round();
-        let s = ((avail_h - 144.0) / 100.0).clamp(0.0, 1.0);
-        let pad_x = (22.0 + 6.0 * s).round();
-        let pad_y = (8.0 + 16.0 * s).round();
-        let title_h = (22.0 + 6.0 * s).round();
-        let title_sz = 17.5 + 4.5 * s;
-        let sub_h = (16.0 + 4.0 * s).round();
-        let gap1 = (6.0 + 6.0 * s).round();
-        let field_h = (34.0 + 12.0 * s).round();
-        let gap2 = (8.0 + 6.0 * s).round();
-        let btn_h = (34.0 + 12.0 * s).round();
+        let pad_x = 22.0;
+        let pad_y = 12.0;
+        let title_h = 24.0;
+        let title_sz = 19.0;
+        let sub_h = 19.0;
+        let gap1 = 7.0;
+        let field_h = 42.0;
+        let gap2 = 8.0;
+        let btn_h = 42.0;
         let inner_x = card_x + pad_x;
-        let inner_w = (card_w - pad_x * 2.0).max(200.0);
+        let inner_w = (card_w - pad_x * 2.0).max(0.0);
 
-        let needed_h = pad_y * 2.0 + title_h + sub_h + gap1 + field_h + gap2 + btn_h;
+        let needed_h: f32 = pad_y * 2.0 + title_h + sub_h + gap1 + field_h + gap2 + btn_h;
         let card_h = needed_h.min(avail_h);
         let cy_top = y + ((avail_h - card_h) * 0.5).max(0.0).round();
         draw_plate(ui, card_x, cy_top, card_w, card_h, palette::border());
+        let first_vertex = motion::mark(ui);
+        let first_hit = hits.len();
+        let offset = self.auth_form_offset(
+            AuthForm::Offline,
+            needed_h,
+            card_h,
+            pad_y + title_h + sub_h + gap1,
+            field_h,
+        );
 
         let count = self.offline_name.chars().count();
         let counter = format!("{count}/16");
@@ -209,7 +273,7 @@ impl MobileLauncher {
         } else {
             palette::muted()
         };
-        let mut cy = cy_top + pad_y;
+        let mut cy = cy_top + pad_y - offset;
         if let Some(p) = ui.paint() {
             let cw = p.measure(Face::Mono, ui_theme::small(), &counter);
             let fit_title = truncate_to_fit(
@@ -282,7 +346,6 @@ impl MobileLauncher {
         );
         cy += field_h + gap2;
 
-        let eff_btn_h = btn_h.min((cy_top + card_h - cy - 4.0).max(32.0));
         let back_w = 120.0_f32.min(inner_w * 0.30);
         draw_button(
             ui,
@@ -291,7 +354,7 @@ impl MobileLauncher {
             inner_x,
             cy,
             inner_w - back_w - 10.0,
-            eff_btn_h,
+            btn_h,
             Tone::Primary,
             tr("Continue Offline"),
         );
@@ -302,10 +365,33 @@ impl MobileLauncher {
             inner_x + inner_w - back_w,
             cy,
             back_w,
-            eff_btn_h,
+            btn_h,
             Tone::Secondary,
             tr("Back"),
         );
+        if card_h < needed_h {
+            clip_auth_form(
+                ui,
+                hits,
+                first_vertex,
+                first_hit,
+                card_x,
+                cy_top,
+                card_w,
+                card_h,
+            );
+            if let Some(p) = ui.paint() {
+                draw_scrollbar(
+                    p,
+                    card_x + card_w - 8.0,
+                    cy_top + 4.0,
+                    card_h - 8.0,
+                    card_h.round() as usize,
+                    needed_h.round() as usize,
+                    offset.round() as usize,
+                );
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -321,25 +407,35 @@ impl MobileLauncher {
     ) {
         let card_w = w.min(540.0);
         let card_x = x + ((w - card_w) * 0.5).round();
-        let s = ((avail_h - 150.0) / 110.0).clamp(0.0, 1.0);
-        let pad_x = (20.0 + 8.0 * s).round();
-        let pad_y = (6.0 + 16.0 * s).round();
-        let hdr_h = (20.0 + 8.0 * s).round();
-        let gap = (5.0 + 5.0 * s).round();
-        let field_h = (32.0 + 12.0 * s).round();
-        let btn_h = (32.0 + 14.0 * s).round();
+        let pad_x = 22.0;
+        let pad_y = 12.0;
+        let hdr_h = 24.0;
+        let gap = 8.0;
+        let field_h = 42.0;
+        let btn_h = 42.0;
         let inner_x = card_x + pad_x;
-        let inner_w = (card_w - pad_x * 2.0).max(200.0);
+        let inner_w = (card_w - pad_x * 2.0).max(0.0);
 
-        let needed_h = pad_y * 2.0 + hdr_h + gap + (field_h + gap) * 2.0 + btn_h;
+        let needed_h: f32 = pad_y * 2.0 + hdr_h + gap + (field_h + gap) * 2.0 + btn_h;
         let card_h = needed_h.min(avail_h);
         let cy_top = y + ((avail_h - card_h) * 0.5).max(0.0).round();
         draw_plate(ui, card_x, cy_top, card_w, card_h, palette::border());
+        let first_vertex = motion::mark(ui);
+        let first_hit = hits.len();
+        let field_top = pad_y
+            + hdr_h
+            + gap
+            + if self.ely_field == ElyField::Username {
+                0.0
+            } else {
+                field_h + gap
+            };
+        let offset = self.auth_form_offset(AuthForm::Ely, needed_h, card_h, field_top, field_h);
 
-        let mut cy = cy_top + pad_y;
+        let mut cy = cy_top + pad_y - offset;
         if let Some(p) = ui.paint() {
             let ely_title = tr("Sign in with Ely.by");
-            let title_sz = 17.5 + 4.5 * s;
+            let title_sz = 19.0;
             p.text_line(
                 Face::SemiBold,
                 title_sz,
@@ -416,7 +512,6 @@ impl MobileLauncher {
         );
         cy += field_h + gap;
 
-        let eff_btn_h = btn_h.min((cy_top + card_h - cy - 4.0).max(32.0));
         let back_w = 116.0_f32.min(inner_w * 0.30);
         draw_button(
             ui,
@@ -425,7 +520,7 @@ impl MobileLauncher {
             inner_x,
             cy,
             inner_w - back_w - 10.0,
-            eff_btn_h,
+            btn_h,
             Tone::Primary,
             tr("Sign In"),
         );
@@ -436,10 +531,33 @@ impl MobileLauncher {
             inner_x + inner_w - back_w,
             cy,
             back_w,
-            eff_btn_h,
+            btn_h,
             Tone::Secondary,
             tr("Back"),
         );
+        if card_h < needed_h {
+            clip_auth_form(
+                ui,
+                hits,
+                first_vertex,
+                first_hit,
+                card_x,
+                cy_top,
+                card_w,
+                card_h,
+            );
+            if let Some(p) = ui.paint() {
+                draw_scrollbar(
+                    p,
+                    card_x + card_w - 8.0,
+                    cy_top + 4.0,
+                    card_h - 8.0,
+                    card_h.round() as usize,
+                    needed_h.round() as usize,
+                    offset.round() as usize,
+                );
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -528,8 +646,7 @@ impl MobileLauncher {
                     cy += title_h;
 
                     let sub = tr("Contacting Microsoft sign-in...");
-                    let fit_s =
-                        truncate_to_fit(p, Face::Regular, ui_theme::small(), sub, inner_w);
+                    let fit_s = truncate_to_fit(p, Face::Regular, ui_theme::small(), sub, inner_w);
                     let sw = p.measure(Face::Regular, ui_theme::small(), &fit_s);
                     p.text_line(
                         Face::Regular,
@@ -574,16 +691,9 @@ impl MobileLauncher {
                 let url_h = if compact_v { 20.0 } else { 24.0 };
                 let gap3 = if compact_v { 10.0 } else { 14.0 };
                 let btn_h = if compact_v { 42.0 } else { 46.0 };
-                let card_h = (pad * 2.0
-                    + eyebrow_h
-                    + title_h
-                    + gap1
-                    + box_h
-                    + gap2
-                    + url_h
-                    + gap3
-                    + btn_h)
-                    .min(avail_h);
+                let card_h =
+                    (pad * 2.0 + eyebrow_h + title_h + gap1 + box_h + gap2 + url_h + gap3 + btn_h)
+                        .min(avail_h);
                 let cy_top = y + ((avail_h - card_h) * 0.5).max(0.0).round();
                 draw_plate(ui, card_x, cy_top, card_w, card_h, palette::border());
 

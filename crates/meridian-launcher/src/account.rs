@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub(crate) mod capes;
 pub(crate) mod skins;
 
 mod session {
@@ -551,6 +552,10 @@ pub fn finish_sign_in_with_progress(
 }
 
 impl Secrets {
+    pub(crate) fn expired(&self) -> bool {
+        self.minecraft_expires_at <= now()
+    }
+
     pub(crate) fn refresh_token(&self) -> &str {
         &self.refresh_token
     }

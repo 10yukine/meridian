@@ -113,40 +113,88 @@ impl<'a> Canvas<'_, 'a> {
     }
 }
 
+/// Clip a scroll viewport's paint and hit rectangles to the same bounds.
+pub(super) fn clip_list(
+    ui: &mut Canvas<'_, '_>,
+    hits: &mut Vec<HitRect>,
+    first_vertex: Option<usize>,
+    first_hit: usize,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+) {
+    if let (Some(start), Some(p)) = (first_vertex, ui.paint()) {
+        let g = |v: f32| (v * p.density).round() / p.batch.scale;
+        p.batch.clip_since(start, g(x), g(y), g(x + w), g(y + h));
+    }
+    let cut: Vec<_> = hits
+        .drain(first_hit..)
+        .filter_map(|mut hit| {
+            let right = (hit.x + hit.w).min(x + w);
+            let bottom = (hit.y + hit.h).min(y + h);
+            hit.x = hit.x.max(x);
+            hit.y = hit.y.max(y);
+            hit.w = right - hit.x;
+            hit.h = bottom - hit.y;
+            (hit.w > 0.0 && hit.h > 0.0).then_some(hit)
+        })
+        .collect();
+    hits.extend(cut);
+}
+
 pub(super) fn draw_backdrop(p: &mut Ui, w: f32, h: f32) {
     p.rounded(0.0, 0.0, w, h, 0.0, palette::bg_outer());
     let span = w.max(h);
-    let glows = [
-        (
-            w * 0.14,
-            -h * 0.08,
-            span * 0.56,
-            palette::accent_fill(),
-            0.014_f32,
-            0.004_f32,
-        ),
-        (
-            w * 0.88,
-            h * 1.08,
-            span * 0.48,
-            palette::accent(),
-            0.012_f32,
-            0.002_f32,
-        ),
-    ];
-    for (cx, cy, radius, col, base_alpha, delta_alpha) in glows {
-        for step in 0..8 {
-            let t = step as f32 / 7.0;
-            let r = radius * (1.0 - 0.78 * t);
-            let alpha = base_alpha + delta_alpha * t;
-            p.rounded(
-                cx - r,
-                cy - r,
-                r * 2.0,
-                r * 2.0,
-                r,
-                color::with_alpha(col, alpha),
+    radial_glow(
+        p,
+        w * 0.14,
+        -h * 0.08,
+        span * 0.56,
+        palette::accent_fill(),
+        0.10,
+    );
+    radial_glow(p, w * 0.88, h * 1.08, span * 0.48, palette::accent(), 0.08);
+}
+
+/// Large glows use vertex colors. Rasterizing each radius into the shared glyph atlas can
+/// exhaust it mid-frame and replace texture regions that preceding text and glows still use.
+fn radial_glow(p: &mut Ui, cx: f32, cy: f32, radius: f32, ink: u32, alpha: f32) {
+    const SIDES: usize = 32;
+    let scale = p.density / p.batch.scale;
+    let rings = [(0.0, alpha), (0.4, alpha * 0.38), (1.0, 0.0)];
+    let ray = |i: usize| (std::f32::consts::TAU * i as f32 / SIDES as f32).sin_cos();
+    for i in 0..SIDES {
+        let (sin0, cos0) = ray(i);
+        let (sin1, cos1) = ray(i + 1);
+        let at = |r: f32, sin: f32, cos: f32| {
+            [
+                (cx + radius * r * cos) * scale,
+                (cy + radius * r * sin) * scale,
+            ]
+        };
+        for ring in rings.windows(2) {
+            let (inner, a) = ring[0];
+            let (outer, b) = ring[1];
+            let inside = color::with_alpha(ink, a);
+            let outside = color::with_alpha(ink, b);
+            let start = p.batch.vertices.len();
+            p.batch.fill_quad(
+                p.atlas,
+                [
+                    at(inner, sin0, cos0),
+                    at(outer, sin0, cos0),
+                    at(outer, sin1, cos1),
+                    at(inner, sin1, cos1),
+                ],
+                inside,
             );
+            for (v, ink) in p.batch.vertices[start..]
+                .iter_mut()
+                .zip([inside, outside, outside, inside, outside, inside])
+            {
+                v.color = ink;
+            }
         }
     }
 }
@@ -1059,19 +1107,7 @@ pub(super) fn skin_quads(
 
 /// Soft ambient radial glow behind the 3D skin turntable, drawn as 12 smoothly stepped concentric discs.
 pub(super) fn draw_turntable_glow(p: &mut Ui, cx: f32, cy: f32, radius: f32) {
-    for step in 0..12 {
-        let t = step as f32 / 11.0;
-        let r = radius * (1.0 - 0.82 * t);
-        let alpha = 0.012 + 0.008 * t;
-        p.rounded(
-            cx - r,
-            cy - r,
-            r * 2.0,
-            r * 2.0,
-            r,
-            color::with_alpha(palette::accent(), alpha),
-        );
-    }
+    radial_glow(p, cx, cy, radius, palette::accent(), 0.18);
 }
 
 /// The skin on the player model ([`skin_quads`]), its middle at (`cx`, `cy`), `texel` pixels

@@ -2,9 +2,9 @@
 //! Remove profile modal.
 
 use super::widgets::{
-    Canvas, HitRect, Tone, draw_button, draw_plate, draw_segmented, effective_profile_state,
-    log_levels, palette, profile_badge_parts, profile_stats_line, stage_fraction,
-    truncate_to_fit, wrap_lines,
+    Canvas, HitRect, Tone, draw_button, draw_input_box, draw_plate, draw_segmented,
+    effective_profile_state, log_levels, palette, profile_badge_parts, profile_stats_line,
+    stage_fraction, truncate_to_fit, wrap_lines,
 };
 use super::{ButtonId, MobileLauncher};
 use crate::launcher_backend::{
@@ -14,6 +14,18 @@ use crate::launcher_backend::{
 use crate::ui_theme::{self, Face, color};
 
 impl MobileLauncher {
+    pub(super) fn filtered_game_log<'a>(&self, lines: &'a [String]) -> Vec<(&'a String, u8)> {
+        let query = self.log_query.trim().to_lowercase();
+        lines
+            .iter()
+            .zip(log_levels(lines))
+            .filter(|(line, level)| {
+                *level >= self.log_level
+                    && (query.is_empty() || line.to_lowercase().contains(&query))
+            })
+            .collect()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_home(
         &self,
@@ -52,7 +64,10 @@ impl MobileLauncher {
         let badge_w = ui.ro().measure(Face::Medium, 10.5, &badge) + 16.0;
         let badge_h = 21.0;
         let prog_label = tr("View progress");
-        let prog_w = (ui.ro().measure(Face::Medium, ui_theme::sizes().ui, prog_label) + 22.0)
+        let prog_w = (ui
+            .ro()
+            .measure(Face::Medium, ui_theme::sizes().ui, prog_label)
+            + 22.0)
             .max(96.0);
         let header_prog = installing && iw >= prog_w + 120.0;
         let ident_right = if header_prog {
@@ -219,11 +234,7 @@ impl MobileLauncher {
 
         let col_warn = color::hex(crate::menu_style::get().settings.warn, 255);
         let lines = self.backend.game_log(profile);
-        let shown: Vec<(&String, u8)> = lines
-            .iter()
-            .zip(log_levels(&lines))
-            .filter(|(_, level)| *level >= self.log_level)
-            .collect();
+        let shown = self.filtered_game_log(&lines);
         let title = tr("Game log");
         let count_text = format!("{}/{}", shown.len(), lines.len());
         let title_w = ui.ro().measure(Face::SemiBold, ui_theme::small(), title);
@@ -260,9 +271,30 @@ impl MobileLauncher {
         };
         let copy_gap = if lines.is_empty() { 0.0 } else { 6.0 };
         let left_used = title_w + 8.0 + count_w + 10.0;
-        let seg_avail = (iw - left_used - copy_w - copy_gap).max(114.0);
+        let search_w = 56.0;
+        let search_gap = 6.0;
+        let seg_avail = (iw - left_used - copy_w - copy_gap - search_w - search_gap).max(84.0);
         let seg_w = 204.0_f32.min(seg_avail);
         let seg_x = ix + iw - copy_w - copy_gap - seg_w;
+        draw_button(
+            ui,
+            hits,
+            ButtonId::ToggleLogSearch,
+            seg_x - search_w - search_gap,
+            iy,
+            search_w,
+            26.0,
+            if self.log_search_open {
+                Tone::Banner
+            } else {
+                Tone::Ghost
+            },
+            if self.log_search_open {
+                tr("Close")
+            } else {
+                tr("Search")
+            },
+        );
         draw_segmented(
             ui,
             hits,
@@ -272,8 +304,8 @@ impl MobileLauncher {
             26.0,
             &[
                 (Some(ButtonId::LogLevel(0)), tr("All")),
-                (Some(ButtonId::LogLevel(1)), tr("Warnings")),
-                (Some(ButtonId::LogLevel(2)), tr("Errors")),
+                (Some(ButtonId::LogLevel(1)), tr("Warn")),
+                (Some(ButtonId::LogLevel(2)), tr("Error")),
             ],
             self.log_level.min(2) as usize,
         );
@@ -300,22 +332,48 @@ impl MobileLauncher {
                 palette::border_subtle(),
             );
         }
-        let box_y = iy + head_h + 14.0;
-        let box_h = (ih - (head_h + 14.0)).max(0.0);
+        let mut box_y = iy + head_h + 14.0;
+        if self.log_search_open && iy + ih - box_y >= 32.0 {
+            draw_input_box(
+                ui,
+                hits,
+                ButtonId::FocusLogSearch,
+                ix,
+                box_y,
+                iw,
+                32.0,
+                tr("Filter log…"),
+                &self.log_query,
+                false,
+                self.log_search_focused,
+            );
+            box_y += 38.0;
+        }
+        let box_h = (iy + ih - box_y).max(0.0);
         let (size, line_h) = (11.0, 16.0);
-        let rows = (box_h / line_h).floor().max(0.0) as usize;
-        // The last lines that fit, or earlier ones a drag went back to.
-        let max_back = shown.len().saturating_sub(rows);
-        self.scroll_max.set(max_back);
-        let end = shown.len() - self.page_offset().min(max_back);
+        // Keep wrapped lines intact, including long paths without spaces.
+        let wrapped: Vec<(String, u8)> = shown
+            .iter()
+            .flat_map(|(line, level)| {
+                wrap_log(ui.ro(), line, (iw - 12.0).max(20.0), size)
+                    .into_iter()
+                    .map(|part| (part, *level))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let max_back = (wrapped.len() as f32 * line_h - box_h).max(0.0);
+        self.log_scroll_max.set(max_back);
+        let offset = self.log_scroll.min(max_back);
         let Some(p) = ui.paint() else {
             return;
         };
         if shown.is_empty() {
             let empty = if lines.is_empty() {
                 tr("The game's log shows here once you play.")
-            } else {
+            } else if self.log_query.trim().is_empty() {
                 tr("Nothing at this level.")
+            } else {
+                tr("No matching log entries.")
             };
             let fit_empty = truncate_to_fit(p, Face::Regular, ui_theme::small(), empty, iw);
             let ew = p.measure(Face::Regular, ui_theme::small(), &fit_empty);
@@ -332,8 +390,13 @@ impl MobileLauncher {
             );
             return;
         }
-        for (i, (line, level)) in shown[end.saturating_sub(rows)..end].iter().enumerate() {
-            let ly = box_y + i as f32 * line_h;
+        let first_vertex = p.batch.vertices.len();
+        let origin_y = box_y + (box_h - wrapped.len() as f32 * line_h).min(0.0) + offset;
+        for (i, (line, level)) in wrapped.iter().enumerate() {
+            let ly = origin_y + i as f32 * line_h;
+            if ly + line_h <= box_y || ly >= box_y + box_h {
+                continue;
+            }
             let ink = match level {
                 2 => col_danger,
                 1 => col_warn,
@@ -351,9 +414,11 @@ impl MobileLauncher {
                 p.rounded(ix, ly + 1.0, 2.0, line_h - 2.0, 1.0, ink);
             }
             let text_x = if *level > 0 { ix + 8.0 } else { ix + 4.0 };
-            let fit = truncate_to_fit(p, Face::Mono, size, line, (ix + iw - text_x - 4.0).max(20.0));
-            p.text_line(Face::Mono, size, line_h, text_x, ly, ink, &fit);
+            p.text_line(Face::Mono, size, line_h, text_x, ly, ink, line);
         }
+        let g = |v: f32| (v * p.density).round() / p.batch.scale;
+        p.batch
+            .clip_since(first_vertex, g(ix), g(box_y), g(ix + iw), g(box_y + box_h));
     }
 
     /// Upward profile dropdown anchored directly above the bottom Profile Bar, matching its width,
@@ -385,6 +450,7 @@ impl MobileLauncher {
         let header_total = hdr_h + hdr_gap;
         let row_h: f32 = if compact_v { 32.0 } else { 36.0 };
         let row_gap: f32 = 2.0;
+        self.profile_step.set(row_h + row_gap);
 
         let min_popup_h = pad_y * 2.0 + header_total + row_h;
         let max_h_cap: f32 = if compact_v { 272.0 } else { 340.0 };
@@ -448,7 +514,14 @@ impl MobileLauncher {
 
         // Solid opaque dropdown container so dimmed cards underneath never bleed through.
         if let Some(p) = ui.paint() {
-            p.rounded(popup_x, popup_y, popup_w, popup_h, 16.0, palette::card_solid());
+            p.rounded(
+                popup_x,
+                popup_y,
+                popup_w,
+                popup_h,
+                16.0,
+                palette::card_solid(),
+            );
             p.border(popup_x, popup_y, popup_w, popup_h, 16.0, palette::border());
         }
 
@@ -486,8 +559,20 @@ impl MobileLauncher {
         let iw = (popup_w - pad_x * 2.0 - sb_gutter).max(80.0);
 
         let rows_top = hdr_y + header_total;
-        let mut ly = rows_top;
-        for (idx, profile) in profiles.iter().enumerate().skip(scroll).take(visible) {
+        let first_vertex = ui.paint().map(|p| p.batch.vertices.len());
+        let first_hit = hits.len();
+        let fraction = if scroll < max_scroll {
+            self.profile_fraction
+        } else {
+            0.0
+        };
+        let mut ly = rows_top - fraction * (row_h + row_gap);
+        for (idx, profile) in profiles
+            .iter()
+            .enumerate()
+            .skip(scroll)
+            .take(visible + usize::from(fraction > 0.0))
+        {
             let is_selected = profile.id == selected_id;
             let state = effective_profile_state(profile, setup);
             let row_hit = HitRect {
@@ -522,9 +607,7 @@ impl MobileLauncher {
 
                 let dot_col = match &state {
                     ProfileState::Installed => col_success,
-                    ProfileState::Installing(_) | ProfileState::Available => {
-                        palette::accent_star()
-                    }
+                    ProfileState::Installing(_) | ProfileState::Available => palette::accent_star(),
                     ProfileState::Failed(_) => col_danger,
                 };
                 p.rounded(
@@ -547,9 +630,7 @@ impl MobileLauncher {
                 };
                 let meta_col = match &state {
                     ProfileState::Failed(_) => col_danger,
-                    ProfileState::Installing(_) | ProfileState::Available => {
-                        palette::accent_star()
-                    }
+                    ProfileState::Installing(_) | ProfileState::Available => palette::accent_star(),
                     ProfileState::Installed => palette::muted(),
                 };
 
@@ -607,6 +688,8 @@ impl MobileLauncher {
             ly += row_h + row_gap;
         }
 
+        super::widgets::clip_list(ui, hits, first_vertex, first_hit, ix, rows_top, iw, rows_h);
+
         // Right-edge slim scrollbar track + rounded thumb + tappable up/down regions when long.
         if overflows {
             let gutter_x = popup_x + popup_w - sb_gutter;
@@ -644,7 +727,7 @@ impl MobileLauncher {
                 let frac = if max_scroll == 0 {
                     0.0
                 } else {
-                    scroll as f32 / max_scroll as f32
+                    (scroll as f32 + fraction) / max_scroll as f32
                 };
                 let thumb_y = track_y + 2.0 + (frac * (usable_h - thumb_h)).round();
                 let hovered = up_hit.contains(p.cursor) || down_hit.contains(p.cursor);
@@ -763,4 +846,25 @@ impl MobileLauncher {
             },
         );
     }
+}
+
+/// Wrap by character so even long unbroken log paths remain readable.
+fn wrap_log(ui: &crate::ui_theme::Ui<'_>, text: &str, width: f32, size: f32) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    let mut used = 0.0;
+    for c in text.chars() {
+        let mut buf = [0; 4];
+        let w = ui.measure(Face::Mono, size, c.encode_utf8(&mut buf));
+        if !line.is_empty() && used + w > width {
+            lines.push(std::mem::take(&mut line));
+            used = 0.0;
+        }
+        line.push(c);
+        used += w;
+    }
+    if !line.is_empty() || lines.is_empty() {
+        lines.push(line);
+    }
+    lines
 }

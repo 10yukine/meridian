@@ -85,6 +85,7 @@ impl MobileLauncher {
             account,
             Some(Account::Microsoft { .. } | Account::Offline { .. })
         );
+        let microsoft = matches!(account, Some(Account::Microsoft { .. }));
         let ctl_x = ix;
         let (ctl_w, mid_x, mid_w, wardrobe) = if ms_or_offline {
             let col_gap = if w < 720.0 { 12.0 } else { 16.0 };
@@ -102,6 +103,8 @@ impl MobileLauncher {
             let mid_w = (ix + w - mid_x).max(96.0);
             (ctl_w, mid_x, mid_w, None)
         };
+
+        self.skin_drag_bounds.set(Some((mid_x, cy, mid_w, tile_h)));
 
         let texel = ((tile_h - 6.0) / 32.5)
             .min((mid_w - 6.0) / 16.5)
@@ -137,8 +140,8 @@ impl MobileLauncher {
         }
 
         let upload = self.backend.skin_upload();
-        let slot_dirty = self.skin_pick.is_some()
-            || selected_slot.is_some_and(|s| s.slim != effective_slim);
+        let slot_dirty =
+            self.skin_pick.is_some() || selected_slot.is_some_and(|s| s.slim != effective_slim);
         let show_retry = ms_or_offline
             && !self.skin_uploading
             && (self.skin_retry || matches!(&upload, SkinUpload::Failed(_)));
@@ -165,7 +168,7 @@ impl MobileLauncher {
         let btn_gap = if compact_v { 6.0 } else { 8.0 };
         let status_h = if status.is_some() { 20.0 } else { 0.0 };
         let (btn_h, stack_h) = if ms_or_offline {
-            let n_btns = 2 + usize::from(show_retry);
+            let n_btns = 2 + usize::from(show_retry) + usize::from(microsoft);
             let btn_h = ((tile_h - head_h - status_h - btn_gap * (n_btns as f32 - 1.0))
                 / n_btns as f32)
                 .floor()
@@ -245,6 +248,11 @@ impl MobileLauncher {
                     usize::from(effective_slim),
                 );
                 by += btn_h + btn_gap;
+
+                if microsoft {
+                    self.draw_cape_control(ui, hits, ctl_x, by, ctl_w, btn_h);
+                    by += btn_h + btn_gap;
+                }
 
                 if show_retry {
                     draw_button(
@@ -385,15 +393,7 @@ impl MobileLauncher {
 
         if let (Some((text, col)), Some(p)) = (status, ui.paint()) {
             let fit = truncate_to_fit(p, Face::Regular, ui_theme::small(), &text, ctl_w);
-            p.text_line(
-                Face::Regular,
-                ui_theme::small(),
-                18.0,
-                ctl_x,
-                by,
-                col,
-                &fit,
-            );
+            p.text_line(Face::Regular, ui_theme::small(), 18.0, ctl_x, by, col, &fit);
         }
     }
 
@@ -556,18 +556,23 @@ impl MobileLauncher {
         let g_row_h: f32 = if compact_v { 40.0 } else { 48.0 };
         let f_row_h: f32 = if compact_v { 36.0 } else { 44.0 };
         let status_shown = self.file_busy || self.file_status.is_some();
-        let can_scroll = match active_tab {
+        let content_h = match active_tab {
             SettingsTab::Game => {
-                let content_h = 5.0 * g_row_h + if self.game_options_error.is_some() { 22.0 } else { 0.0 };
-                cy_list + content_h > card_end
+                let content_h = 5.0 * g_row_h
+                    + if self.game_options_error.is_some() {
+                        22.0
+                    } else {
+                        0.0
+                    };
+                content_h
             }
             SettingsTab::Files => {
                 let content_h = 5.0 * f_row_h + if status_shown { 24.0 } else { 0.0 };
-                cy_list + content_h > card_end
+                content_h
             }
             SettingsTab::Launcher => {
                 if typing_args {
-                    false
+                    row_h + error_h
                 } else {
                     let mut content_h = 3.0 * row_h + lang_err_h;
                     if !onboarding {
@@ -577,13 +582,17 @@ impl MobileLauncher {
                         content_h += row_h;
                     }
                     if full {
-                        content_h += 4.0 * row_h + 20.0;
+                        content_h += 4.0 * row_h + 22.0;
                     }
-                    cy_list + content_h > card_end
+                    content_h
                 }
             }
         };
-        let right_pad = if can_scroll { 12.0 } else { 0.0 };
+        let viewport_h = (card_end - cy_list).max(0.0);
+        let max_scroll = (content_h - viewport_h).max(0.0);
+        self.settings_scroll_max.set(max_scroll);
+        let offset = self.settings_scroll.min(max_scroll);
+        let right_pad = if max_scroll > 0.0 { 12.0 } else { 0.0 };
         let ctl_right = inner_x + inner_w - right_pad;
         let list_w = inner_w - right_pad;
 
@@ -592,19 +601,17 @@ impl MobileLauncher {
             if let Some(p) = ui.paint() {
                 let line = palette::border_subtle();
                 p.rounded(inner_x, cy + h - 1.0, list_w, 1.0, 0.0, line);
-                p.text_line(
-                    Face::Medium,
-                    ui_size,
-                    h,
-                    inner_x,
-                    cy,
-                    palette::text(),
-                    text,
-                );
+                p.text_line(Face::Medium, ui_size, h, inner_x, cy, palette::text(), text);
             }
         };
         // A fact at the column's right end.
-        let value = |ui: &mut Canvas<'_, '_>, cy: f32, rh: f32, face: Face, sz: f32, text: &str, ink: u32| {
+        let value = |ui: &mut Canvas<'_, '_>,
+                     cy: f32,
+                     rh: f32,
+                     face: Face,
+                     sz: f32,
+                     text: &str,
+                     ink: u32| {
             if let Some(p) = ui.paint() {
                 let room = (list_w - 110.0).max(80.0);
                 let fit = truncate_to_fit(p, face, sz, text, room);
@@ -631,19 +638,31 @@ impl MobileLauncher {
             bx + 8.0
         };
 
-        let draw_list_scrollbar = |ui: &mut Canvas<'_, '_>, rows: &Rows| {
-            if (rows.below > 0 || rows.skip > 0)
+        // Clip both painted partial rows and their hit areas to the same viewport.
+        let first_vertex = ui.paint().map(|p| p.batch.vertices.len());
+        let first_hit = hits.len();
+        let finish_list = |ui: &mut Canvas<'_, '_>, hits: &mut Vec<HitRect>| {
+            super::widgets::clip_list(
+                ui,
+                hits,
+                first_vertex,
+                first_hit,
+                inner_x,
+                cy_list,
+                inner_w,
+                viewport_h,
+            );
+            if max_scroll > 0.0
                 && let Some(p) = ui.paint()
             {
-                let shown_count = rows.seen.saturating_sub(rows.skip + rows.below).max(1);
                 draw_scrollbar(
                     p,
                     inner_x + inner_w - 4.0,
                     cy_list,
-                    (card_end - cy_list).max(16.0),
-                    shown_count,
-                    rows.seen,
-                    rows.skip,
+                    viewport_h.max(16.0),
+                    viewport_h.ceil() as usize,
+                    content_h.ceil() as usize,
+                    offset.round() as usize,
                 );
             }
         };
@@ -683,12 +702,9 @@ impl MobileLauncher {
                     opts.auto_jump,
                 ),
             ];
-            let total = items.len() + usize::from(self.game_options_error.is_some());
             let mut rows = Rows {
-                skip: self.page_offset().min(total.saturating_sub(1)),
-                seen: 0,
-                below: 0,
-                y: cy_list,
+                y: cy_list - offset,
+                top: cy_list,
                 end: card_end,
             };
             let switch_w = 46.0;
@@ -755,20 +771,16 @@ impl MobileLauncher {
                     &fit,
                 );
             }
-            draw_list_scrollbar(ui, &rows);
-            self.scroll_max.set(rows.skip + rows.below);
+            finish_list(ui, hits);
             return;
         }
 
         if active_tab == SettingsTab::Files {
             let profile = self.backend.selected_profile();
             let worlds = self.backend.profile_worlds(&profile);
-            let total = 5 + usize::from(status_shown);
             let mut rows = Rows {
-                skip: self.page_offset().min(total.saturating_sub(1)),
-                seen: 0,
-                below: 0,
-                y: cy_list,
+                y: cy_list - offset,
+                top: cy_list,
                 end: card_end,
             };
             for (title, btn_label, kind) in [
@@ -899,29 +911,19 @@ impl MobileLauncher {
                     &fit,
                 );
             }
-            draw_list_scrollbar(ui, &rows);
-            self.scroll_max.set(rows.skip + rows.below);
+            finish_list(ui, hits);
             return;
         }
 
         // The rows under the title, as a drag scrolled them: rows scrolled past and rows past the
         // card's end aren't drawn, and how many are below sets how far a drag goes.
-        let total = 3 * usize::from(!typing_args)
-            + usize::from(!onboarding)
-            + usize::from(free_shown)
-            + 5 * usize::from(full);
         let mut rows = Rows {
-            skip: if typing_args {
-                0
-            } else {
-                self.page_offset().min(total.saturating_sub(1))
-            },
-            seen: 0,
-            below: 0,
-            y: cy_list,
+            y: cy_list - offset,
+            top: cy_list,
             end: card_end,
         };
         let ctl_y = |cy: f32| cy + ((row_h - ctl_h) * 0.5).round();
+
         if !typing_args && let Some(cy) = rows.next(row_h + lang_err_h, row_h + lang_err_h) {
             name(ui, cy, row_h + lang_err_h, tr("Language"));
             let chosen = self.backend.language();
@@ -942,7 +944,11 @@ impl MobileLauncher {
                 hits,
                 cy,
                 row_h,
-                &[(ButtonId::ToggleLanguagePicker, label.as_str(), Tone::Secondary)],
+                &[(
+                    ButtonId::ToggleLanguagePicker,
+                    label.as_str(),
+                    Tone::Secondary,
+                )],
             );
             if let LanguageDownload::Failed(err) = &lang_status
                 && let Some(p) = ui.paint()
@@ -1044,7 +1050,15 @@ impl MobileLauncher {
             name(ui, cy, row_h, tr("Free Up Space"));
             match (&self.freed, offer) {
                 (Some(Err(err)), _) => {
-                    value(ui, cy, row_h, Face::Regular, ui_theme::small(), err, col_danger);
+                    value(
+                        ui,
+                        cy,
+                        row_h,
+                        Face::Regular,
+                        ui_theme::small(),
+                        err,
+                        col_danger,
+                    );
                 }
                 (_, Some(bytes)) => {
                     let label = trf("Free {size}", &[("size", &format_size(bytes))]);
@@ -1158,8 +1172,7 @@ impl MobileLauncher {
                 );
             }
         }
-        draw_list_scrollbar(ui, &rows);
-        self.scroll_max.set(rows.skip + rows.below);
+        finish_list(ui, hits);
     }
     /// "Free up space?": what goes, what stays, and what it costs later.
     #[allow(clippy::too_many_arguments)]
@@ -1258,6 +1271,7 @@ impl MobileLauncher {
         let row_h = if compact_v { 32.0 } else { 36.0 };
         let row_gap = 4.0;
         let step = row_h + row_gap;
+        self.language_step.set(step);
         let max_card_h = (avail_h - 16.0).clamp(112.0, 356.0);
         let list_avail = (max_card_h - pad * 2.0 - hdr_h - 10.0).max(row_h);
         let max_rows = ((list_avail + row_gap) / step).floor().max(1.0) as usize;
@@ -1328,13 +1342,22 @@ impl MobileLauncher {
         let chosen = self.backend.language();
         let dl_status = self.backend.language_download();
         let pack_ready = self.pack_font_ready.get();
-        let mut ry = hdr_y + hdr_h + 10.0;
+        let rows_top = hdr_y + hdr_h + 10.0;
+        let rows_h = shown_rows as f32 * step - row_gap;
+        let first_vertex = ui.paint().map(|p| p.batch.vertices.len());
+        let first_hit = hits.len();
+        let fraction = if start < max_scroll {
+            self.language_fraction
+        } else {
+            0.0
+        };
+        let mut ry = rows_top - fraction * step;
 
         for (idx, lang) in Language::ALL
             .into_iter()
             .enumerate()
             .skip(start)
-            .take(shown_rows)
+            .take(shown_rows + usize::from(fraction > 0.0))
         {
             let supported = lang.bundled_font_supported() || pack_ready;
             let hit = HitRect {
@@ -1423,6 +1446,16 @@ impl MobileLauncher {
             }
             ry += step;
         }
+        super::widgets::clip_list(
+            ui,
+            hits,
+            first_vertex,
+            first_hit,
+            inner_x,
+            rows_top,
+            inner_w,
+            rows_h,
+        );
     }
 
     /// Runtime Health modal: version, game files, active profile, install cache, launcher UI,
@@ -1476,7 +1509,8 @@ impl MobileLauncher {
         if let Some(p) = ui.paint() {
             let bw = p.measure(Face::SemiBold, 10.5, badge_lbl) + 16.0;
             let title_room = (inner_w - done_w - 18.0 - bw).max(48.0);
-            let fit_title = truncate_to_fit(p, Face::SemiBold, 16.5, tr("Runtime Health"), title_room);
+            let fit_title =
+                truncate_to_fit(p, Face::SemiBold, 16.5, tr("Runtime Health"), title_room);
             let tw = p.measure(Face::SemiBold, 16.5, &fit_title);
             p.text_line(
                 Face::SemiBold,
@@ -1490,8 +1524,22 @@ impl MobileLauncher {
             let bx = inner_x + tw + 10.0;
             let badge_h = 21.0;
             let badge_y = hdr_y + ((hdr_h - badge_h) * 0.5).round();
-            p.rounded(bx, badge_y, bw, badge_h, 6.0, color::with_alpha(badge_col, 0.16));
-            p.border(bx, badge_y, bw, badge_h, 6.0, color::with_alpha(badge_col, 0.65));
+            p.rounded(
+                bx,
+                badge_y,
+                bw,
+                badge_h,
+                6.0,
+                color::with_alpha(badge_col, 0.16),
+            );
+            p.border(
+                bx,
+                badge_y,
+                bw,
+                badge_h,
+                6.0,
+                color::with_alpha(badge_col, 0.65),
+            );
             p.text_line(
                 Face::SemiBold,
                 10.5,
@@ -1529,6 +1577,16 @@ impl MobileLauncher {
             None => tr("Clean").to_owned(),
         };
         let lang = self.backend.language();
+        let adapter = crate::gfx::adapter();
+        let graphics = adapter.as_ref().map_or_else(
+            || tr("Unavailable").to_owned(),
+            |adapter| format!("{} · {}", adapter.name, adapter.backend),
+        );
+        let driver = adapter
+            .as_ref()
+            .map(|adapter| adapter.driver.as_str())
+            .filter(|driver| !driver.is_empty())
+            .unwrap_or_else(|| tr("Unavailable"));
         let ui_val = format!(
             "{} · {} · {}",
             lang.name(),
@@ -1545,12 +1603,12 @@ impl MobileLauncher {
         );
 
         let cells: [(&str, String, u32); 6] = [
-            ("VERSION", version_val.to_owned(), palette::text()),
-            ("GAME FILES", files_val.to_owned(), files_col),
+            ("GPU / API", graphics, palette::text()),
+            ("DRIVER", driver.to_owned(), palette::text()),
             ("ACTIVE PROFILE", profile_name, palette::text()),
             ("PROFILE STATS", profile_stats, palette::text()),
+            ("GAME FILES", files_val.to_owned(), files_col),
             ("INSTALL CACHE", cache_val, palette::text()),
-            ("LAUNCHER UI", ui_val, palette::text()),
         ];
 
         if let Some(p) = ui.paint() {
@@ -1584,15 +1642,7 @@ impl MobileLauncher {
                     &fit_k,
                 );
                 let fit_v = truncate_to_fit(p, Face::Mono, 12.0, val, col_w);
-                p.text_line(
-                    Face::Mono,
-                    12.0,
-                    16.0,
-                    cx,
-                    ry + val_y_off,
-                    *val_col,
-                    &fit_v,
-                );
+                p.text_line(Face::Mono, 12.0, 16.0, cx, ry + val_y_off, *val_col, &fit_v);
             }
         }
 
@@ -1603,7 +1653,7 @@ impl MobileLauncher {
             let (text, ok) = diagnostics_status(result);
             (text, if ok { col_success } else { col_danger })
         } else {
-            (tr("Redacted logs & crash reports").to_owned(), palette::muted())
+            (format!("{version_val} · {ui_val}"), palette::muted())
         };
         if let Some(p) = ui.paint() {
             let room = if self.diagnostics_exporting {
@@ -1612,15 +1662,7 @@ impl MobileLauncher {
                 (inner_w - cta_w - 12.0).max(40.0)
             };
             let fit = truncate_to_fit(p, Face::Regular, 11.0, &left_text, room);
-            p.text_line(
-                Face::Regular,
-                11.0,
-                cta_h,
-                inner_x,
-                cta_y,
-                left_col,
-                &fit,
-            );
+            p.text_line(Face::Regular, 11.0, cta_h, inner_x, cta_y, left_col, &fit);
         }
         if !self.diagnostics_exporting {
             draw_button(
@@ -1647,30 +1689,17 @@ pub(super) fn diagnostics_status(result: &Result<String, String>) -> (String, bo
     }
 }
 
-/// Rows down a page, a drag scrolled: the first `skip` aren't drawn, nor those past `end`.
+/// Rows retain their physical positions while the viewport clips partial rows.
 struct Rows {
-    skip: usize,
-    seen: usize,
-    /// Rows past `end`.
-    below: usize,
     y: f32,
+    top: f32,
     end: f32,
 }
 
 impl Rows {
-    /// The next row's top, `step` above the one after it and `h` tall; `None` when scrolled past
-    /// or below the end.
     fn next(&mut self, step: f32, h: f32) -> Option<f32> {
-        self.seen += 1;
-        if self.seen <= self.skip {
-            return None;
-        }
-        if self.below > 0 || self.y + h > self.end {
-            self.below += 1;
-            return None;
-        }
         let y = self.y;
         self.y += step;
-        Some(y)
+        (y < self.end && y + h > self.top).then_some(y)
     }
 }

@@ -156,7 +156,10 @@ pub fn profile_id(name: &str, taken: &[String]) -> String {
     if free(&slug) {
         return slug;
     }
-    (2..).map(|n| format!("{slug}-{n}")).find(|id| free(id)).expect("unbounded")
+    (2..)
+        .map(|n| format!("{slug}-{n}"))
+        .find(|id| free(id))
+        .expect("unbounded")
 }
 
 /// A mod as the mod manager shows it, from Horizon's mod registry.
@@ -256,6 +259,25 @@ pub enum SkinUpload {
     Failed(String),
 }
 
+/// A cape available on the signed-in Minecraft profile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cape {
+    pub id: String,
+    pub name: String,
+    /// A validated Minecraft texture URL, if the service supplied one.
+    pub url: Option<String>,
+    pub active: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum CapeState {
+    #[default]
+    Idle,
+    Loading,
+    Ready(Vec<Cape>),
+    Failed(String),
+}
+
 /// Sensitive session data for the in-process Play handoff. This type has no Debug implementation.
 pub struct GameSession(String);
 
@@ -323,6 +345,13 @@ pub trait Backend: Send {
     fn skin_upload(&self) -> SkinUpload {
         SkinUpload::Idle
     }
+    /// Fetch the signed-in Microsoft account's owned capes on a worker.
+    fn load_capes(&mut self) {}
+    fn capes(&self) -> CapeState {
+        CapeState::Idle
+    }
+    /// Wear an owned cape, or hide the current cape with None.
+    fn use_cape(&mut self, _id: Option<String>) {}
     /// The account's whole skin (64x64 RGBA, once loaded) and whether its arms are slim.
     fn player_skin(&self, _account: &Account) -> Option<(std::sync::Arc<[u8]>, bool)> {
         None
@@ -352,7 +381,10 @@ pub trait Backend: Send {
     }
     /// Writes the diagnostic ZIP (the game's log tail, its crash reports and the platform's
     /// `extras`) and returns its path, for the player to share.
-    fn export_diagnostics(&mut self, _extras: &[(&str, String)]) -> Result<std::path::PathBuf, String> {
+    fn export_diagnostics(
+        &mut self,
+        _extras: &[(&str, String)],
+    ) -> Result<std::path::PathBuf, String> {
         Err("Diagnostics are unavailable in this launcher.".into())
     }
     /// The launcher's chosen language (English by default; another language shows once its table
@@ -494,7 +526,10 @@ mod tests {
     fn vanilla_plays_in_the_root_and_modpacks_in_their_own_folder() {
         let root = std::path::Path::new("game");
         assert_eq!(profile_dir(root, VANILLA), root);
-        assert_eq!(profile_dir(root, "performance"), root.join("profiles").join("performance"));
+        assert_eq!(
+            profile_dir(root, "performance"),
+            root.join("profiles").join("performance")
+        );
     }
 
     #[test]

@@ -5,7 +5,7 @@ use super::{
 };
 use crate::hud::{HudAtlas, HudBatch};
 use crate::launcher_backend::{
-    Account, Backend, ELY_SKINS, GameOptions, Head, ImportKind, Language, LanguageDownload,
+    Account, Backend, Cape, CapeState, ELY_SKINS, GameOptions, Head, ImportKind, Language, LanguageDownload,
     ModInfo, ModSearch, PickedSkin, Profile, ProfileMod, ProfileState, Progress, SKIN_SLOTS, Setup,
     SignIn, SkinSlot, SkinUpload, Stage, VANILLA, i18n, profile_id, valid_offline_name,
 };
@@ -45,6 +45,7 @@ struct StubBackend {
     language_download: LanguageDownload,
     game_options: GameOptions,
     worlds: Vec<String>,
+    capes: Vec<Cape>,
 }
 
 impl Default for StubBackend {
@@ -101,11 +102,22 @@ impl Default for StubBackend {
             language_download: LanguageDownload::Idle,
             game_options: GameOptions::default(),
             worlds: Vec::new(),
+            capes: Vec::new(),
         }
     }
 }
 
 impl Backend for StubBackend {
+    fn capes(&self) -> CapeState {
+        CapeState::Ready(self.capes.clone())
+    }
+
+    fn use_cape(&mut self, id: Option<String>) {
+        for cape in &mut self.capes {
+            cape.active = id.as_deref() == Some(cape.id.as_str());
+        }
+    }
+
     fn account(&self) -> Option<Account> {
         self.active.and_then(|i| self.accounts.get(i).cloned())
     }
@@ -1289,6 +1301,11 @@ fn profile_dropdown_matches_bar_width_opens_upward_and_scrolls_long_lists() {
             );
         });
 
+        // A short drag moves the rows without waiting for a whole row.
+        launcher.scroll(0.0, -10.0);
+        assert!(launcher.profile_fraction > 0.0);
+        assert_hits_fit_without_overlap(&launcher, size, "profile-dropdown-partial");
+        launcher.scroll(0.0, 10.0);
         // Scroll down via scrollbar tap + a long drag up until the final profile is visible and selectable.
         click_button(&mut launcher, size, ButtonId::ProfileScrollDown);
         assert_eq!(launcher.profile_scroll, 1);
@@ -1770,14 +1787,14 @@ fn settings_fits_on_a_short_page_and_a_drag_scrolls_the_game_log_back() {
     // Home starts at the log's end; a drag down goes back, as far as its first line.
     let size = [914, 411];
     click_button(&mut l, size, ButtonId::GoHome);
-    assert_eq!(l.page_offset(), 0, "another page starts unscrolled");
+    assert_eq!(l.log_scroll, 0.0, "another page starts unscrolled");
     shown(&l, size);
-    let back = l.scroll_max.get();
-    assert!(back > 0 && back < 60, "{back}");
+    let back = l.log_scroll_max.get();
+    assert!(back > 0.0, "{back}");
     l.scroll(0.0, 32.0);
-    assert_eq!(l.page_offset(), 2);
+    assert_eq!(l.log_scroll, 32.0);
     l.scroll(0.0, 10_000.0);
-    assert_eq!(l.page_offset(), back);
+    assert_eq!(l.log_scroll, back);
 }
 
 #[test]
@@ -2030,6 +2047,11 @@ fn mods_lists_turn_pages_by_swipe_and_show_dots_instead_of_buttons() {
             .unwrap();
         (h.x - 40.0, h.y + h.h * 0.5)
     });
+    // A mostly vertical drag cannot accidentally turn the horizontal page.
+    l.drag_from(row);
+    l.scroll(-10.0, -100.0);
+    l.scroll(-100.0, 0.0);
+    assert_eq!(results(&l), [0, 1, 2]);
     // A swipe left on the registry list: the next page once it has moved far enough, and one
     // page a swipe however far it goes.
     l.drag_from(row);
@@ -2561,6 +2583,13 @@ fn a_drag_on_skins_turns_the_figure() {
         ..StubBackend::default()
     }));
     click_button(&mut l, [914, 411], ButtonId::OpenSkins);
+    shown(&l, [914, 411]);
+    let (x, y, w, h) = l.skin_drag_bounds.get().unwrap();
+    let original = l.skin_yaw;
+    l.drag_from((x - 1.0, y + h * 0.5));
+    l.scroll(100.0, 100.0);
+    assert_eq!(l.skin_yaw, original);
+    l.drag_from((x + w * 0.5, y + h * 0.5));
     let (yaw, pitch) = (l.skin_yaw, l.skin_pitch);
     l.scroll(100.0, 1000.0);
     assert!(l.skin_yaw > yaw);
@@ -2758,6 +2787,10 @@ fn language_picker_lists_all_87_languages_and_falls_back_until_loaded() {
     assert!(top_ids.contains(&ButtonId::SelectLanguage(1)));
     assert!(!top_ids.contains(&ButtonId::SelectLanguage(Language::Chinese.index())));
 
+    // Partial rows scroll immediately, with their hit areas clipped to the list.
+    l.scroll(0.0, -10.0);
+    assert!(l.language_fraction > 0.0);
+    assert_hits_fit_without_overlap(&l, size, "language-popup-partial");
     // Scroll to the bottom of the 87-language list and back up; Down never overshoots `scroll_max`.
     l.scroll(0.0, -10_000.0);
     assert!(shown(&l, size).contains(&ButtonId::SelectLanguage(Language::Venetian.index())));
@@ -3012,6 +3045,54 @@ fn offline_entry_keeps_same_layout_when_keyboard_opens() {
 }
 
 #[test]
+fn short_auth_view_keeps_focus_visible_and_scrolls_to_actions() {
+    let mut launcher = MobileLauncher::new(Box::new(StubBackend::default()));
+    launcher.auth_form = Some(AuthForm::Ely);
+    launcher.ely_field = super::ElyField::Otp;
+    with_ui([914, 411], (0.0, 0.0), |ui| {
+        let mut hits = Vec::new();
+        launcher.draw_ely_entry(
+            &mut Canvas::Hit(ui), &mut hits, 100.0, 40.0, 500.0, 76.0, 0,
+        );
+        let otp = hits.iter().find(|hit| hit.id == ButtonId::FocusElyOtp).unwrap();
+        assert_eq!(otp.h, 42.0);
+        assert!(hits.iter().all(|hit| hit.y >= 40.0 && hit.y + hit.h <= 116.0));
+        launcher.scroll(0.0, -500.0);
+        hits.clear();
+        launcher.draw_ely_entry(
+            &mut Canvas::Hit(ui), &mut hits, 100.0, 40.0, 500.0, 76.0, 0,
+        );
+        let confirm = hits.iter().find(|hit| hit.id == ButtonId::ConfirmEly).unwrap();
+        assert_eq!(confirm.h, 42.0);
+        assert!(hits.iter().all(|hit| hit.y >= 40.0 && hit.y + hit.h <= 116.0));
+    });
+}
+
+#[test]
+fn microsoft_skins_can_equip_and_clear_an_owned_cape() {
+    let mut launcher = MobileLauncher::new(Box::new(StubBackend {
+        accounts: vec![Account::Microsoft { name: "Player".into() }],
+        active: Some(0),
+        capes: vec![Cape {
+            id: "migrator".into(),
+            name: "Migrator".into(),
+            url: None,
+            active: false,
+        }],
+        ..StubBackend::default()
+    }));
+    let size = [914, 411];
+    click_button(&mut launcher, size, ButtonId::OpenSkins);
+    click_button(&mut launcher, size, ButtonId::OpenCapes);
+    click_button(&mut launcher, size, ButtonId::UseCape(Some(0)));
+    assert!(matches!(launcher.backend.capes(), CapeState::Ready(capes) if capes[0].active));
+    click_button(&mut launcher, size, ButtonId::UseCape(None));
+    assert!(matches!(launcher.backend.capes(), CapeState::Ready(capes) if !capes[0].active));
+    click_button(&mut launcher, size, ButtonId::CloseCapes);
+    assert!(!launcher.cape_modal_open);
+}
+
+#[test]
 fn signin_progress_starting_and_code_fit_and_copy_code() {
     for size in [[914, 411], [2400, 1080]] {
         let mut starting = MobileLauncher::new(Box::new(StubBackend {
@@ -3123,4 +3204,36 @@ fn pixel_font_toggle_switches_theme_and_draws_pixelated_logo_cleanly() {
     click_button(&mut l, size, ButtonId::ToggleLauncherFont);
     assert!(!crate::ui_theme::pixel_font());
     crate::ui_theme::set_pixel_font(false);
+}
+
+#[test]
+fn settings_drag_moves_partial_rows_and_clamps_each_tab() {
+    let mut l = MobileLauncher::new(Box::new(StubBackend {
+        accounts: vec![Account::Offline { name: "Steve".into() }],
+        active: Some(0),
+        setup: Setup::Ready,
+        ..StubBackend::default()
+    }));
+    let size = [856, 300];
+    click_button(&mut l, size, ButtonId::OpenSettings);
+    for (tab, id) in [
+        (SettingsTab::Launcher, ButtonId::ToggleLauncherFont),
+        (SettingsTab::Game, ButtonId::ToggleGameOption(1)),
+        (SettingsTab::Files, ButtonId::ImportFile(ImportKind::ResourcePack)),
+    ] {
+        click_button(&mut l, size, ButtonId::SelectSettingsTab(tab));
+        let y = |l: &MobileLauncher| with_ui(size, (0.0, 0.0), |ui| {
+            l.layout(&mut Canvas::Hit(ui)).into_iter().find(|h| h.id == id).unwrap().y
+        });
+        let before = y(&l);
+        assert!(l.settings_scroll_max.get() > 10.0);
+        l.scroll(0.0, -10.0);
+        assert!((before - y(&l) - 10.0).abs() < 0.01);
+        l.scroll(0.0, -10_000.0);
+        shown(&l, size);
+        assert_eq!(l.settings_scroll, l.settings_scroll_max.get());
+        assert_hits_fit_without_overlap(&l, size, "settings-clipped-bottom");
+        l.scroll(0.0, 10_000.0);
+        assert_eq!(l.settings_scroll, 0.0);
+    }
 }

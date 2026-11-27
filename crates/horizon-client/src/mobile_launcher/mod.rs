@@ -10,6 +10,7 @@
 //!   (opens an upward bar-width Profile dropdown), and Play/Install CTA.
 
 mod auth;
+mod capes;
 mod home;
 mod install;
 mod mods;
@@ -20,8 +21,9 @@ mod tests;
 mod widgets;
 
 use crate::launcher_backend::{
-    Account, Backend, ELY_SKINS, GameOptions, ImportKind, Language, LanguageDownload, ModSearch,
-    NEEDS_OWNER, PickedSkin, Profile, ProfileState, SKIN_SLOTS, Setup, SignIn, SkinUpload, VANILLA,
+    Account, Backend, CapeState, ELY_SKINS, GameOptions, ImportKind, Language, LanguageDownload,
+    ModInfo, ModSearch, NEEDS_OWNER, PickedSkin, Profile, ProfileState, SKIN_SLOTS, Setup, SignIn,
+    SkinUpload, VANILLA,
     i18n::{self, tr, trf},
 };
 use crate::menu_style;
@@ -195,6 +197,11 @@ enum ButtonId {
     // System health modal
     OpenHealthModal,
     CloseHealthModal,
+    OpenCapes,
+    CloseCapes,
+    RetryCapes,
+    CapePage(bool),
+    UseCape(Option<usize>),
     // Account switcher
     SwitchAccount(usize),
     RemoveAccount(usize),
@@ -213,6 +220,9 @@ enum ButtonId {
     FocusModSearch,
     SubmitModSearch,
     AddRegistryMod(usize),
+    OpenProfileModDetails(usize),
+    OpenRegistryModDetails(usize),
+    CloseModDetails,
     RegistryModsNext,
     // Overlays
     CloseProfilePopup,
@@ -237,6 +247,8 @@ enum ButtonId {
     OpenElySkins,
     // Home's game log
     LogLevel(u8),
+    ToggleLogSearch,
+    FocusLogSearch,
     CopyLog,
     // Settings: the game's arguments, About's links, diagnostics export
     FocusGameArgs,
@@ -273,8 +285,13 @@ pub struct MobileLauncher {
     profile_popup_open: bool,
     language_popup_open: bool,
     language_scroll: usize,
+    language_fraction: f32,
+    language_step: Cell<f32>,
     install_modal_open: bool,
     health_modal_open: bool,
+    cape_modal_open: bool,
+    cape_page: usize,
+    last_capes: CapeState,
     /// Whether the active atlas has the prepared pack's font sheets (Unifont / pixel bitmap).
     pub(super) pack_font_ready: Cell<bool>,
     // Auth & account addition
@@ -282,6 +299,9 @@ pub struct MobileLauncher {
     accounts_before_add: usize,
     show_more_auth: bool,
     auth_form: Option<AuthForm>,
+    auth_scroll: Cell<f32>,
+    auth_scroll_max: Cell<f32>,
+    auth_view: Cell<Option<(AuthForm, ElyField, f32)>>,
     sign_in_provider: SignInProvider,
     offline_name: String,
     offline_error: Option<String>,
@@ -294,12 +314,16 @@ pub struct MobileLauncher {
     code_copied: bool,
     // Paging & dropdown scroll
     profile_scroll: usize,
+    profile_fraction: f32,
+    profile_step: Cell<f32>,
     account_page: usize,
-    /// The page a drag scrolled and how far: Settings' rows scrolled past, or the game log's
-    /// lines back from its end on Home. Another page starts unscrolled.
-    page_scroll: (Route, usize),
-    /// The drag not yet a whole row ([`Self::scroll`]).
-    scroll_carry: f32,
+    /// Settings list offset and its last measured overflow, in dp.
+    log_scroll: f32,
+    log_scroll_max: Cell<f32>,
+    settings_scroll: f32,
+    settings_scroll_max: Cell<f32>,
+    skin_drag_bounds: Cell<Option<(f32, f32, f32, f32)>>,
+    skin_drag: bool,
     /// How far the list a drag scrolls can go, from the last layout.
     scroll_max: Cell<usize>,
     /// How far Mods' profile tabs are scrolled sideways (UI px), and the tab last scrolled into
@@ -316,6 +340,7 @@ pub struct MobileLauncher {
     /// The paged list a drag began on (0: profile mods, 1: registry mods, 2: accounts) and how
     /// far it has moved sideways; None once it turned the page, so a swipe turns one.
     swipe: Option<(usize, Option<f32>)>,
+    swipe_horizontal: Option<bool>,
     /// Each paged list's page dots panning: from where, to which page, since when (0: profile
     /// mods, 1: registry mods, 2: accounts).
     dots: Cell<[(f32, usize, Instant); 3]>,
@@ -342,6 +367,7 @@ pub struct MobileLauncher {
     mods_list_page: usize,
     mod_search_query: String,
     mod_search_focused: bool,
+    mod_details: Option<ModInfo>,
     mod_registry_page: usize,
     mods_error: Option<String>,
     // Modals: the profile to delete, its id and name.
@@ -373,6 +399,9 @@ pub struct MobileLauncher {
     log_level: u8,
     /// The last tap copied the game log.
     log_copied: bool,
+    log_search_open: bool,
+    log_search_focused: bool,
+    log_query: String,
     /// The game's arguments are being typed on Settings: what so far, and why the last was
     /// turned down.
     game_args_focused: bool,
@@ -425,13 +454,21 @@ impl MobileLauncher {
             profile_popup_open: false,
             language_popup_open: false,
             language_scroll: 0,
+            language_fraction: 0.0,
+            language_step: Cell::new(36.0),
             install_modal_open: false,
             health_modal_open: false,
+            cape_modal_open: false,
+            cape_page: 0,
+            last_capes: CapeState::Idle,
             pack_font_ready: Cell::new(false),
             adding_account: false,
             accounts_before_add: 0,
             show_more_auth: false,
             auth_form: None,
+            auth_scroll: Cell::new(0.0),
+            auth_scroll_max: Cell::new(0.0),
+            auth_view: Cell::new(None),
             sign_in_provider: SignInProvider::Microsoft,
             offline_name: String::new(),
             offline_error: None,
@@ -443,9 +480,15 @@ impl MobileLauncher {
             status_note: None,
             code_copied: false,
             profile_scroll: 0,
+            profile_fraction: 0.0,
+            profile_step: Cell::new(34.0),
             account_page: 0,
-            page_scroll: (Route::Home, 0),
-            scroll_carry: 0.0,
+            log_scroll: 0.0,
+            log_scroll_max: Cell::new(0.0),
+            settings_scroll: 0.0,
+            settings_scroll_max: Cell::new(0.0),
+            skin_drag_bounds: Cell::new(None),
+            skin_drag: true,
             scroll_max: Cell::new(0),
             tab_scroll: Cell::new(0.0),
             tab_revealed: Cell::new(None),
@@ -454,6 +497,7 @@ impl MobileLauncher {
             account_list_top: Cell::new(None),
             account_pages: Cell::new(1),
             swipe: None,
+            swipe_horizontal: None,
             dots: Cell::new([(0.0, 0, motion::long_ago()); 3]),
             motion: motion::Motion::new(animations),
             safe: SafeInsets::default(),
@@ -472,6 +516,7 @@ impl MobileLauncher {
             mods_list_page: 0,
             mod_search_query: String::new(),
             mod_search_focused: false,
+            mod_details: None,
             mod_registry_page: 0,
             mods_error: None,
             confirm_remove_profile: None,
@@ -489,6 +534,9 @@ impl MobileLauncher {
             skin_uploading: false,
             log_level: 0,
             log_copied: false,
+            log_search_open: false,
+            log_search_focused: false,
+            log_query: String::new(),
             game_args_focused: false,
             game_args_draft: String::new(),
             game_args_error: None,
@@ -587,11 +635,19 @@ impl MobileLauncher {
             && !self.skin_slim_edited
             && self.skin_pick.is_none()
             && let Some(account) = self.backend.account()
-            && let Some(slot) = &self.backend.skin_slots(&account)[self.skin_slot.min(SKIN_SLOTS - 1)]
+            && let Some(slot) =
+                &self.backend.skin_slots(&account)[self.skin_slot.min(SKIN_SLOTS - 1)]
             && self.skin_slim != slot.slim
         {
             self.skin_slim = slot.slim;
             changed = true;
+        }
+        if self.route == Route::Skins {
+            let capes = self.backend.capes();
+            if self.last_capes != capes {
+                self.last_capes = capes;
+                changed = true;
+            }
         }
         changed
     }
@@ -606,6 +662,7 @@ impl MobileLauncher {
                 SignIn::Starting | SignIn::Code { .. }
             )
             || self.skin_uploading
+            || (self.route == Route::Skins && matches!(self.backend.capes(), CapeState::Loading))
             || self.diagnostics_exporting
             || self.file_busy
             || matches!(
@@ -700,10 +757,25 @@ impl MobileLauncher {
     /// earlier rows): it scrolls the profile dropdown while that is open, else Mods' profile
     /// tabs sideways, Settings' rows or Home's game log.
     pub fn scroll(&mut self, delta_x: f32, delta_y: f32) {
-        let row = match (self.profile_popup_open, self.route) {
+        if self.auth_form.is_some()
+            && self.route != Route::Settings
+            && self.is_onboarding(&self.backend.accounts())
+            && !matches!(
+                self.backend.sign_in(),
+                SignIn::Starting | SignIn::Code { .. } | SignIn::Failed(_)
+            )
+        {
+            let max = self.auth_scroll_max.get();
+            self.auth_scroll
+                .set((self.auth_scroll.get() - delta_y).clamp(0.0, max));
+            return;
+        }
+        match (self.profile_popup_open, self.route) {
             _ if self.confirm_free_space
                 || self.confirm_remove_profile.is_some()
                 || self.health_modal_open
+                || self.cape_modal_open
+                || self.mod_details.is_some()
                 || (self.install_modal_open
                     && matches!(
                         self.backend.setup(),
@@ -712,15 +784,37 @@ impl MobileLauncher {
             {
                 return;
             }
-            _ if self.language_popup_open => 36.0,
-            (true, _) => 34.0,
+            _ if self.language_popup_open => {
+                let at = (self.language_scroll as f32 + self.language_fraction
+                    - delta_y / self.language_step.get())
+                .clamp(0.0, self.scroll_max.get() as f32);
+                self.language_scroll = at.floor() as usize;
+                self.language_fraction = at.fract();
+                return;
+            }
+            (true, _) => {
+                let at = (self.profile_scroll as f32 + self.profile_fraction
+                    - delta_y / self.profile_step.get())
+                .clamp(0.0, self.scroll_max.get() as f32);
+                self.profile_scroll = at.floor() as usize;
+                self.profile_fraction = at.fract();
+                return;
+            }
             (false, Route::Skins) => {
                 // The figure turns as far as the finger moves sideways, and tilts a little.
-                self.skin_yaw += delta_x * 0.012;
-                self.skin_pitch = (self.skin_pitch + delta_y * 0.006).clamp(0.0, 0.6);
+                if self.skin_drag {
+                    self.skin_yaw += delta_x * 0.012;
+                    self.skin_pitch = (self.skin_pitch + delta_y * 0.006).clamp(0.0, 0.6);
+                }
                 return;
             }
             (false, Route::Mods) => {
+                if !*self
+                    .swipe_horizontal
+                    .get_or_insert(delta_x.abs() >= delta_y.abs())
+                {
+                    return;
+                }
                 match self.swipe {
                     // Begun on a list: far enough sideways, it shows that list's next page (the
                     // finger moved left) or the one before.
@@ -754,6 +848,12 @@ impl MobileLauncher {
                 return;
             }
             (false, Route::AccountSwitcher) => {
+                if !*self
+                    .swipe_horizontal
+                    .get_or_insert(delta_x.abs() >= delta_y.abs())
+                {
+                    return;
+                }
                 if let Some((2, Some(moved))) = self.swipe {
                     let moved = moved + delta_x;
                     if moved.abs() < SWIPE {
@@ -771,32 +871,30 @@ impl MobileLauncher {
                 }
                 return;
             }
-            (false, Route::Home) => 16.0,
-            (false, Route::Settings) => 50.0,
+            (false, Route::Home) => {
+                self.log_scroll = (self.log_scroll.min(self.log_scroll_max.get()) + delta_y)
+                    .clamp(0.0, self.log_scroll_max.get());
+                return;
+            }
+            (false, Route::Settings) => {
+                self.settings_scroll = (self.settings_scroll.min(self.settings_scroll_max.get())
+                    - delta_y)
+                    .clamp(0.0, self.settings_scroll_max.get());
+                return;
+            }
         };
-        self.scroll_carry += delta_y;
-        let rows = (self.scroll_carry / row).trunc();
-        self.scroll_carry -= rows * row;
-        let max = self.scroll_max.get() as f32;
-        if self.language_popup_open {
-            self.language_scroll = (self.language_scroll as f32 - rows).clamp(0.0, max) as usize;
-        } else if self.profile_popup_open {
-            self.profile_scroll = (self.profile_scroll as f32 - rows).clamp(0.0, max) as usize;
-        } else {
-            // The game log counts back from its end: a drag down shows earlier lines there too.
-            let rows = if self.route == Route::Home {
-                rows
-            } else {
-                -rows
-            };
-            let at = (self.page_offset() as f32 + rows).clamp(0.0, max);
-            self.page_scroll = (self.route, at as usize);
-        }
     }
 
     /// A drag began at `at` (dp). On Mods and Accounts, one begun on a paged list turns its
     /// pages ([`Self::scroll`]); above Mods' lists it scrolls the profile tabs.
     pub fn drag_from(&mut self, at: (f32, f32)) {
+        self.swipe_horizontal = None;
+        if self.route == Route::Skins {
+            self.skin_drag = self
+                .skin_drag_bounds
+                .get()
+                .is_some_and(|(x, y, w, h)| at.0 >= x && at.0 < x + w && at.1 >= y && at.1 < y + h);
+        }
         self.swipe = match self.route {
             Route::Mods => self
                 .mod_lists
@@ -825,19 +923,6 @@ impl MobileLauncher {
         }
     }
 
-    /// How far a drag scrolled this page ([`Self::page_scroll`]).
-    fn page_offset(&self) -> usize {
-        if self.page_scroll.0 == self.route {
-            self.page_scroll.1
-        } else {
-            0
-        }
-    }
-
-    pub fn backend(&self) -> &dyn Backend {
-        &*self.backend
-    }
-
     /// The screen's safe area, as the platform reports it.
     pub fn set_safe_insets(&mut self, insets: SafeInsets) {
         self.safe = insets;
@@ -845,6 +930,10 @@ impl MobileLauncher {
 
     fn is_onboarding(&self, accounts: &[Account]) -> bool {
         accounts.is_empty() || (self.adding_account && accounts.len() <= self.accounts_before_add)
+    }
+
+    pub fn backend(&self) -> &dyn Backend {
+        self.backend.as_ref()
     }
 
     fn clear_ely_secrets(&mut self) {
@@ -872,6 +961,7 @@ impl MobileLauncher {
             };
         }
         match self.route {
+            Route::Home if self.log_search_focused => Some(&mut self.log_query),
             Route::Mods if self.mod_search_focused => Some(&mut self.mod_search_query),
             Route::Settings if self.game_args_focused => Some(&mut self.game_args_draft),
             _ => None,
@@ -909,6 +999,9 @@ impl MobileLauncher {
     }
 
     pub fn typed(&mut self, text: &str) {
+        if self.log_search_focused {
+            self.log_scroll = 0.0;
+        }
         for ch in text.chars() {
             if ch == '\r' || ch == '\n' {
                 self.submit_active_form();
@@ -950,6 +1043,9 @@ impl MobileLauncher {
     }
 
     pub fn backspace(&mut self) {
+        if self.log_search_focused {
+            self.log_scroll = 0.0;
+        }
         if let Some(buf) = self.active_text_mut() {
             buf.pop();
         }
@@ -972,6 +1068,7 @@ impl MobileLauncher {
             return;
         }
         match self.route {
+            Route::Home if self.log_search_focused => self.log_search_focused = false,
             Route::Mods if self.mod_search_focused => {
                 self.handle_button(ButtonId::SubmitModSearch);
             }
@@ -1095,11 +1192,24 @@ impl MobileLauncher {
         }
         if !matches!(
             id,
+            ButtonId::OpenCapes
+                | ButtonId::RetryCapes
+                | ButtonId::CapePage(_)
+                | ButtonId::UseCape(_)
+        ) {
+            self.cape_modal_open = false;
+        }
+        self.mod_details = None;
+        if !matches!(
+            id,
             ButtonId::InstallSelected | ButtonId::ViewInstallScreen | ButtonId::RetrySetup
         ) {
             self.install_modal_open = false;
         }
         self.log_copied = false;
+        if !matches!(id, ButtonId::ToggleLogSearch | ButtonId::FocusLogSearch) {
+            self.log_search_focused = false;
+        }
 
         match id {
             ButtonId::GoHome | ButtonId::SettingsBack => {
@@ -1113,6 +1223,7 @@ impl MobileLauncher {
                 self.language_popup_open = !self.language_popup_open;
                 if self.language_popup_open {
                     self.language_scroll = self.backend.language().index().saturating_sub(2);
+                    self.language_fraction = 0.0;
                 }
             }
             ButtonId::CloseLanguagePicker => {
@@ -1129,10 +1240,12 @@ impl MobileLauncher {
             ButtonId::LanguageScrollUp => {
                 let max_scroll = self.scroll_max.get();
                 self.language_scroll = self.language_scroll.min(max_scroll).saturating_sub(4);
+                self.language_fraction = 0.0;
             }
             ButtonId::LanguageScrollDown => {
                 let max_scroll = self.scroll_max.get();
                 self.language_scroll = (self.language_scroll + 4).min(max_scroll);
+                self.language_fraction = 0.0;
             }
             ButtonId::ToggleProfilePicker => {
                 self.confirm_remove_profile = None;
@@ -1142,6 +1255,7 @@ impl MobileLauncher {
                 if self.profile_popup_open {
                     let (_, _, sel_idx) = self.selected_profile_snapshot();
                     self.profile_scroll = sel_idx.saturating_sub(2);
+                    self.profile_fraction = 0.0;
                 }
             }
             ButtonId::CloseProfilePopup => {
@@ -1191,6 +1305,37 @@ impl MobileLauncher {
             ButtonId::CloseHealthModal => {
                 self.health_modal_open = false;
             }
+            ButtonId::OpenCapes => {
+                if matches!(self.backend.account(), Some(Account::Microsoft { .. })) {
+                    self.cape_modal_open = true;
+                    self.cape_page = 0;
+                    if matches!(self.backend.capes(), CapeState::Idle) {
+                        self.backend.load_capes();
+                    }
+                }
+            }
+            ButtonId::CloseCapes => self.cape_modal_open = false,
+            ButtonId::RetryCapes => self.backend.load_capes(),
+            ButtonId::CapePage(next) => {
+                self.cape_page = if next {
+                    self.cape_page.saturating_add(1)
+                } else {
+                    self.cape_page.saturating_sub(1)
+                };
+            }
+            ButtonId::UseCape(index) => {
+                if let CapeState::Ready(capes) = self.backend.capes() {
+                    match index {
+                        Some(index) => {
+                            if let Some(cape) = capes.get(index).filter(|cape| !cape.active) {
+                                self.backend.use_cape(Some(cape.id.clone()));
+                            }
+                        }
+                        None if capes.iter().any(|cape| cape.active) => self.backend.use_cape(None),
+                        None => {}
+                    }
+                }
+            }
             ButtonId::OpenMods => {
                 self.profile_popup_open = false;
                 self.confirm_remove_profile = None;
@@ -1212,6 +1357,11 @@ impl MobileLauncher {
                 self.mod_search_focused = false;
                 if self.route != Route::Skins {
                     self.sync_skin_account();
+                    if matches!(self.backend.account(), Some(Account::Microsoft { .. }))
+                        && matches!(self.backend.capes(), CapeState::Idle)
+                    {
+                        self.backend.load_capes();
+                    }
                 }
                 self.route = Route::Skins;
             }
@@ -1244,6 +1394,8 @@ impl MobileLauncher {
                 self.backend.sign_in_microsoft();
             }
             ButtonId::OpenOfflineEntry => {
+                self.auth_view.set(None);
+                self.auth_scroll.set(0.0);
                 self.drop_stale_sign_in();
                 self.ely_error = None;
                 self.clear_ely_secrets();
@@ -1258,6 +1410,8 @@ impl MobileLauncher {
                 self.show_more_auth = !self.show_more_auth;
             }
             ButtonId::OpenElyEntry => {
+                self.auth_view.set(None);
+                self.auth_scroll.set(0.0);
                 self.drop_stale_sign_in();
                 self.offline_error = None;
                 self.ely_error = (!self.backend.game_allowed()).then(|| tr(NEEDS_OWNER).to_owned());
@@ -1349,10 +1503,12 @@ impl MobileLauncher {
             }
             ButtonId::ProfileScrollUp => {
                 self.profile_scroll = self.profile_scroll.saturating_sub(1);
+                self.profile_fraction = 0.0;
             }
             ButtonId::ProfileScrollDown => {
                 let max_idx = self.backend.profiles().len().saturating_sub(1);
                 self.profile_scroll = (self.profile_scroll + 1).min(max_idx);
+                self.profile_fraction = 0.0;
             }
             ButtonId::InstallSelected => {
                 self.profile_popup_open = false;
@@ -1389,7 +1545,10 @@ impl MobileLauncher {
             }
             ButtonId::CancelSetup => {
                 self.backend.cancel_setup();
-                self.install_modal_open = false;
+                self.install_modal_open = matches!(
+                    self.backend.setup(),
+                    Setup::Running(_) | Setup::Failed { .. }
+                );
             }
             ButtonId::SwitchAccount(idx) => {
                 if let Err(err) = self.backend.switch_account(idx) {
@@ -1463,6 +1622,18 @@ impl MobileLauncher {
                     self.mods_error = Some(err);
                 }
             }
+            ButtonId::OpenProfileModDetails(idx) => {
+                let pid = self.effective_mods_profile_id(&self.backend.profiles());
+                self.mod_details = self.backend.mods(&pid).get(idx).map(|m| m.info.clone());
+                self.mod_search_focused = false;
+            }
+            ButtonId::OpenRegistryModDetails(idx) => {
+                if let ModSearch::Done(mods) = self.backend.mod_search() {
+                    self.mod_details = mods.get(idx).cloned();
+                }
+                self.mod_search_focused = false;
+            }
+            ButtonId::CloseModDetails => {}
             ButtonId::RemoveProfileMod(idx) => {
                 let profiles = self.backend.profiles();
                 let pid = self.effective_mods_profile_id(&profiles);
@@ -1621,7 +1792,19 @@ impl MobileLauncher {
                 }
             }
             ButtonId::OpenElySkins => return Some(Action::OpenUrl(ELY_SKINS.into())),
-            ButtonId::LogLevel(level) => self.log_level = level,
+            ButtonId::LogLevel(level) => {
+                self.log_level = level;
+                self.log_scroll = 0.0;
+            }
+            ButtonId::ToggleLogSearch => {
+                self.log_scroll = 0.0;
+                self.log_search_open = !self.log_search_open;
+                self.log_search_focused = self.log_search_open;
+                if !self.log_search_open {
+                    self.log_query.clear();
+                }
+            }
+            ButtonId::FocusLogSearch => self.log_search_focused = true,
             ButtonId::FocusGameArgs => {
                 if !self.game_args_focused {
                     self.game_args_draft = self.backend.game_args();
@@ -1640,10 +1823,9 @@ impl MobileLauncher {
             }
             ButtonId::CopyLog => {
                 let lines = self.backend.game_log(&self.backend.selected_profile());
-                let shown: Vec<&str> = lines
-                    .iter()
-                    .zip(widgets::log_levels(&lines))
-                    .filter(|(_, level)| *level >= self.log_level)
+                let shown: Vec<&str> = self
+                    .filtered_game_log(&lines)
+                    .into_iter()
                     .map(|(line, _)| line.as_str())
                     .collect();
                 self.log_copied = true;
@@ -1651,7 +1833,7 @@ impl MobileLauncher {
             }
             ButtonId::SelectSettingsTab(tab) => {
                 self.settings_tab = tab;
-                self.page_scroll = (Route::Settings, 0);
+                self.settings_scroll = 0.0;
                 self.game_args_focused = false;
                 self.game_options_error = None;
             }
@@ -1676,14 +1858,18 @@ impl MobileLauncher {
                 }
             }
             ButtonId::CycleExportWorld => {
-                let worlds = self.backend.profile_worlds(&self.backend.selected_profile());
+                let worlds = self
+                    .backend
+                    .profile_worlds(&self.backend.selected_profile());
                 if !worlds.is_empty() {
                     self.export_world_idx = (self.export_world_idx + 1) % worlds.len();
                 }
             }
             ButtonId::ExportWorld => {
                 if !self.file_busy {
-                    let worlds = self.backend.profile_worlds(&self.backend.selected_profile());
+                    let worlds = self
+                        .backend
+                        .profile_worlds(&self.backend.selected_profile());
                     if let Some(world) = worlds.get(self.export_world_idx % worlds.len().max(1)) {
                         self.file_busy = true;
                         self.file_status = None;
@@ -1883,6 +2069,7 @@ impl MobileLauncher {
         let typing = kb_h
             && !self.profile_popup_open
             && (self.profile_rename.is_some()
+                || self.route == Route::Home && self.log_search_focused
                 || self.route == Route::Mods && self.mod_search_focused
                 || self.route == Route::Settings && self.game_args_focused);
         let bottom_h = if typing {
@@ -1906,7 +2093,9 @@ impl MobileLauncher {
             || self.confirm_remove_profile.is_some()
             || self.language_popup_open
             || install_active
-            || self.health_modal_open;
+            || self.health_modal_open
+            || self.cape_modal_open
+            || self.mod_details.is_some();
 
         // Profile pop-up (0.20 s in, 0.13 s out) and Accounts (0.33 s) openness: shared by the
         // dock's rotating chevrons and the profile pop-up itself.
@@ -2036,7 +2225,7 @@ impl MobileLauncher {
         let (pop_y, pop_h) = (y0, y1 - y0);
         let (dialog_cx, dialog_cy) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
         if popup {
-            let target_pop_w = if install_active || self.health_modal_open {
+            let target_pop_w = if install_active || self.health_modal_open || self.cape_modal_open {
                 500.0
             } else {
                 460.0
@@ -2079,6 +2268,12 @@ impl MobileLauncher {
                 self.draw_remove_confirm(
                     ui, &mut hits, pop_x, pop_y, pop_w, pop_h, name, worlds, col_danger,
                 );
+            } else if self.cape_modal_open {
+                *self.last_dialog.borrow_mut() = None;
+                self.draw_cape_picker(ui, &mut hits, pop_x, pop_y, pop_w, pop_h);
+            } else if let Some(info) = &self.mod_details {
+                *self.last_dialog.borrow_mut() = None;
+                self.draw_mod_details(ui, &mut hits, x1 - pop_w - pad, pop_y, pop_w, pop_h, info);
             } else if self.health_modal_open {
                 *self.last_dialog.borrow_mut() = Some(ClosedDialog::Health);
                 self.draw_health_modal(
@@ -2206,9 +2401,8 @@ impl MobileLauncher {
                 let pop_w = main_w.min(target_pop_w).min(safe_w - 24.0);
                 let pop_x = x0 + ((safe_w - pop_w) * 0.5).round();
                 match closed {
-                    ClosedDialog::FreeSpace { bytes } => self.draw_free_space_confirm(
-                        ui, &mut inert, pop_x, pop_y, pop_w, pop_h, bytes,
-                    ),
+                    ClosedDialog::FreeSpace { bytes } => self
+                        .draw_free_space_confirm(ui, &mut inert, pop_x, pop_y, pop_w, pop_h, bytes),
                     ClosedDialog::Language => self.draw_language_popup(
                         ui,
                         &mut inert,
@@ -2457,25 +2651,39 @@ impl MobileLauncher {
         });
 
         // Right-side compact status pill chip.
-        let (chip_label, dot_col, chip_clickable) = match setup {
-            Setup::Running(prog) => {
-                let pct = (stage_fraction(prog) * 100.0).round() as u32;
-                (
-                    trf(
-                        "{stage} {pct}%",
-                        &[("stage", stage_name(prog.stage)), ("pct", &pct.to_string())],
-                    ),
-                    palette::accent_star(),
+        let (chip_label, dot_col, chip_clickable) =
+            match setup {
+                Setup::Running(prog) => {
+                    let pct = (stage_fraction(prog) * 100.0).round() as u32;
+                    (
+                        trf(
+                            "{stage} {pct}%",
+                            &[("stage", stage_name(prog.stage)), ("pct", &pct.to_string())],
+                        ),
+                        palette::accent_star(),
+                        true,
+                    )
+                }
+                Setup::Failed { error, .. } => (
+                    if error.starts_with("Setup cancelled.")
+                        || error.starts_with("Download cancelled.")
+                    {
+                        tr("Install stopped")
+                    } else {
+                        tr("Setup failed")
+                    }
+                    .to_owned(),
+                    col_danger,
                     true,
-                )
-            }
-            Setup::Failed { .. } => (tr("Setup failed").to_owned(), col_danger, true),
-            Setup::Ready => ("MC 26.3".to_owned(), col_success, false),
-            Setup::Needed => ("MC 26.3".to_owned(), palette::muted(), false),
-        };
+                ),
+                Setup::Ready => ("MC 26.3".to_owned(), col_success, false),
+                Setup::Needed => ("MC 26.3".to_owned(), palette::muted(), false),
+            };
         let chip_h = (top_h - 16.0).clamp(22.0, 26.0);
         let chip_y = y0 + ((top_h - chip_h) * 0.5).round();
-        let chip_text_w = ui.ro().measure(Face::Medium, ui_theme::small(), &chip_label);
+        let chip_text_w = ui
+            .ro()
+            .measure(Face::Medium, ui_theme::small(), &chip_label);
         let chip_w = (10.0 + 6.0 + 6.0 + chip_text_w + 10.0).ceil();
         let chip_x = right - chip_w;
         let chip_hit = HitRect {
