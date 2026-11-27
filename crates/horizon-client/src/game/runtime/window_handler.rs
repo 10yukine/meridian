@@ -399,6 +399,15 @@ impl Game<'_> {
             event_loop.exit();
             return;
         }
+        if self.renderer.as_ref().is_some_and(|r| r.detached)
+            && !self.options.offscreen
+            && !self.options.headless
+        {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(100),
+            ));
+            return;
+        }
         if let Some(w) = &self.window {
             if self.options.offscreen {
                 // Offscreen frames don't wait for the window to be drawn: an
@@ -431,18 +440,38 @@ impl Game<'_> {
             Instant::now(),
         ));
     }
+
+    /// Queues one background save per focus-loss / suspend cycle without blocking the UI thread.
+    pub(in super::super) fn save_for_background(&mut self) {
+        if self.saved_for_background {
+            return;
+        }
+        self.saved_for_background = true;
+        if let Some(server) = &self.integrated {
+            server.post(|game| {
+                if let Err(error) = game.save_game() {
+                    log::error!("Horizon: saving the world before the background failed: {error}");
+                }
+            });
+        }
+    }
 }
 
 impl ApplicationHandler for Game<'_> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
+        if let Some(window) = &self.window {
             // Back on screen after `suspended` (Android): a new surface for the same window.
+            let size = window.inner_size();
             if let Some(renderer) = &mut self.renderer
-                && let Err(error) = renderer.recreate_surface()
+                && let Err(error) = renderer.resume(size.width, size.height)
             {
                 log::error!("Horizon: the window's surface did not come back: {error}");
             }
-            self.audio.resume();
+            self.saved_for_background = false;
+            self.audio.resume_output();
+            if self.screen != Screen::Paused {
+                self.audio.resume();
+            }
             return;
         }
         debug_keys::warm_debug_cpu();
@@ -507,26 +536,22 @@ impl ApplicationHandler for Game<'_> {
     /// (on the server thread, so Android isn't kept waiting). Desktop platforms never call it.
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
         #[cfg(any(target_os = "android", target_os = "ios"))]
-        self.touch_gyro_stop();
+        {
+            self.pad.touch.clear();
+            self.touch_gyro_stop();
+        }
         if self.screen == Screen::Playing && self.player.is_some() && !self.options.no_pause {
             self.pause_focus = None;
             self.set_screen(Screen::Paused);
         }
         if let Some(renderer) = &mut self.renderer {
-            renderer.drop_surface();
+            renderer.suspend();
         }
-        // ponytail: the audio stream keeps running silently in the background; stop the
-        // stream itself if battery use while away matters.
         self.audio.pause();
         self.audio
             .stop_sounds(None, Some(horizon_client_render::sound_engine::MUSIC));
-        if let Some(server) = &self.integrated {
-            server.post(|game| {
-                if let Err(error) = game.save_game() {
-                    log::error!("Horizon: saving the world before the background failed: {error}");
-                }
-            });
-        }
+        self.audio.suspend_output();
+        self.save_for_background();
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {

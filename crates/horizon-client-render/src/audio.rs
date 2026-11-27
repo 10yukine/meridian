@@ -1985,6 +1985,24 @@ impl Audio {
     pub fn resume(&mut self) {
         self.engine.resume(&mut self.backend);
     }
+    /// Pauses the OS audio output stream while the app is backgrounded or loses focus.
+    pub fn suspend_output(&self) {
+        #[cfg(feature = "audio")]
+        if let Some(stream) = &self._stream
+            && let Err(error) = stream.pause()
+        {
+            log::warn!("Horizon audio: could not suspend output stream: {error}");
+        }
+    }
+    /// Resumes the OS audio output stream when returning to the foreground.
+    pub fn resume_output(&self) {
+        #[cfg(feature = "audio")]
+        if let Some(stream) = &self._stream
+            && let Err(error) = stream.play()
+        {
+            log::warn!("Horizon audio: could not resume output stream: {error}");
+        }
+    }
     /// `SoundManager.stop()`: every sound.
     pub fn stop_all(&mut self) {
         self.engine.stop_all(&mut self.backend);

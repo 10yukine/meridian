@@ -849,10 +849,11 @@ impl Host {
 
 impl ApplicationHandler for Host {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
+        if let Some(window) = &self.window {
             // Back on screen after `suspended`: a new surface for the same window.
+            let size = window.inner_size();
             if let Some(renderer) = &mut self.renderer
-                && let Err(error) = renderer.recreate_surface()
+                && let Err(error) = renderer.resume(size.width, size.height)
             {
                 eprintln!("Meridian: the launcher's surface did not come back: {error}");
             }
@@ -893,7 +894,7 @@ impl ApplicationHandler for Host {
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
         if let Some(renderer) = &mut self.renderer {
-            renderer.drop_surface();
+            renderer.suspend();
         }
     }
 

@@ -76,7 +76,14 @@ pub(super) struct Loading {
     pub(super) ui_at: Option<Instant>,
     pub(super) title_drawn: bool,
     pub(super) menu: startup_menu::StartupMenu,
+    pub(super) last_frame: Option<Instant>,
     pub(super) error: Option<Box<dyn std::error::Error>>,
+}
+const LOADING_FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
+
+fn loading_frame_due(last: Option<Instant>, now: Instant) -> Option<Instant> {
+    last.map(|prev| prev + LOADING_FRAME_INTERVAL)
+        .filter(|due| *due > now)
 }
 /// How long the handoff waits for the first title frame before building the
 /// world renderer anyway (a hidden window may never be asked to redraw).
@@ -89,7 +96,7 @@ impl Loading {
     /// new one).
     pub(super) fn suspended(&mut self) {
         if let Some(renderer) = &mut self.renderer {
-            renderer.drop_surface();
+            renderer.suspend();
         }
     }
     pub(super) fn ready_for_handoff(&self) -> bool {
@@ -110,10 +117,11 @@ impl Loading {
                 || self.ui_at.is_none_or(|at| at.elapsed() >= TITLE_FRAME_WAIT))
     }
     pub(super) fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
+        if let Some(window) = &self.window {
             // Back on screen after `suspended` (Android): a new surface for the same window.
+            let size = window.inner_size();
             if let Some(renderer) = &mut self.renderer
-                && let Err(error) = renderer.recreate_surface()
+                && let Err(error) = renderer.resume(size.width, size.height)
             {
                 log::error!("Horizon: the window's surface did not come back: {error}");
             }
@@ -294,8 +302,28 @@ impl Loading {
             return;
         }
         self.poll_menu_realms(event_loop);
+        let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
+        if self.renderer.as_ref().is_some_and(|r| r.detached) && !offscreen {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(100),
+            ));
+            return;
+        }
+        if cfg!(target_os = "android") && !offscreen {
+            let now = Instant::now();
+            if let Some(due) = loading_frame_due(self.last_frame, now) {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(due));
+                return;
+            }
+            self.last_frame = Some(now);
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+            event_loop.set_control_flow(ControlFlow::WaitUntil(now + LOADING_FRAME_INTERVAL));
+            return;
+        }
         if let Some(w) = &self.window {
-            if self.options.as_ref().is_some_and(|o| o.offscreen) {
+            if offscreen {
                 self.draw();
             } else {
                 w.request_redraw();
@@ -605,4 +633,23 @@ pub(super) fn unclean_start_recovery(settings: &mut Settings) -> bool {
         settings.file.fullscreen_resolution = None;
     }
     unclean
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loading_frame_due_paces_to_60fps() {
+        let t0 = Instant::now();
+        assert_eq!(loading_frame_due(None, t0), None);
+        assert_eq!(
+            loading_frame_due(Some(t0), t0 + Duration::from_millis(5)),
+            Some(t0 + LOADING_FRAME_INTERVAL)
+        );
+        assert_eq!(
+            loading_frame_due(Some(t0), t0 + LOADING_FRAME_INTERVAL),
+            None
+        );
+    }
 }

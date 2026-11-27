@@ -292,6 +292,7 @@ pub(super) fn run_loading(
         ui_at: None,
         title_drawn: false,
         menu,
+        last_frame: None,
         error: None,
     };
     let mut app = App::Loading(Box::new(loading));

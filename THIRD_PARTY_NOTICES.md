@@ -509,6 +509,15 @@ preview, and save/cancel model in Starling's
 `crates/horizon-client-render/src/android_controls/editor.rs` at
 [5432370d5736](https://github.com/starling-client/starling/tree/5432370d573642041585c69b40fb045b27133488).
 
+`crates/horizon-client-render/src/gfx.rs` (`waits_for_window`, `suspend`/`resume`),
+`crates/horizon-client-render/src/audio.rs` (`suspend_output`/`resume_output`),
+`crates/horizon-client-render/src/gfx/surface_setup.rs` (`first_present_mode`), and the
+background/focus-loss lifecycle handling in `crates/horizon-client/src/game.rs` and
+`crates/horizon-client/src/game/runtime/{window_handler,loading_screen}.rs` adapt Android
+lifecycle and surface/audio suspension fixes from Starling `v0.9.0` (MIT, commits
+`cbd3d03bf5`, `03857eb52c`, `781c052f47`, `ff17a30b8d`) and Vasysik's Horizon Android
+(`f5cf0231bc`, MIT, for `first_present_mode` and `loading_frame_due`).
+
 ## PCG3D hash
 
 `hash3` in `crates/horizon-client-render/src/hdr.wgsl`, the noise HDR10 output's dither is made from, is the

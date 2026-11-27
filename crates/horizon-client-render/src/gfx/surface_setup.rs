@@ -21,6 +21,21 @@ pub(super) const MEMORY_HINTS: wgpu::MemoryHints = wgpu::MemoryHints::Manual {
     suballocated_device_memory_block_size: 4 << 20..16 << 20,
 };
 
+/// First swapchain present mode for a newly configured surface.
+///
+/// Android starts in `Fifo` because requesting `Mailbox` before VSync settings apply can stall
+/// Mali drivers for several seconds on the initial present (adapted from Starling `03857eb52c` /
+/// Vasysik `horizon-android` `f5cf0231bc`, MIT).
+pub(super) fn first_present_mode(modes: &[wgpu::PresentMode]) -> wgpu::PresentMode {
+    if cfg!(target_os = "android") {
+        wgpu::PresentMode::Fifo
+    } else if modes.contains(&wgpu::PresentMode::Mailbox) {
+        wgpu::PresentMode::Mailbox
+    } else {
+        wgpu::PresentMode::Fifo
+    }
+}
+
 /// Sets the window surface up on `device`: the swapchain format (`surface_format`), the
 /// copies screenshots and frame generation make, and Mailbox when the surface offers it
 /// (`keep_mode`, a replaced renderer's mode, first). `caps` are the surface's capabilities
@@ -58,13 +73,7 @@ pub(super) fn set_up_surface(
     }
     config.present_mode = keep_mode
         .filter(|mode| caps.present_modes.contains(mode))
-        .unwrap_or_else(|| {
-            if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
-                wgpu::PresentMode::Mailbox
-            } else {
-                wgpu::PresentMode::Fifo
-            }
-        });
+        .unwrap_or_else(|| first_present_mode(&caps.present_modes));
     if log_step {
         startup_step(format_args!(
             "device ready; configuring the surface ({}x{} {:?}, {:?})",
@@ -303,5 +312,20 @@ mod tests {
         let llvmpipe = [a(DiscreteGpu, true, true), a(Cpu, true, false)];
         assert_eq!(pick_adapter(&llvmpipe, false), None);
         assert_eq!(pick_adapter(&llvmpipe, true), Some(1));
+    }
+
+    #[test]
+    fn first_present_mode_selects_expected_default() {
+        let modes = [wgpu::PresentMode::Fifo, wgpu::PresentMode::Mailbox];
+        let chosen = super::first_present_mode(&modes);
+        if cfg!(target_os = "android") {
+            assert_eq!(chosen, wgpu::PresentMode::Fifo);
+        } else {
+            assert_eq!(chosen, wgpu::PresentMode::Mailbox);
+        }
+        assert_eq!(
+            super::first_present_mode(&[wgpu::PresentMode::Fifo]),
+            wgpu::PresentMode::Fifo
+        );
     }
 }

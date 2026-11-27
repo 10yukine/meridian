@@ -1572,6 +1572,7 @@ mod tests {
             ui_at: None,
             title_drawn: false,
             menu: StartupMenu::default(),
+            last_frame: None,
             error: None,
         }
     }

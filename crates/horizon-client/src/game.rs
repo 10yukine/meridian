@@ -1876,6 +1876,8 @@ struct Game<'a> {
     text_selection: horizon_client::clipboard::AppendSelection,
     /// The world was saved for the application ending (`save_for_exit`).
     saved_for_exit: bool,
+    /// Deduplicates async background saves across a focus-loss / suspend cycle.
+    saved_for_background: bool,
     /// A mod's read-only screen hook can queue the primary client's quit.
     client_quit: std::cell::Cell<ClientQuit>,
     pending_save: Option<saving::ClosingSave>,
@@ -9310,8 +9312,16 @@ impl Game<'_> {
                     self.focused = focused;
                     self.focus_lost = (!focused).then(Instant::now);
                     if focused {
+                        self.saved_for_background = false;
+                        self.audio.resume_output();
                         self.regrab_on_refocus();
                     } else {
+                        #[cfg(any(target_os = "android", target_os = "ios"))]
+                        self.pad.touch.clear();
+                        self.save_for_background();
+                        if self.settings.file.bool("pauseOnLostFocus") {
+                            self.audio.suspend_output();
+                        }
                         // A held pointer goes with the focus, wherever the
                         // system keeps the grab: the window asks for it back
                         // when the focus returns (`regrab_on_refocus`).
@@ -11023,6 +11033,7 @@ impl<'a> Game<'a> {
             user_input: Default::default(),
             text_selection: Default::default(),
             saved_for_exit: false,
+            saved_for_background: false,
             client_quit: std::cell::Cell::new(ClientQuit::Running),
             pending_save: None,
             server_tick_deadline: None,

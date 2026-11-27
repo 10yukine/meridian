@@ -1858,6 +1858,9 @@ pub struct Renderer {
     readback: readback::Readback,
     pub info: wgpu::AdapterInfo,
     pub suspended: bool,
+    /// Window surface detached by Android lifecycle (`suspend` / `waits_for_window`);
+    /// waiting for `resume` rather than rendering offscreen.
+    pub detached: bool,
     /// Consecutive frames whose surface acquisition failed validation. The
     /// first gets the swapchain a fresh configuration; later ones reattach
     /// the window, as a lost surface does.
@@ -2362,6 +2365,14 @@ impl Renderer {
         request: output::FrameRequest,
         display: output::DisplayReading,
     ) -> Result<Self> {
+        // Android may background the app (destroying ANativeWindow) while loading or pack/device
+        // rebuilds are in flight: initialize detached and defer `create_surface` until `resume`
+        // (adapted from Starling `781c052f47`, MIT).
+        let waits_for_window = !offscreen
+            && (previous.is_some_and(|p| p.detached) || {
+                use winit::raw_window_handle::HasWindowHandle;
+                window.window_handle().is_err()
+            });
         let Opened {
             instance,
             surface,
@@ -2378,7 +2389,7 @@ impl Renderer {
                 describe_adapter(&renderer.adapter);
                 check_layers(&renderer.adapter, layers)?;
                 Opened {
-                    surface: if offscreen {
+                    surface: if offscreen || waits_for_window {
                         None
                     } else {
                         let spare = renderer
@@ -2401,7 +2412,8 @@ impl Renderer {
             }
             None => {
                 let _step = crate::spans::startup::step("renderer.open_device");
-                open_device(&window, offscreen, api, request.needs(layers)).await?
+                open_device(&window, offscreen || waits_for_window, api, request.needs(layers))
+                    .await?
             }
         };
         // Computed once: the sprite arrays, the shaders' constants and the
@@ -2435,6 +2447,14 @@ impl Renderer {
                 );
             }
             (config, caps.present_modes, hdr_output)
+        } else if waits_for_window
+            && let Some(prev) = previous
+        {
+            (
+                prev.config.clone(),
+                prev.present_modes.clone(),
+                prev.output_caps.hdr,
+            )
         } else {
             let format = wgpu::TextureFormat::Bgra8Unorm;
             let config = wgpu::SurfaceConfiguration {
@@ -2462,8 +2482,7 @@ impl Renderer {
             }
             (config, Vec::new(), hdr_output)
         };
-        let offscreen = surface
-            .is_none()
+        let offscreen = (surface.is_none() && !waits_for_window)
             .then(|| Self::offscreen_target(&device, &config));
         let float_ok = draws_frame(adapter.get_texture_format_features(LINEAR_FRAME));
         if request.linear_pack && !float_ok {
@@ -2476,7 +2495,13 @@ impl Renderer {
             adapter.get_downlevel_capabilities().flags,
             adapter.get_texture_format_features(hud_coverage::FORMAT),
         );
-        let hdr_driver = surface.is_some().then(|| output::window_driver(&info));
+        let hdr_driver = if surface.is_some() {
+            Some(output::window_driver(&info))
+        } else if waits_for_window {
+            previous.and_then(|p| p.hdr_driver.clone())
+        } else {
+            None
+        };
         let output_caps = output::OutputCapabilities {
             hdr: hdr_output,
             float_frame: float_ok,
@@ -4704,7 +4729,8 @@ impl Renderer {
             post_effects: None,
             readback: readback::Readback::default(),
             info,
-            suspended: !drawable_size(size.width, size.height, max_side),
+            suspended: waits_for_window || !drawable_size(size.width, size.height, max_side),
+            detached: waits_for_window,
             acquire_validation_failures: 0,
             surface_unconfigured: false,
             drawn_sections: 0,
@@ -4871,13 +4897,40 @@ impl Renderer {
             self.surface.take().and_then(|s| Arc::try_unwrap(s).ok());
     }
     /// Drop the window surface for good, as Android asks whenever the app leaves the screen:
-    /// that window is gone, so [`Self::recreate_surface`] then makes a new one (Meridian).
+    /// that window is gone, so [`Self::recreate_surface`] / [`Self::resume`] then makes a new one.
     pub fn drop_surface(&mut self) {
         self.release_surface();
         self.spare_surface
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
+        self.suspended = true;
+        self.detached = true;
+    }
+    /// Suspends the window surface when Android backgrounds the app.
+    pub fn suspend(&mut self) {
+        self.drop_surface();
+    }
+    /// Reattaches the window surface after `suspend` / `waits_for_window`, updating dimensions
+    /// and depth if the window resized while backgrounded.
+    pub fn resume(&mut self, width: u32, height: u32) -> Result<()> {
+        let max = self.device.limits().max_texture_dimension_2d;
+        let valid = drawable_size(width, height, max);
+        let size_changed = valid && (self.config.width != width || self.config.height != height);
+        if size_changed {
+            self.config.width = width;
+            self.config.height = height;
+        }
+        self.recreate_surface()?;
+        if size_changed {
+            self.depth = Self::depth(&self.device, &self.config);
+            if let Some(pipeline) = &mut self.external {
+                pipeline.resize([width, height]);
+            }
+        }
+        self.detached = false;
+        self.suspended = !drawable_size(self.config.width, self.config.height, max);
+        Ok(())
     }
     /// Reattach a window after surface loss or a failed renderer replacement.
     pub fn recreate_surface(&mut self) -> Result<()> {
@@ -4914,6 +4967,9 @@ impl Renderer {
         }
         self.surface_unconfigured = configured.is_err();
         self.surface = Some(Arc::new(surface));
+        let max = self.device.limits().max_texture_dimension_2d;
+        self.detached = false;
+        self.suspended = !drawable_size(self.config.width, self.config.height, max);
         self.surface_recreated();
         Ok(())
     }
@@ -4977,7 +5033,16 @@ impl Renderer {
     /// ([`drawable_size`]) keeps the last one and draws nothing until the next.
     pub fn resize(&mut self, width: u32, height: u32) {
         let max = self.device.limits().max_texture_dimension_2d;
-        self.suspended = !drawable_size(width, height, max);
+        let valid = drawable_size(width, height, max);
+        if self.detached {
+            if valid {
+                self.config.width = width;
+                self.config.height = height;
+            }
+            self.suspended = true;
+            return;
+        }
+        self.suspended = !valid;
         if self.suspended {
             return;
         }
@@ -4985,7 +5050,7 @@ impl Renderer {
         self.config.height = height;
         if self.surface.is_some() {
             self.configure_surface();
-        } else {
+        } else if self.offscreen.is_some() {
             self.offscreen = Some(Self::offscreen_target(&self.device, &self.config));
         }
         self.depth = Self::depth(&self.device, &self.config);
