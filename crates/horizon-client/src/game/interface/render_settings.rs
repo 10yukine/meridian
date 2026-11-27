@@ -240,7 +240,7 @@ impl Game<'_> {
         let meminfo = std::fs::read_to_string("/proc/meminfo").ok();
         let mem = meminfo
             .as_deref()
-            .and_then(super::super::mobile_governor::parse_meminfo);
+            .and_then(crate::game::mobile_governor::parse_meminfo);
         let thermal = horizon_client_render::android_runtime::thermal_status();
         let prev_dist = self.governed_render_distance();
         let has_lod = self.lod.is_some();
