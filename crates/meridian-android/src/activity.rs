@@ -232,3 +232,13 @@ pub(crate) fn dns_servers() -> Vec<std::net::SocketAddr> {
     })
     .unwrap_or_default()
 }
+
+/// `MeridianActivity.maxRefreshRate`: fastest display refresh rate (Hz) cached once per process.
+pub(crate) fn max_refresh_rate() -> f32 {
+    static RATE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *RATE.get_or_init(|| {
+        with_activity(|env, activity| env.call_method(activity, "maxRefreshRate", "()F", &[])?.f())
+            .filter(|&hz| hz.is_finite() && hz > 0.0)
+            .unwrap_or(60.0)
+    })
+}

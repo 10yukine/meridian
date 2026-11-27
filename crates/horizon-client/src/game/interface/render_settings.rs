@@ -160,8 +160,9 @@ impl Game<'_> {
         // LocalPlayer.refreshChatAbilities: the chat shows what the Chat option allows.
         let abilities = self.chat_abilities();
         self.ui.chat.set_abilities(&self.gui.atlas.font, abilities);
-        let render_distance_changed = self.streaming.radius != self.settings.render_distance;
-        self.streaming.radius = self.settings.render_distance;
+        let target_radius = self.governed_render_distance();
+        let render_distance_changed = self.streaming.radius != target_radius;
+        self.streaming.radius = target_radius;
         // Options.renderDistance, biomeBlendRadius, ambientOcclusion,
         // cutoutLeaves, Opaque Ice and the leaf-culling mode:
         // LevelExtractor.allChanged when they change.
@@ -227,8 +228,50 @@ impl Game<'_> {
         self.remote.as_ref()?.far_terrain
     }
 
-    /// LOD Distance as far terrain uses it (`graphics::lod_distance_capped`).
+    /// Effective streaming render distance, temporarily reduced only when `mobile_governor` trims it.
+    pub(in crate::game) fn governed_render_distance(&self) -> i32 {
+        self.mobile_governor
+            .effective_distance(self.settings.render_distance)
+    }
+
+    #[cfg(target_os = "android")]
+    pub(in crate::game) fn tick_mobile_governor(&mut self) {
+        let now = std::time::Instant::now();
+        let meminfo = std::fs::read_to_string("/proc/meminfo").ok();
+        let mem = meminfo
+            .as_deref()
+            .and_then(super::super::mobile_governor::parse_meminfo);
+        let thermal = horizon_client_render::android_runtime::thermal_status();
+        let prev_dist = self.governed_render_distance();
+        let has_lod = self.lod.is_some();
+        if self.mobile_governor.observe(
+            now,
+            self.settings.render_distance,
+            has_lod,
+            mem,
+            thermal,
+        ) {
+            let new_dist = self.governed_render_distance();
+            if new_dist != prev_dist {
+                self.streaming.radius = new_dist;
+                self.all_sections_changed();
+            }
+            if let Some(server) = &self.integrated {
+                server.set_distances(
+                    new_dist,
+                    self.settings.simulation_distance,
+                    self.settings.entity_distance,
+                );
+            }
+        }
+    }
+
+    /// LOD Distance as far terrain uses it (`graphics::lod_distance_capped`), or `0` while
+    /// temporarily shed by the Android memory/thermal governor.
     pub(super) fn lod_distance(&self) -> u32 {
+        if self.mobile_governor.lod_suppressed {
+            return 0;
+        }
         let (distance, _) = self.far_terrain_choice();
         match &self.renderer {
             Some(renderer) => {

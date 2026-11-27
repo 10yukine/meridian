@@ -198,8 +198,83 @@ pub enum ModSearch {
     Failed(String),
 }
 
-/// Horizon features configurable from the launcher's Settings -> Game tab for the active profile.
+/// Coarse Android performance/FPS preset (`Settings -> Game`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PerfMode {
+    Battery60,
+    #[default]
+    Balanced,
+    MaxFps,
+}
+
+impl PerfMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Battery60 => Self::Balanced,
+            Self::Balanced => Self::MaxFps,
+            Self::MaxFps => Self::Battery60,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Battery60 => "Battery 60",
+            Self::Balanced => "Balanced",
+            Self::MaxFps => "Max FPS",
+        }
+    }
+}
+
+/// Preferred display refresh rate (`Settings -> Game`), persisted in `horizon-extras.txt`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RefreshRate {
+    #[default]
+    System,
+    Hz60,
+    Hz90,
+    Hz120,
+}
+
+impl RefreshRate {
+    pub fn hz(self) -> u16 {
+        match self {
+            Self::System => 0,
+            Self::Hz60 => 60,
+            Self::Hz90 => 90,
+            Self::Hz120 => 120,
+        }
+    }
+
+    pub fn from_hz(hz: u16) -> Self {
+        match hz {
+            60 => Self::Hz60,
+            90 => Self::Hz90,
+            120 => Self::Hz120,
+            _ => Self::System,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::System => Self::Hz60,
+            Self::Hz60 => Self::Hz90,
+            Self::Hz90 => Self::Hz120,
+            Self::Hz120 => Self::System,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Hz60 => "60 Hz",
+            Self::Hz90 => "90 Hz",
+            Self::Hz120 => "120 Hz",
+        }
+    }
+}
+
+/// Horizon features configurable from the launcher's Settings -> Game tab for the active profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GameOptions {
     /// Held torches and glowing items light their surroundings (`horizon-extras.txt` `dynamicLights`).
     pub dynamic_lights: bool,
@@ -211,6 +286,27 @@ pub struct GameOptions {
     pub far_terrain: bool,
     /// Automatically jump over one-block ledges (`options.txt` `autoJump`).
     pub auto_jump: bool,
+    /// Pause sound and save when app loses focus or goes to background (`options.txt` `pauseOnLostFocus`).
+    pub pause_in_background: bool,
+    /// Android performance/FPS cap preset (`options.txt` `maxFps` + `horizon-graphics.txt` `batteryMode`).
+    pub perf_mode: PerfMode,
+    /// Preferred Android display refresh rate (`horizon-extras.txt` `refreshRate`).
+    pub refresh_rate: RefreshRate,
+}
+
+impl Default for GameOptions {
+    fn default() -> Self {
+        Self {
+            dynamic_lights: false,
+            coords: false,
+            sort: false,
+            far_terrain: false,
+            auto_jump: false,
+            pause_in_background: true,
+            perf_mode: PerfMode::Balanced,
+            refresh_rate: RefreshRate::System,
+        }
+    }
 }
 
 /// What kind of file the launcher imports into the active profile (via Android's picker or

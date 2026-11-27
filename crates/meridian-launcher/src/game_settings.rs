@@ -1,6 +1,6 @@
 //! Reads and writes Horizon's per-profile game feature switches (`horizon-extras.txt`,
 //! `horizon-graphics.txt`, `options.txt`) while preserving all unknown settings lines.
-use crate::{GameOptions, sources};
+use crate::{GameOptions, PerfMode, RefreshRate, sources};
 use std::{fs, path::Path};
 
 const EXTRAS_FILE: &str = "horizon-extras.txt";
@@ -78,6 +78,18 @@ pub fn load(profile_home: &Path) -> GameOptions {
     let lod = find_val(&graphics, "lodDistance")
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(0);
+    let battery = find_val(&graphics, "batteryMode") == Some("true");
+    let max_fps = find_val(&options, "maxFps").and_then(|v| v.parse::<u32>().ok());
+    let perf_mode = if battery {
+        PerfMode::Battery60
+    } else if max_fps.is_some_and(|fps| fps >= 200) {
+        PerfMode::MaxFps
+    } else {
+        PerfMode::Balanced
+    };
+    let refresh_rate = find_val(&extras, "refreshRate")
+        .and_then(|v| v.parse::<u16>().ok())
+        .map_or(RefreshRate::System, RefreshRate::from_hz);
 
     GameOptions {
         dynamic_lights: find_val(&extras, "dynamicLights") == Some("true"),
@@ -85,6 +97,9 @@ pub fn load(profile_home: &Path) -> GameOptions {
         sort: find_val(&extras, "sort") == Some("true"),
         far_terrain: lod > 0,
         auto_jump: find_val(&options, "autoJump") == Some("true"),
+        pause_in_background: find_val(&options, "pauseOnLostFocus") != Some("false"),
+        perf_mode,
+        refresh_rate,
     }
 }
 
@@ -98,6 +113,7 @@ pub fn save(profile_home: &Path, opts: GameOptions) -> Result<(), String> {
             ("dynamicLights", bool_str(opts.dynamic_lights)),
             ("hudCoords", bool_str(opts.coords)),
             ("sort", bool_str(opts.sort)),
+            ("refreshRate", opts.refresh_rate.hz().to_string()),
         ],
         None,
     )?;
@@ -119,11 +135,28 @@ pub fn save(profile_home: &Path, opts: GameOptions) -> Result<(), String> {
     } else {
         0
     };
-    update_kv_file(&graphics_path, &[("lodDistance", lod.to_string())], None)?;
+    let (max_fps, battery_mode, target_fps) = match opts.perf_mode {
+        PerfMode::Battery60 => (60, true, 60),
+        PerfMode::Balanced => (90, false, 60),
+        PerfMode::MaxFps => (260, false, 120),
+    };
+    update_kv_file(
+        &graphics_path,
+        &[
+            ("lodDistance", lod.to_string()),
+            ("batteryMode", bool_str(battery_mode)),
+            ("targetFps", target_fps.to_string()),
+        ],
+        None,
+    )?;
 
     update_kv_file(
         &profile_home.join(OPTIONS_FILE),
-        &[("autoJump", bool_str(opts.auto_jump))],
+        &[
+            ("autoJump", bool_str(opts.auto_jump)),
+            ("pauseOnLostFocus", bool_str(opts.pause_in_background)),
+            ("maxFps", max_fps.to_string()),
+        ],
         Some(("version", "4892")),
     )?;
     Ok(())
@@ -155,6 +188,7 @@ mod tests {
         let loaded = load(&dir);
         assert!(loaded.far_terrain);
         assert!(!loaded.dynamic_lights);
+        assert!(loaded.pause_in_background);
 
         let updated = GameOptions {
             dynamic_lights: true,
@@ -162,6 +196,9 @@ mod tests {
             sort: false,
             far_terrain: true,
             auto_jump: true,
+            pause_in_background: false,
+            perf_mode: PerfMode::MaxFps,
+            refresh_rate: RefreshRate::Hz120,
         };
         save(&dir, updated).unwrap();
         assert_eq!(load(&dir), updated);
@@ -171,12 +208,16 @@ mod tests {
         assert!(extras_text.contains("customExtra:42"));
         assert!(extras_text.contains("dynamicLights:true"));
         assert!(extras_text.contains("hudCoords:true"));
+        assert!(extras_text.contains("refreshRate:120"));
         let graphics_text = fs::read_to_string(dir.join(GRAPHICS_FILE)).unwrap();
         assert!(graphics_text.contains("vsync:true"));
         assert!(graphics_text.contains("lodDistance:128"));
+        assert!(graphics_text.contains("batteryMode:false"));
         let options_text = fs::read_to_string(dir.join(OPTIONS_FILE)).unwrap();
         assert!(options_text.contains("fov:90.0"));
         assert!(options_text.contains("autoJump:true"));
+        assert!(options_text.contains("pauseOnLostFocus:false"));
+        assert!(options_text.contains("maxFps:260"));
 
         // Turning far_terrain off sets 0, turning back on sets 64
         let mut off = updated;
@@ -209,6 +250,8 @@ mod tests {
         let options_text = fs::read_to_string(dir.join(OPTIONS_FILE)).unwrap();
         assert!(options_text.contains("version:4892"));
         assert!(options_text.contains("autoJump:true"));
+        assert!(options_text.contains("pauseOnLostFocus:true"));
+        assert!(load(&dir).pause_in_background);
         fs::remove_dir_all(dir).unwrap();
     }
 }

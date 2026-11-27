@@ -635,6 +635,24 @@ public class MeridianActivity extends NativeActivity {
         }
     }
 
+    /**
+     * The display's fastest supported refresh rate (Hz), or 60 when Android does not say.
+     * Adapted from Starling's StarlingActivity.maxRefreshRate (`v0.9.0`).
+     */
+    @SuppressWarnings("deprecation")
+    public float maxRefreshRate() {
+        android.view.Display display = Build.VERSION.SDK_INT >= 30
+                ? getDisplay()
+                : getWindowManager().getDefaultDisplay();
+        float best = 0;
+        if (display != null) {
+            for (android.view.Display.Mode mode : display.getSupportedModes()) {
+                best = Math.max(best, mode.getRefreshRate());
+            }
+        }
+        return best > 0 ? best : 60.0f;
+    }
+
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);

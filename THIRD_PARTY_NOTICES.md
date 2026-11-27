@@ -523,6 +523,13 @@ and `packaging/android/java/io/github/u10yukine/meridian/MeridianActivity.java` 
 intent file staging) adapt the file-opening flow from Starling `v0.9.0` (`AndroidManifest.xml`
 and `LauncherActivity.java`, MIT).
 
+`crates/meridian-android/src/perf.rs` (ADPF performance hint session lifecycle, `AThermal`
+queries, and `ANativeWindow_setFrameRate`), `crates/meridian-android/src/activity.rs`
+(`max_refresh_rate`), and `MeridianActivity.maxRefreshRate` adapt the Android frame-pacing
+and thermal integration from Starling `v0.9.0` (`crates/horizon-client/src/android.rs`,
+`crates/horizon-client/src/ha_launcher/device_runtime.rs`, and
+`packaging/android/java/io/github/juanluci/starling/StarlingActivity.java`, MIT).
+
 ## PCG3D hash
 
 `hash3` in `crates/horizon-client-render/src/hdr.wgsl`, the noise HDR10 output's dither is made from, is the

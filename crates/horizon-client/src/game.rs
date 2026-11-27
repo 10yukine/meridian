@@ -1878,6 +1878,8 @@ struct Game<'a> {
     saved_for_exit: bool,
     /// Deduplicates async background saves across a focus-loss / suspend cycle.
     saved_for_background: bool,
+    /// Soft Android RAM/thermal governor (sheds LOD/radius temporarily without saving over disk).
+    mobile_governor: mobile_governor::GovernorState,
     /// A mod's read-only screen hook can queue the primary client's quit.
     client_quit: std::cell::Cell<ClientQuit>,
     pending_save: Option<saving::ClosingSave>,
@@ -10228,9 +10230,16 @@ impl Game<'_> {
                         Vec::new()
                     };
                     let mut perf_times = None;
+                    let fps_limit = self.framerate_limit();
+                    let preferred_hz = self.settings.extras.refresh_rate;
                     if let Some(r) = self.renderer.as_mut() {
                         let cpu = now.elapsed().saturating_sub(r.last_wait);
                         horizon_threads::work::tick_end(cpu.as_nanos() as u64);
+                        horizon_client_render::android_runtime::frame_hint(
+                            cpu,
+                            fps_limit,
+                            preferred_hz,
+                        );
                         if rendered {
                             let ms = |d: Duration| d.as_secs_f32() * 1000.0;
                             perf_times = Some((ms(cpu), r.gpu_times.last().copied()));
@@ -10268,6 +10277,8 @@ impl Game<'_> {
                         r.gpu_times.clear();
                     }
                     self.limit_frame();
+                    #[cfg(target_os = "android")]
+                    self.tick_mobile_governor();
                     let paused = self.pauses_game();
                     if paused != self.pause {
                         let mut cancel = false;
@@ -10280,7 +10291,7 @@ impl Game<'_> {
                     if let Some(server) = &self.integrated {
                         server.set_paused(self.pause);
                         server.set_distances(
-                            self.settings.render_distance,
+                            self.governed_render_distance(),
                             self.settings.simulation_distance,
                             self.settings.entity_distance,
                         );
@@ -11034,6 +11045,7 @@ impl<'a> Game<'a> {
             text_selection: Default::default(),
             saved_for_exit: false,
             saved_for_background: false,
+            mobile_governor: Default::default(),
             client_quit: std::cell::Cell::new(ClientQuit::Running),
             pending_save: None,
             server_tick_deadline: None,

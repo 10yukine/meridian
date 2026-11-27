@@ -472,6 +472,11 @@ impl ApplicationHandler for Game<'_> {
             if self.screen != Screen::Paused {
                 self.audio.resume();
             }
+            if self.settings.extras.refresh_rate > 0 {
+                horizon_client_render::android_runtime::set_preferred_frame_rate(f32::from(
+                    self.settings.extras.refresh_rate,
+                ));
+            }
             return;
         }
         debug_keys::warm_debug_cpu();
@@ -529,6 +534,11 @@ impl ApplicationHandler for Game<'_> {
         self.ime_allowed = false;
         self.ime_area = None;
         self.apply_settings();
+        if self.settings.extras.refresh_rate > 0 {
+            horizon_client_render::android_runtime::set_preferred_frame_rate(f32::from(
+                self.settings.extras.refresh_rate,
+            ));
+        }
         self.previous = Instant::now();
     }
     /// Android takes the window's surface whenever the app leaves the screen, and may end the
@@ -540,6 +550,7 @@ impl ApplicationHandler for Game<'_> {
             self.pad.touch.clear();
             self.touch_gyro_stop();
         }
+        horizon_client_render::android_runtime::suspend_frame_hint();
         if self.screen == Screen::Playing && self.player.is_some() && !self.options.no_pause {
             self.pause_focus = None;
             self.set_screen(Screen::Paused);

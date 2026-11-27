@@ -1980,6 +1980,9 @@ impl MobileLauncher {
                     2 => opts.sort = !opts.sort,
                     3 => opts.far_terrain = !opts.far_terrain,
                     4 => opts.auto_jump = !opts.auto_jump,
+                    5 => opts.pause_in_background = !opts.pause_in_background,
+                    6 => opts.perf_mode = opts.perf_mode.next(),
+                    7 => opts.refresh_rate = opts.refresh_rate.next(),
                     _ => return None,
                 }
                 self.game_options_error = self.backend.set_game_options(&profile, opts).err();

@@ -600,7 +600,8 @@ impl MobileLauncher {
         let status_shown = self.file_busy || self.file_status.is_some();
         let content_h = match active_tab {
             SettingsTab::Game => {
-                let content_h = 5.0 * g_row_h
+                // Six switches and two value buttons (Performance Mode, Refresh Rate).
+                let content_h = 8.0 * g_row_h
                     + if self.game_options_error.is_some() {
                         22.0
                     } else {
@@ -712,7 +713,7 @@ impl MobileLauncher {
         if active_tab == SettingsTab::Game {
             let profile = self.backend.selected_profile();
             let opts = self.backend.game_options(&profile);
-            let items: [(u8, &str, &str, bool); 5] = [
+            let items: [(u8, &str, &str, bool); 6] = [
                 (
                     0,
                     tr("Dynamic Lights"),
@@ -742,6 +743,26 @@ impl MobileLauncher {
                     tr("Auto-Jump"),
                     tr("Automatically jumps over one-block ledges while walking."),
                     opts.auto_jump,
+                ),
+                (
+                    5,
+                    tr("Pause in Background"),
+                    tr("Pauses sound and saves when switching away from Meridian."),
+                    opts.pause_in_background,
+                ),
+            ];
+            let selectors: [(u8, &str, &str, &str); 2] = [
+                (
+                    6,
+                    tr("Performance Mode"),
+                    tr("Balances battery life against target frame rate."),
+                    tr(opts.perf_mode.label()),
+                ),
+                (
+                    7,
+                    tr("Refresh Rate"),
+                    tr("Preferred display refresh rate on Android."),
+                    tr(opts.refresh_rate.label()),
                 ),
             ];
             let mut rows = Rows {
@@ -796,6 +817,50 @@ impl MobileLauncher {
                         switch_h,
                         on,
                     );
+                }
+            }
+            // The same rows with a value button that cycles the choice, in the list's 28dp style.
+            for (idx, title, desc, val_label) in selectors {
+                if let Some(ry) = rows.next(g_row_h, g_row_h) {
+                    let bx = buttons(
+                        ui,
+                        hits,
+                        ry,
+                        g_row_h,
+                        &[(ButtonId::ToggleGameOption(idx), val_label, Tone::Secondary)],
+                    );
+                    if let Some(p) = ui.paint() {
+                        let text_w = (bx - 14.0 - inner_x).max(80.0);
+                        p.rounded(
+                            inner_x,
+                            ry + g_row_h - 1.0,
+                            list_w,
+                            1.0,
+                            0.0,
+                            palette::border_subtle(),
+                        );
+                        let fit_t = truncate_to_fit(p, Face::Medium, ui_size, title, text_w);
+                        p.text_line(
+                            Face::Medium,
+                            ui_size,
+                            20.0,
+                            inner_x,
+                            ry + if compact_v { 2.0 } else { 5.0 },
+                            palette::text(),
+                            &fit_t,
+                        );
+                        let fit_d =
+                            truncate_to_fit(p, Face::Regular, ui_theme::small(), desc, text_w);
+                        p.text_line(
+                            Face::Regular,
+                            ui_theme::small(),
+                            16.0,
+                            inner_x,
+                            ry + if compact_v { 20.0 } else { 26.0 },
+                            palette::muted(),
+                            &fit_d,
+                        );
+                    }
                 }
             }
             if let Some(err) = &self.game_options_error

@@ -433,5 +433,69 @@ pub fn precompile_mods(game_dir: &std::path::Path) {
     }
 }
 
+/// Meridian: ADPF frame pacing hint, display refresh-rate preference, and NDK thermal monitoring,
+/// implemented by `meridian-android` (`perf.rs`) and adapted from Starling `v0.9.0`.
+static FRAME_HINT: OnceLock<fn(std::time::Duration, i32, u16)> = OnceLock::new();
+static SUSPEND_FRAME_HINT: OnceLock<fn()> = OnceLock::new();
+static THERMAL_STATUS: OnceLock<fn() -> i32> = OnceLock::new();
+static THERMAL_HEADROOM: OnceLock<fn() -> Option<f32>> = OnceLock::new();
+static MAX_REFRESH_RATE: OnceLock<fn() -> f32> = OnceLock::new();
+static PREFERRED_FRAME_RATE: OnceLock<fn(f32)> = OnceLock::new();
+
+/// Sets the platform's frame-hint & refresh-rate callbacks; the first ones set stay.
+pub fn set_perf_hooks(
+    frame: fn(std::time::Duration, i32, u16),
+    suspend: fn(),
+    thermal_status: fn() -> i32,
+    thermal_headroom: fn() -> Option<f32>,
+    max_refresh_rate: fn() -> f32,
+    preferred_frame_rate: fn(f32),
+) {
+    let _ = FRAME_HINT.set(frame);
+    let _ = SUSPEND_FRAME_HINT.set(suspend);
+    let _ = THERMAL_STATUS.set(thermal_status);
+    let _ = THERMAL_HEADROOM.set(thermal_headroom);
+    let _ = MAX_REFRESH_RATE.set(max_refresh_rate);
+    let _ = PREFERRED_FRAME_RATE.set(preferred_frame_rate);
+}
+
+/// Reports the finished frame's CPU time against `fps_limit` to Android ADPF and keeps
+/// `ANativeWindow_setFrameRate` synced with `preferred_hz` (`0` = system/cap-derived).
+pub fn frame_hint(cpu: std::time::Duration, fps_limit: i32, preferred_hz: u16) {
+    if let Some(platform) = FRAME_HINT.get() {
+        platform(cpu, fps_limit, preferred_hz);
+    }
+}
+
+/// Closes the render thread's active ADPF hint session when suspending so the scheduler stops
+/// boosting while backgrounded.
+pub fn suspend_frame_hint() {
+    if let Some(platform) = SUSPEND_FRAME_HINT.get() {
+        platform();
+    }
+}
+
+/// Android `AThermalStatus` (`0 = NONE`, `1 = LIGHT`, `2 = MODERATE`, `3 = SEVERE`, ...); `0` off Android.
+pub fn thermal_status() -> i32 {
+    THERMAL_STATUS.get().map_or(0, |platform| platform())
+}
+
+/// Android 10 s thermal headroom forecast if available (`AThermal_getThermalHeadroom`).
+pub fn thermal_headroom() -> Option<f32> {
+    THERMAL_HEADROOM.get().and_then(|platform| platform())
+}
+
+/// Highest display refresh rate (Hz) reported by Android (`MeridianActivity.maxRefreshRate`); `60.0` off Android.
+pub fn max_refresh_rate() -> f32 {
+    MAX_REFRESH_RATE.get().map_or(60.0, |platform| platform())
+}
+
+/// Sets the preferred refresh rate (`0.0` = no preference) on the active native window.
+pub fn set_preferred_frame_rate(hz: f32) {
+    if let Some(platform) = PREFERRED_FRAME_RATE.get() {
+        platform(hz);
+    }
+}
+
 #[cfg(test)]
 mod tests;

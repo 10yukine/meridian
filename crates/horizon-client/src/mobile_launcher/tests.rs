@@ -3071,6 +3071,7 @@ fn settings_game_tab_toggles_horizon_features() {
             sort: true,
             far_terrain: true,
             auto_jump: true,
+            ..GameOptions::default()
         }
     );
 }

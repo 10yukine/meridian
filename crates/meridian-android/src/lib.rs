@@ -14,6 +14,7 @@ use winit::platform::android::activity::AndroidApp;
 
 mod activity;
 mod input;
+mod perf;
 
 /// The guest stack Horizon's main thread needs (`horizon_guest_stack`), as `RUST_MIN_STACK` reads it.
 const MAIN_STACK: &str = "142606336";
@@ -258,6 +259,14 @@ fn android_main(app: AndroidApp) {
     horizon_client_render::android_runtime::set_multicast(activity::multicast);
     horizon_client_render::android_runtime::set_gyroscope(activity::gyroscope, activity::take_gyro);
     horizon_protocol::set_name_servers(activity::dns_servers);
+    horizon_client_render::android_runtime::set_perf_hooks(
+        perf::frame_hint,
+        perf::suspend_frame_hint,
+        perf::thermal_status,
+        perf::thermal_headroom,
+        activity::max_refresh_rate,
+        perf::set_window_frame_rate,
+    );
     horizon_client_render::android_runtime::set_mod_compiler(
         horizon_mod_wasm::installed_needs_compile,
         horizon_mod_wasm::precompile_installed,
