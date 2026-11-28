@@ -340,6 +340,9 @@ pub struct MobileLauncher {
     settings_scroll_max: Cell<f32>,
     skin_drag_bounds: Cell<Option<(f32, f32, f32, f32)>>,
     skin_drag: bool,
+    cape_strip_bounds: Cell<Option<((f32, f32, f32, f32), f32)>>,
+    cape_scroll: Cell<f32>,
+    cape_drag: bool,
     /// How far the list a drag scrolls can go, from the last layout.
     scroll_max: Cell<usize>,
     /// How far Mods' profile tabs are scrolled sideways (UI px), and the tab last scrolled into
@@ -508,6 +511,9 @@ impl MobileLauncher {
             settings_scroll_max: Cell::new(0.0),
             skin_drag_bounds: Cell::new(None),
             skin_drag: true,
+            cape_strip_bounds: Cell::new(None),
+            cape_scroll: Cell::new(0.0),
+            cape_drag: false,
             scroll_max: Cell::new(0),
             tab_scroll: Cell::new(0.0),
             tab_revealed: Cell::new(None),
@@ -580,6 +586,7 @@ impl MobileLauncher {
 
     /// Selects the active account's worn skin slot (or slot 1) and matches the arms switch to it.
     fn sync_skin_account(&mut self) {
+        self.cape_scroll.set(0.0);
         self.skin_pick = None;
         self.skin_error = None;
         self.skin_retry = false;
@@ -682,7 +689,9 @@ impl MobileLauncher {
                 SignIn::Starting | SignIn::Code { .. }
             )
             || self.skin_uploading
-            || (self.route == Route::Skins && matches!(self.backend.capes(), CapeState::Loading))
+            || (self.route == Route::Skins
+                && (matches!(self.backend.capes(), CapeState::Loading)
+                    || self.backend.cape_art_pending()))
             || self.diagnostics_exporting
             || (self.updates_open && self.updates.state() == UpdateState::Checking)
             || self.file_busy
@@ -823,8 +832,17 @@ impl MobileLauncher {
                 return;
             }
             (false, Route::Skins) => {
-                // The figure turns as far as the finger moves sideways, and tilts a little.
-                if self.skin_drag {
+                if self.cape_drag {
+                    if *self
+                        .swipe_horizontal
+                        .get_or_insert(delta_x.abs() >= delta_y.abs())
+                        && let Some((_, max)) = self.cape_strip_bounds.get()
+                    {
+                        self.cape_scroll
+                            .set((self.cape_scroll.get() - delta_x).clamp(0.0, max));
+                    }
+                } else if self.skin_drag {
+                    // The figure turns as far as the finger moves sideways, and tilts a little.
                     self.skin_yaw += delta_x * 0.012;
                     self.skin_pitch = (self.skin_pitch + delta_y * 0.006).clamp(0.0, 0.6);
                 }
@@ -912,10 +930,12 @@ impl MobileLauncher {
     pub fn drag_from(&mut self, at: (f32, f32)) {
         self.swipe_horizontal = None;
         if self.route == Route::Skins {
-            self.skin_drag = self
-                .skin_drag_bounds
+            let contains = |(x, y, w, h)| at.0 >= x && at.0 < x + w && at.1 >= y && at.1 < y + h;
+            self.skin_drag = self.skin_drag_bounds.get().is_some_and(contains);
+            self.cape_drag = self
+                .cape_strip_bounds
                 .get()
-                .is_some_and(|(x, y, w, h)| at.0 >= x && at.0 < x + w && at.1 >= y && at.1 < y + h);
+                .is_some_and(|(bounds, _)| contains(bounds));
         }
         self.swipe = match self.route {
             Route::Mods => self

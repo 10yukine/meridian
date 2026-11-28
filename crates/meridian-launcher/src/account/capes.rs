@@ -41,6 +41,14 @@ enum ArtStatus {
 pub(crate) struct ArtCache(std::sync::Arc<std::sync::Mutex<Vec<(String, ArtStatus)>>>);
 
 impl ArtCache {
+    pub(crate) fn pending(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, status)| matches!(status, ArtStatus::Loading))
+    }
+
     pub(crate) fn get(&self, url: &str) -> Option<crate::CapeArt> {
         // Validate again at the network boundary, including exact HTTPS normalization.
         if texture(url).as_deref() != Some(url) {
@@ -145,24 +153,28 @@ fn decode_art(png: &[u8]) -> Option<crate::CapeArt> {
     let mut pixels = vec![0; reader.output_buffer_size()?];
     let frame = reader.next_frame(&mut pixels).ok()?;
     let channels = frame.color_type.samples();
-    let mut rgba = Vec::with_capacity(10 * 16 * 4);
-    for y in 1..17 {
-        for x in 1..11 {
-            let at = y * scale * frame.line_size + x * scale * channels;
-            let color = match &pixels[at..at + channels] {
-                [r, g, b, a] => [*r, *g, *b, *a],
-                [r, g, b] => [*r, *g, *b, 255],
-                [l, a] => [*l, *l, *l, *a],
-                [l] => [*l, *l, *l, 255],
-                _ => return None,
-            };
-            rgba.extend_from_slice(&color);
+    let crop = |left: usize| -> Option<std::sync::Arc<[u8]>> {
+        let mut rgba = Vec::with_capacity(10 * 16 * 4);
+        for y in 1..17 {
+            for x in left..left + 10 {
+                let at = y * scale * frame.line_size + x * scale * channels;
+                let color = match &pixels[at..at + channels] {
+                    [r, g, b, a] => [*r, *g, *b, *a],
+                    [r, g, b] => [*r, *g, *b, 255],
+                    [l, a] => [*l, *l, *l, *a],
+                    [l] => [*l, *l, *l, 255],
+                    _ => return None,
+                };
+                rgba.extend_from_slice(&color);
+            }
         }
-    }
+        Some(rgba.into())
+    };
     Some(crate::CapeArt {
         width: 10,
         height: 16,
-        rgba: rgba.into(),
+        rgba: crop(1)?,
+        inner_rgba: crop(12)?,
     })
 }
 
@@ -366,11 +378,24 @@ mod tests {
             assert_eq!((art.width, art.height, art.rgba.len()), (10, 16, 640));
             assert_eq!(&art.rgba[..4], &[scale, scale, 7, 255]);
             assert_eq!(&art.rgba[636..], &[10 * scale, 16 * scale, 7, 255]);
+            assert_eq!(art.inner_rgba.len(), 640);
+            assert_eq!(&art.inner_rgba[..4], &[12 * scale, scale, 7, 255]);
+            assert_eq!(&art.inner_rgba[636..], &[21 * scale, 16 * scale, 7, 255]);
         }
         assert!(decode_art(b"not png").is_none());
         assert!(decode_art(&vec![0; MAX_ART_BYTES as usize + 1]).is_none());
         assert!(decode_art(&encode(64, 64)).is_none());
         assert!(decode_art(&encode(512, 256)).is_none());
+    }
+
+    #[test]
+    fn artwork_pending_only_while_a_worker_is_loading() {
+        let cache = ArtCache::default();
+        assert!(!cache.pending());
+        cache.0.lock().unwrap().push(("texture".into(), ArtStatus::Loading));
+        assert!(cache.pending());
+        cache.0.lock().unwrap()[0].1 = ArtStatus::RetryAt(std::time::Instant::now());
+        assert!(!cache.pending());
     }
 
     #[test]

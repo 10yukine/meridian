@@ -8,7 +8,8 @@ use super::widgets::{
 };
 use super::{ButtonId, MobileLauncher, SettingsTab};
 use crate::launcher_backend::{
-    Account, ImportKind, Language, LanguageDownload, Profile, SKIN_SLOTS, Setup, SkinUpload,
+    Account, CapeState, ImportKind, Language, LanguageDownload, Profile, SKIN_SLOTS, Setup,
+    SkinUpload,
     i18n::{self, tr, trf},
 };
 use crate::ui_theme::{self, Face, color};
@@ -86,6 +87,12 @@ impl MobileLauncher {
             Some(Account::Microsoft { .. } | Account::Offline { .. })
         );
         let microsoft = matches!(account, Some(Account::Microsoft { .. }));
+        let capes = if microsoft {
+            self.backend.capes()
+        } else {
+            CapeState::Idle
+        };
+        self.cape_strip_bounds.set(None);
         let ctl_x = ix;
         let (ctl_w, mid_x, mid_w, wardrobe) = if ms_or_offline {
             let col_gap = if w < 720.0 { 12.0 } else { 16.0 };
@@ -115,6 +122,13 @@ impl MobileLauncher {
             let model_cy = cy + tile_h * 0.5;
             draw_turntable_glow(p, model_cx, model_cy, (tile_h * 0.44).min(mid_w * 0.54));
             if let Some((skin, slim)) = &skin {
+                let cape = match &capes {
+                    CapeState::Ready(capes) => capes
+                        .iter()
+                        .find(|cape| cape.active)
+                        .and_then(|cape| self.backend.cape_art(&cape.id)),
+                    _ => None,
+                };
                 draw_skin_3d(
                     p,
                     model_cx.round(),
@@ -124,6 +138,7 @@ impl MobileLauncher {
                     *slim,
                     self.skin_yaw - 1.4 * (1.0 - turned),
                     self.skin_pitch,
+                    cape.as_ref(),
                 );
             } else {
                 let head = account.as_ref().and_then(|a| self.backend.player_head(a));
@@ -166,15 +181,26 @@ impl MobileLauncher {
 
         let head_h = if compact_v { 42.0 } else { 46.0 };
         let btn_gap = if compact_v { 6.0 } else { 8.0 };
-        let status_h = if status.is_some() { 20.0 } else { 0.0 };
+        let status_h = if status.is_some() {
+            18.0 + btn_gap
+        } else {
+            0.0
+        };
+        let buttons = 2.0 + f32::from(u8::from(show_retry));
+        let cape_head_h = if microsoft { 26.0 } else { 0.0 };
+        let gaps = (buttons - 1.0 + f32::from(u8::from(microsoft))) * btn_gap;
+        let strip_room = tile_h - head_h - status_h - gaps - 26.0 * buttons - cape_head_h - 5.0;
+        let strip_h = if microsoft && strip_room >= 30.0 {
+            strip_room.min((ctl_w * 0.33).clamp(48.0, 66.0))
+        } else {
+            0.0
+        };
+        let cape_h = cape_head_h + if strip_h > 0.0 { 5.0 + strip_h } else { 0.0 };
         let (btn_h, stack_h) = if ms_or_offline {
-            let n_btns = 2 + usize::from(show_retry) + usize::from(microsoft);
-            let btn_h = ((tile_h - head_h - status_h - btn_gap * (n_btns as f32 - 1.0))
-                / n_btns as f32)
+            let btn_h = ((tile_h - head_h - status_h - gaps - cape_h) / buttons)
                 .floor()
                 .clamp(26.0, 32.0);
-            let stack_h =
-                head_h + n_btns as f32 * btn_h + (n_btns as f32 - 1.0) * btn_gap + status_h;
+            let stack_h = head_h + buttons * btn_h + gaps + cape_h + status_h;
             (btn_h, stack_h)
         } else if matches!(account, Some(Account::Ely { .. })) {
             let btn_h = 32.0_f32.min((tile_h - head_h - status_h).max(26.0));
@@ -250,8 +276,17 @@ impl MobileLauncher {
                 by += btn_h + btn_gap;
 
                 if microsoft {
-                    self.draw_cape_control(ui, hits, ctl_x, by, ctl_w, btn_h);
-                    by += btn_h + btn_gap;
+                    self.draw_cape_control(
+                        ui,
+                        hits,
+                        ctl_x,
+                        by,
+                        ctl_w,
+                        cape_head_h,
+                        strip_h,
+                        &capes,
+                    );
+                    by += cape_h + btn_gap;
                 }
 
                 if show_retry {
@@ -319,6 +354,7 @@ impl MobileLauncher {
                                     saved.slim,
                                     0.45,
                                     0.18,
+                                    None,
                                 );
                             } else {
                                 draw_skin_3d(
@@ -330,6 +366,7 @@ impl MobileLauncher {
                                     false,
                                     0.45,
                                     0.18,
+                                    None,
                                 );
                             }
 

@@ -2604,7 +2604,7 @@ fn the_skin_figure_shows_its_front_level_and_turns() {
         }
     }
     skin[(8 * 64 + 8) * 4..][..4].copy_from_slice(&[250, 0, 0, 255]);
-    let front = skin_quads(&skin, false, 0.0, 0.0);
+    let front = skin_quads(&skin, false, 0.0, 0.0, None);
     assert_eq!(front.len(), 64);
     // Its top-left pixel sits at the head's top-left, as the flat front view drew it.
     let top_left = front
@@ -2614,11 +2614,31 @@ fn the_skin_figure_shows_its_front_level_and_turns() {
     assert_eq!(top_left.0[0], [-4.0, -16.0]);
     assert_eq!(front.iter().filter(|q| q.2 == top_left.2).count(), 1);
     // Turned a little and tilted it still shows; turned around, the front is out of sight.
-    assert_eq!(skin_quads(&skin, false, 0.6, 0.4).len(), 64);
-    assert!(skin_quads(&skin, false, std::f32::consts::PI, 0.2).is_empty());
+    assert_eq!(skin_quads(&skin, false, 0.6, 0.4, None).len(), 64);
+    assert!(skin_quads(&skin, false, std::f32::consts::PI, 0.2, None).is_empty());
     // Farthest first, so nearer pixels draw over them.
-    let turned = skin_quads(&vec![255; 64 * 64 * 4], true, 0.5, 0.2);
+    let turned = skin_quads(&vec![255; 64 * 64 * 4], true, 0.5, 0.2, None);
     assert!(turned.windows(2).all(|w| w[0].1 <= w[1].1));
+}
+
+#[test]
+fn cape_turns_with_the_player_and_uses_each_face() {
+    use super::widgets::skin_quads;
+    use crate::launcher_backend::CapeArt;
+    let skin = [0; 64 * 64 * 4];
+    let cape = CapeArt {
+        width: 10,
+        height: 16,
+        rgba: [255, 0, 0, 255].repeat(160).into(),
+        inner_rgba: [0, 255, 0, 255].repeat(160).into(),
+    };
+    let front = skin_quads(&skin, false, 0.0, 0.0, Some(&cape));
+    let back = skin_quads(&skin, false, std::f32::consts::PI, 0.0, Some(&cape));
+    assert_eq!(front.len(), 160);
+    assert_eq!(back.len(), 160);
+    assert!(front.iter().all(|q| q.1 < 0.0));
+    assert!(back.iter().all(|q| q.1 > 0.0));
+    assert_ne!(front[0].2, back[0].2);
 }
 
 #[test]
@@ -3171,6 +3191,33 @@ fn microsoft_skins_can_equip_and_clear_an_owned_cape() {
     assert!(matches!(launcher.backend.capes(), CapeState::Ready(capes) if !capes[0].active));
     click_button(&mut launcher, size, ButtonId::CloseCapes);
     assert!(!launcher.cape_modal_open);
+}
+
+#[test]
+fn swiping_the_cape_strip_reveals_capes_without_turning_the_model() {
+    let mut l = MobileLauncher::new(Box::new(StubBackend {
+        accounts: vec![Account::Microsoft { name: "Player".into() }],
+        active: Some(0),
+        capes: (0..12).map(|n| Cape {
+            id: format!("cape-{n}"), name: format!("Cape {n}"), url: None, active: false,
+        }).collect(),
+        ..StubBackend::default()
+    }));
+    let size = [914, 411];
+    click_button(&mut l, size, ButtonId::OpenSkins);
+    let initial = shown(&l, size);
+    assert!(initial.contains(&ButtonId::UseCape(None)));
+    assert!(!initial.contains(&ButtonId::UseCape(Some(11))));
+    let ((x, y, w, h), max) = l.cape_strip_bounds.get().unwrap();
+    let yaw = l.skin_yaw;
+    l.drag_from((x + w * 0.5, y + h * 0.5));
+    l.scroll(-10_000.0, 0.0);
+    assert_eq!(l.cape_scroll.get(), max);
+    assert_eq!(l.skin_yaw, yaw);
+    assert!(shown(&l, size).contains(&ButtonId::UseCape(Some(11))));
+    click_button(&mut l, size, ButtonId::UseCape(Some(11)));
+    assert!(matches!(l.backend.capes(), CapeState::Ready(capes) if capes[11].active));
+    assert_hits_fit_without_overlap(&l, size, "cape-strip");
 }
 
 #[test]

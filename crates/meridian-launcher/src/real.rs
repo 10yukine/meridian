@@ -856,6 +856,10 @@ impl Backend for Real {
         self.cape_art.get(&url)
     }
 
+    fn cape_art_pending(&self) -> bool {
+        self.cape_art.pending()
+    }
+
     fn use_cape(&mut self, id: Option<String>) {
         let allowed = match self.capes() {
             CapeState::Ready(capes) => id

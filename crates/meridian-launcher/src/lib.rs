@@ -275,6 +275,8 @@ pub struct CapeArt {
     pub width: u32,
     pub height: u32,
     pub rgba: std::sync::Arc<[u8]>,
+    /// Opposite 10x16 panel, in the atlas's original left-to-right order.
+    pub inner_rgba: std::sync::Arc<[u8]>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -361,6 +363,10 @@ pub trait Backend: Send {
     /// Starts loading an owned cape's artwork and returns it once available.
     fn cape_art(&self, _id: &str) -> Option<CapeArt> {
         None
+    }
+    /// Whether cape artwork is being fetched or decoded.
+    fn cape_art_pending(&self) -> bool {
+        false
     }
     /// Wear an owned cape, or hide the current cape with None.
     fn use_cape(&mut self, _id: Option<String>) {}

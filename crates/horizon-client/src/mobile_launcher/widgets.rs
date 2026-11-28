@@ -562,6 +562,18 @@ pub(super) fn draw_icon_search(p: &mut Ui, cx: f32, cy: f32, size: f32, ink: u32
     }
 }
 
+/// Tabler's `ban`, for an unequipped cape.
+pub(super) fn draw_icon_ban(p: &mut Ui, cx: f32, cy: f32, size: f32, ink: u32) {
+    tabler(
+        p,
+        cx,
+        cy,
+        size,
+        &["M3 12a9 9 0 1 0 18 0a9 9 0 1 0 -18 0", "M5.7 5.7l12.6 12.6"],
+        ink,
+    );
+}
+
 /// Two sheets, with the front sheet drawn as a complete outline.
 pub(super) fn draw_icon_copy(p: &mut Ui, cx: f32, cy: f32, size: f32, ink: u32) {
     tabler(
@@ -1027,6 +1039,7 @@ pub(super) fn skin_quads(
     slim: bool,
     yaw: f32,
     pitch: f32,
+    cape: Option<&crate::launcher_backend::CapeArt>,
 ) -> Vec<([[f32; 2]; 4], f32, u32)> {
     let mut quads = Vec::new();
     if skin.len() < 64 * 64 * 4 {
@@ -1042,6 +1055,37 @@ pub(super) fn skin_quads(
     };
     let add =
         |a: [f32; 3], b: [f32; 3], t: f32| [a[0] + b[0] * t, a[1] + b[1] * t, a[2] + b[2] * t];
+    if let Some(cape) = cape.filter(|cape| (cape.width, cape.height) == (10, 16)) {
+        // The cape hangs from the back of the shoulders, angled clear of the shoe and leg layers.
+        // Both faces share the same projection and depth sort as the skin so the body occludes it.
+        let inner = turn([0.0, -0.19, 1.0])[2] > 0.0;
+        let (pixels, left, step, shade) = if inner {
+            (&cape.inner_rgba, -5.0, 1.0, 0.74)
+        } else {
+            (&cape.rgba, 5.0, -1.0, 0.95)
+        };
+        let corner = |col: f32, row: f32| turn([left + step * col, 7.5 - row, -2.65 - row * 0.19]);
+        for (at, rgba) in pixels.chunks_exact(4).take(160).enumerate() {
+            if rgba[3] == 0 {
+                continue;
+            }
+            let (col, row) = ((at % 10) as f32, (at / 10) as f32);
+            let corners = [
+                corner(col, row),
+                corner(col + 1.0, row),
+                corner(col + 1.0, row + 1.0),
+                corner(col, row + 1.0),
+            ];
+            let depth = corners.iter().map(|p| p[2]).sum::<f32>() / 4.0;
+            let lit = |c: u8| (f32::from(c) * shade).round() as u32;
+            let rgb = (lit(rgba[0]) << 16) | (lit(rgba[1]) << 8) | lit(rgba[2]);
+            quads.push((
+                corners.map(|p| [p[0], p[1]]),
+                depth,
+                color::hex(rgb, rgba[3]),
+            ));
+        }
+    }
     for ((u, v), (w, h, d), c, grow) in player_cuboids(slim) {
         let (hx, hy, hz) = (
             w as f32 / 2.0 + grow,
@@ -1154,9 +1198,10 @@ pub(super) fn draw_skin_3d(
     slim: bool,
     yaw: f32,
     pitch: f32,
+    cape: Option<&crate::launcher_backend::CapeArt>,
 ) {
     let k = p.density / p.batch.scale;
-    for (corners, _, col) in skin_quads(skin, slim, yaw, pitch) {
+    for (corners, _, col) in skin_quads(skin, slim, yaw, pitch, cape) {
         let at = corners.map(|[x, y]| [(cx + x * texel) * k, (cy + y * texel) * k]);
         p.batch.fill_quad(p.atlas, at, col);
     }
