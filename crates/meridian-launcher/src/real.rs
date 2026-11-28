@@ -13,6 +13,7 @@ use std::{
 mod android;
 mod remembered;
 use remembered::{Remembered, Shelf};
+mod appearance;
 mod heads;
 pub(crate) mod profiles;
 mod skin_slots;
@@ -115,6 +116,9 @@ pub struct Real {
     /// The install cache's bytes ([`launch::install_cache_size`]), or [`MEASURING`].
     reclaimable: Arc<AtomicU64>,
     skin_upload: Arc<Mutex<SkinUpload>>,
+    appearance: appearance::Store,
+    appearance_sync: Arc<Mutex<(String, AppearanceSync)>>,
+    appearance_running: Arc<AtomicBool>,
     capes: Arc<Mutex<(u64, CapeState)>>,
     cape_art: account::capes::ArtCache,
     language: Arc<Mutex<Language>>,
@@ -165,6 +169,9 @@ impl Real {
             base_ready: Arc::new(AtomicBool::new(ready)),
             reclaimable: Arc::new(AtomicU64::new(if ready { MEASURING } else { 0 })),
             skin_upload: Arc::default(),
+            appearance: appearance::Store::default(),
+            appearance_sync: Arc::default(),
+            appearance_running: Arc::default(),
             capes: Arc::default(),
             cape_art: account::capes::ArtCache::default(),
             language: Arc::new(Mutex::new(saved_lang)),
@@ -304,8 +311,7 @@ impl Drop for Real {
 }
 
 impl Real {
-    // None loads; Some(None) hides; Some(Some(id)) wears an owned cape.
-    fn cape_worker(&mut self, change: Option<Option<String>>) {
+    fn cape_worker(&mut self) {
         let identity = self.identity.clone();
         let status = self.capes.clone();
         let (uuid, secrets, generation) = {
@@ -345,14 +351,7 @@ impl Real {
                     } else {
                         secrets
                     };
-                    match change {
-                        None => account::capes::inventory(&ep, &secrets, &uuid),
-                        Some(id) => {
-                            account::capes::change(&ep, &secrets, &uuid, id.as_deref(), || {
-                                identity.lock().unwrap().cape_generation == generation
-                            })
-                        }
-                    }
+                    account::capes::inventory(&ep, &secrets, &uuid)
                 })();
                 let mut state = identity.lock().unwrap();
                 if state.cape_generation != generation {
@@ -391,6 +390,34 @@ impl Real {
             );
         }
     }
+}
+
+fn keep_appearance_profile(
+    identity: &Mutex<Identity>,
+    file: Option<&Path>,
+    uuid: &str,
+    profile: account::Account,
+) -> Result<(), String> {
+    if profile.uuid != uuid {
+        return Err("The Minecraft profile did not match the signed-in account.".into());
+    }
+    let mut state = identity.lock().unwrap();
+    let Some(Session::Microsoft(current, _)) = &mut state.session else {
+        return Err("Account changed.".into());
+    };
+    if current.uuid != uuid {
+        return Err("Account changed.".into());
+    }
+    *current = profile;
+    let item = state.session.as_ref().unwrap().remembered();
+    let mut shelf = state.shelf.clone();
+    let i = shelf.active.ok_or("Account changed.")?;
+    shelf.entries[i] = item;
+    state.commit(shelf, file)
+}
+
+fn current_microsoft(identity: &Mutex<Identity>, uuid: &str) -> bool {
+    matches!(&identity.lock().unwrap().session, Some(Session::Microsoft(profile, _)) if profile.uuid == uuid)
 }
 
 impl Backend for Real {
@@ -782,49 +809,29 @@ impl Backend for Real {
             };
             return;
         }
-        let secrets = match &self.identity.lock().unwrap().session {
-            Some(Session::Microsoft(_, secrets)) => secrets.clone(),
-            _ => {
-                // The Skins page offers uploads to Microsoft accounts only: this one's session
-                // didn't come back.
-                *self.skin_upload.lock().unwrap() =
-                    SkinUpload::Failed("Microsoft session expired. Sign in again.".into());
-                return;
-            }
+        let entry = {
+            let state = self.identity.lock().unwrap();
+            state
+                .shelf
+                .active
+                .and_then(|i| state.shelf.entries.get(i).cloned())
         };
-        *self.skin_upload.lock().unwrap() = SkinUpload::Uploading;
-        let (identity, status) = (self.identity.clone(), self.skin_upload.clone());
-        let account_file = self.account_file.clone();
-        let spawned = std::thread::Builder::new()
-            .name("launcher-skin".into())
-            .spawn(move || {
-                let uploaded =
-                    account::skins::upload(&account::Endpoints::live(), &secrets, &png, slim);
-                let done = uploaded.and_then(|profile| {
-                    // Keep the new skin's URL with the account it was for, if it still plays.
-                    let mut state = identity.lock().unwrap();
-                    let item = match &mut state.session {
-                        Some(Session::Microsoft(current, _)) if current.uuid == profile.uuid => {
-                            *current = profile;
-                            state.session.as_ref().unwrap().remembered()
-                        }
-                        _ => return Ok(()),
-                    };
-                    let mut shelf = state.shelf.clone();
-                    if let Some(i) = shelf.active {
-                        shelf.entries[i] = item;
-                    }
-                    state.commit(shelf, account_file.as_deref())
-                });
-                *status.lock().unwrap() = match done {
-                    Ok(()) => SkinUpload::Done,
-                    Err(e) => SkinUpload::Failed(e),
-                };
+        let result = entry
+            .as_ref()
+            .and_then(skin_slots::account_key)
+            .filter(|key| key.starts_with("microsoft-"))
+            .ok_or_else(|| "No Microsoft account selected.".to_owned())
+            .and_then(|key| {
+                if heads::decode(&png).is_none() || png.len() > account::skins::MAX_PNG {
+                    return Err("Choose a 64x64 PNG skin.".into());
+                }
+                self.appearance
+                    .select_skin(&self.root, &key, appearance::Skin { png, slim })
             });
-        if spawned.is_err() {
-            *self.skin_upload.lock().unwrap() =
-                SkinUpload::Failed("Could not start the upload.".into());
-        }
+        *self.skin_upload.lock().unwrap() = match result {
+            Ok(()) => SkinUpload::Done,
+            Err(e) => SkinUpload::Failed(format!("Skin not saved: {e}")),
+        };
     }
 
     fn skin_upload(&self) -> SkinUpload {
@@ -835,23 +842,37 @@ impl Backend for Real {
         if matches!(self.capes(), CapeState::Loading) {
             return;
         }
-        self.cape_worker(None);
+        self.cape_worker();
     }
 
     fn capes(&self) -> CapeState {
         let identity = self.identity.lock().unwrap();
         let state = self.capes.lock().unwrap();
-        if state.0 == identity.cape_generation
-            && matches!(identity.session, Some(Session::Microsoft(..)))
+        if state.0 != identity.cape_generation
+            || !matches!(identity.session, Some(Session::Microsoft(..)))
         {
-            state.1.clone()
-        } else {
-            CapeState::Idle
+            return CapeState::Idle;
         }
+        let mut snapshot = state.1.clone();
+        if let CapeState::Ready(capes) = &mut snapshot
+            && let Some(key) = identity
+                .shelf
+                .active
+                .and_then(|i| identity.shelf.entries.get(i))
+                .and_then(skin_slots::account_key)
+            && let Ok(Some(choice)) = self.appearance.cape(&self.root, &key)
+        {
+            for cape in capes {
+                cape.active = choice.id.as_ref() == Some(&cape.id);
+            }
+        }
+        snapshot
     }
 
     fn cape_art(&self, id: &str) -> Option<CapeArt> {
-        let CapeState::Ready(capes) = self.capes() else { return None };
+        let CapeState::Ready(capes) = self.capes() else {
+            return None;
+        };
         let url = capes.into_iter().find(|cape| cape.id == id)?.url?;
         self.cape_art.get(&url)
     }
@@ -860,15 +881,164 @@ impl Backend for Real {
         self.cape_art.pending()
     }
 
-    fn use_cape(&mut self, id: Option<String>) {
-        let allowed = match self.capes() {
-            CapeState::Ready(capes) => id
-                .as_ref()
-                .is_none_or(|id| capes.iter().any(|c| &c.id == id)),
-            _ => false,
+    fn use_cape(&mut self, id: Option<String>) -> Result<(), String> {
+        let identity = self.identity.lock().unwrap();
+        let status = self.capes.lock().unwrap();
+        let entry = identity
+            .shelf
+            .active
+            .and_then(|i| identity.shelf.entries.get(i))
+            .ok_or("No active account.")?;
+        let key = skin_slots::account_key(entry)
+            .filter(|key| key.starts_with("microsoft-"))
+            .ok_or("No Microsoft account selected.")?;
+        let CapeState::Ready(capes) = &status.1 else {
+            return Err("Load your capes first.".into());
         };
-        if allowed {
-            self.cape_worker(Some(id));
+        if status.0 != identity.cape_generation
+            || !matches!(identity.session, Some(Session::Microsoft(..)))
+        {
+            return Err("Microsoft session is not ready.".into());
+        }
+        if id
+            .as_ref()
+            .is_some_and(|id| !capes.iter().any(|cape| &cape.id == id))
+        {
+            return Err("This cape is not owned by this account.".into());
+        }
+        let active = capes
+            .iter()
+            .find(|cape| cape.active)
+            .map(|cape| cape.id.clone());
+        self.appearance.select_cape(&self.root, &key, id, active)
+    }
+
+    fn start_appearance_sync(&mut self) {
+        let (uuid, secrets, key) = {
+            let state = self.identity.lock().unwrap();
+            let Some(key) = state
+                .shelf
+                .active
+                .and_then(|i| state.shelf.entries.get(i))
+                .and_then(skin_slots::account_key)
+                .filter(|key| key.starts_with("microsoft-"))
+            else {
+                return;
+            };
+            let Some(Session::Microsoft(profile, secrets)) = &state.session else {
+                *self.appearance_sync.lock().unwrap() = (
+                    key,
+                    AppearanceSync::Failed("Microsoft session is not ready. Sign in again.".into()),
+                );
+                return;
+            };
+            (profile.uuid.clone(), secrets.clone(), key)
+        };
+        let mut status = self.appearance_sync.lock().unwrap();
+        if status.0 == key && status.1 == AppearanceSync::Syncing {
+            return;
+        }
+        match self.appearance.pending(&self.root, &key) {
+            Ok(false) => {
+                *status = (key, AppearanceSync::Idle);
+                return;
+            }
+            Err(error) => {
+                *status = (key, AppearanceSync::Failed(error));
+                return;
+            }
+            Ok(true) => {}
+        }
+        if self.appearance_running.swap(true, Relaxed) {
+            *status = (
+                key,
+                AppearanceSync::Failed(
+                    "Another account is syncing. Press Play again shortly.".into(),
+                ),
+            );
+            return;
+        }
+        *status = (key.clone(), AppearanceSync::Syncing);
+        drop(status);
+        let running = self.appearance_running.clone();
+        let (identity, appearance, status, root, file, capes) = (
+            self.identity.clone(),
+            self.appearance.clone(),
+            self.appearance_sync.clone(),
+            self.root.clone(),
+            self.account_file.clone(),
+            self.capes.clone(),
+        );
+        let worker_key = key.clone();
+        let spawned = std::thread::Builder::new().name("launcher-appearance".into()).spawn(move || {
+            let ep = account::Endpoints::live();
+            let result = (|| {
+                let secrets = if secrets.expired() {
+                    let client = account::client_id().ok_or(account::NOT_CONFIGURED)?;
+                    let ms = account::refresh(&ep, &client, secrets.refresh_token())?;
+                    let (profile, refreshed) = account::finish_sign_in(&ep, ms)?;
+                    if profile.uuid != uuid { return Err("Account changed.".into()); }
+                    let mut state = identity.lock().unwrap();
+                    if !matches!(&state.session, Some(Session::Microsoft(current, _)) if current.uuid == uuid) { return Err("Account changed.".into()); }
+                    let session = Session::Microsoft(profile, refreshed.clone());
+                    let mut shelf = state.shelf.clone();
+                    let i = shelf.active.ok_or("Account changed.")?;
+                    shelf.entries[i] = session.remembered();
+                    state.commit(shelf, file.as_deref())?;
+                    state.session = Some(session);
+                    refreshed
+                } else { secrets };
+                appearance.apply(&root, &worker_key,
+                    |skin| {
+                        if !current_microsoft(&identity, &uuid) { return Err("Account changed.".into()); }
+                        let profile = account::skins::upload(&ep, &secrets, &skin.png, skin.slim)?;
+                        keep_appearance_profile(&identity, file.as_deref(), &uuid, profile)
+                    },
+                    |cape| {
+                        if !current_microsoft(&identity, &uuid) { return Err("Account changed.".into()); }
+                        let list = account::capes::change(&ep, &secrets, &uuid, cape.id.as_deref(), || current_microsoft(&identity, &uuid))?;
+                        let mut identity = identity.lock().unwrap();
+                        let Some(Session::Microsoft(profile, _)) = &mut identity.session else { return Err("Account changed.".into()); };
+                        if profile.uuid != uuid { return Err("Account changed.".into()); }
+                        profile.cape = list.iter().find(|c| c.active).and_then(|c| c.url.clone());
+                        let item = identity.session.as_ref().unwrap().remembered();
+                        let mut shelf = identity.shelf.clone();
+                        let i = shelf.active.ok_or("Account changed.")?;
+                        shelf.entries[i] = item;
+                        identity.commit(shelf, file.as_deref())?;
+                        let generation = identity.cape_generation;
+                        *capes.lock().unwrap() = (generation, CapeState::Ready(list));
+                        Ok(())
+                    }
+                )
+            })();
+            running.store(false, Relaxed);
+            let mut status = status.lock().unwrap();
+            if status.0 == worker_key {
+                status.1 = match result { Ok(()) => AppearanceSync::Idle, Err(error) => AppearanceSync::Failed(error) };
+            }
+        });
+        if spawned.is_err() {
+            self.appearance_running.store(false, Relaxed);
+            *self.appearance_sync.lock().unwrap() = (
+                key,
+                AppearanceSync::Failed("Could not start appearance sync.".into()),
+            );
+        }
+    }
+
+    fn appearance_sync(&self) -> AppearanceSync {
+        let identity = self.identity.lock().unwrap();
+        let key = identity
+            .shelf
+            .active
+            .and_then(|i| identity.shelf.entries.get(i))
+            .and_then(skin_slots::account_key);
+        let status = self.appearance_sync.lock().unwrap();
+        if key.as_deref() == Some(&status.0) {
+            status.1.clone()
+        } else {
+            AppearanceSync::Idle
         }
     }
 
@@ -940,7 +1110,19 @@ impl Backend for Real {
             *self.skin_upload.lock().unwrap() = SkinUpload::Failed(format!("Skin not saved: {e}"));
             return;
         }
-        self.use_skin(png, slim);
+        if let Some(key) =
+            skin_slots::account_key(&entry).filter(|key| key.starts_with("microsoft-"))
+        {
+            let result =
+                self.appearance
+                    .select_skin(&self.root, &key, appearance::Skin { png, slim });
+            *self.skin_upload.lock().unwrap() = match result {
+                Ok(()) => SkinUpload::Done,
+                Err(e) => SkinUpload::Failed(format!("Skin not saved: {e}")),
+            };
+        } else {
+            self.use_skin(png, slim);
+        }
     }
 
     fn game_args(&self) -> String {

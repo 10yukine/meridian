@@ -163,12 +163,17 @@ impl MobileLauncher {
         let upload_status = if !ms_or_offline {
             None
         } else if self.skin_uploading {
-            Some((tr("Putting it on…").to_owned(), palette::muted()))
+            Some((tr("Saving…").to_owned(), palette::muted()))
         } else {
             match &upload {
                 SkinUpload::Failed(why) => Some((why.clone(), col_danger)),
                 SkinUpload::Done if !slot_dirty => {
-                    Some((tr("Skin updated.").to_owned(), col_success))
+                    let label = if microsoft {
+                        tr("Saved for Play.")
+                    } else {
+                        tr("Skin updated.")
+                    };
+                    Some((label.to_owned(), col_success))
                 }
                 _ => None,
             }

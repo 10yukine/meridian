@@ -1055,35 +1055,98 @@ pub(super) fn skin_quads(
     };
     let add =
         |a: [f32; 3], b: [f32; 3], t: f32| [a[0] + b[0] * t, a[1] + b[1] * t, a[2] + b[2] * t];
-    if let Some(cape) = cape.filter(|cape| (cape.width, cape.height) == (10, 16)) {
-        // The cape hangs from the back of the shoulders, angled clear of the shoe and leg layers.
-        // Both faces share the same projection and depth sort as the skin so the body occludes it.
-        let inner = turn([0.0, -0.19, 1.0])[2] > 0.0;
-        let (pixels, left, step, shade) = if inner {
-            (&cape.inner_rgba, -5.0, 1.0, 0.74)
-        } else {
-            (&cape.rgba, 5.0, -1.0, 0.95)
-        };
-        let corner = |col: f32, row: f32| turn([left + step * col, 7.5 - row, -2.65 - row * 0.19]);
-        for (at, rgba) in pixels.chunks_exact(4).take(160).enumerate() {
-            if rgba[3] == 0 {
+    if let Some(cape) =
+        cape.filter(|cape| (cape.width, cape.height) == (10, 16) && cape.edge_rgba.len() == 208)
+    {
+        // Rest a one-texel-deep cape against the shoulders and tilt the hem away from the legs.
+        let (sin_c, cos_c) = 17.0_f32.to_radians().sin_cos();
+        let hinge = |[x, y, z]: [f32; 3]| [x, y * cos_c - z * sin_c, y * sin_c + z * cos_c];
+        let project = |local| turn(add(hinge(local), [0.0, 7.5, -2.8], 1.0));
+        let down = [0.0, -16.0, 0.0];
+        let left = [-10.0, 0.0, 0.0];
+        let edge = &cape.edge_rgba[..];
+        // Match each physical face to its strip in the Minecraft cape atlas.
+        let faces = [
+            (
+                &cape.rgba[..],
+                10,
+                [5.0, 0.0, -0.5],
+                left,
+                down,
+                [0.0, 0.0, -1.0],
+            ),
+            (
+                &cape.inner_rgba[..],
+                10,
+                [-5.0, 0.0, 0.5],
+                [10.0, 0.0, 0.0],
+                down,
+                [0.0, 0.0, 1.0],
+            ),
+            (
+                &edge[..64],
+                1,
+                [5.0, 0.0, 0.5],
+                [0.0, 0.0, -1.0],
+                down,
+                [1.0, 0.0, 0.0],
+            ),
+            (
+                &edge[64..128],
+                1,
+                [-5.0, 0.0, -0.5],
+                [0.0, 0.0, 1.0],
+                down,
+                [-1.0, 0.0, 0.0],
+            ),
+            (
+                &edge[128..168],
+                10,
+                [5.0, 0.0, -0.5],
+                left,
+                [0.0, 0.0, 1.0],
+                [0.0, 1.0, 0.0],
+            ),
+            (
+                &edge[168..],
+                10,
+                [5.0, -16.0, 0.5],
+                left,
+                [0.0, 0.0, -1.0],
+                [0.0, -1.0, 0.0],
+            ),
+        ];
+        for (pixels, width, origin, cols, rows, normal) in faces {
+            let n = turn(hinge(normal));
+            if n[2] <= 1e-3 {
                 continue;
             }
-            let (col, row) = ((at % 10) as f32, (at / 10) as f32);
-            let corners = [
-                corner(col, row),
-                corner(col + 1.0, row),
-                corner(col + 1.0, row + 1.0),
-                corner(col, row + 1.0),
-            ];
-            let depth = corners.iter().map(|p| p[2]).sum::<f32>() / 4.0;
-            let lit = |c: u8| (f32::from(c) * shade).round() as u32;
-            let rgb = (lit(rgba[0]) << 16) | (lit(rgba[1]) << 8) | lit(rgba[2]);
-            quads.push((
-                corners.map(|p| [p[0], p[1]]),
-                depth,
-                color::hex(rgb, rgba[3]),
-            ));
+            let height = pixels.len() / (4 * width);
+            let shade = 0.5 + 0.5 * (0.6 * -n[1] + 0.8 * n[2]).clamp(0.0, 1.0);
+            let dx = 1.0 / width as f32;
+            let dy = 1.0 / height as f32;
+            let corner = |col, row| project(add(add(origin, cols, col), rows, row));
+            for (index, rgba) in pixels.chunks_exact(4).enumerate() {
+                if rgba[3] == 0 {
+                    continue;
+                }
+                let col = (index % width) as f32 * dx;
+                let row = (index / width) as f32 * dy;
+                let corners = [
+                    corner(col, row),
+                    corner(col + dx, row),
+                    corner(col + dx, row + dy),
+                    corner(col, row + dy),
+                ];
+                let depth = corners.iter().map(|p| p[2]).sum::<f32>() / 4.0;
+                let lit = |c: u8| (f32::from(c) * shade).round() as u32;
+                let rgb = (lit(rgba[0]) << 16) | (lit(rgba[1]) << 8) | lit(rgba[2]);
+                quads.push((
+                    corners.map(|p| [p[0], p[1]]),
+                    depth,
+                    color::hex(rgb, rgba[3]),
+                ));
+            }
         }
     }
     for ((u, v), (w, h, d), c, grow) in player_cuboids(slim) {

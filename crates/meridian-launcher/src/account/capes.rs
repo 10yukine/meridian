@@ -153,28 +153,39 @@ fn decode_art(png: &[u8]) -> Option<crate::CapeArt> {
     let mut pixels = vec![0; reader.output_buffer_size()?];
     let frame = reader.next_frame(&mut pixels).ok()?;
     let channels = frame.color_type.samples();
+    let pixel = |x: usize, y: usize| -> Option<[u8; 4]> {
+        let at = y * scale * frame.line_size + x * scale * channels;
+        match &pixels[at..at + channels] {
+            [r, g, b, a] => Some([*r, *g, *b, *a]),
+            [r, g, b] => Some([*r, *g, *b, 255]),
+            [l, a] => Some([*l, *l, *l, *a]),
+            [l] => Some([*l, *l, *l, 255]),
+            _ => None,
+        }
+    };
     let crop = |left: usize| -> Option<std::sync::Arc<[u8]>> {
         let mut rgba = Vec::with_capacity(10 * 16 * 4);
         for y in 1..17 {
             for x in left..left + 10 {
-                let at = y * scale * frame.line_size + x * scale * channels;
-                let color = match &pixels[at..at + channels] {
-                    [r, g, b, a] => [*r, *g, *b, *a],
-                    [r, g, b] => [*r, *g, *b, 255],
-                    [l, a] => [*l, *l, *l, *a],
-                    [l] => [*l, *l, *l, 255],
-                    _ => return None,
-                };
-                rgba.extend_from_slice(&color);
+                rgba.extend_from_slice(&pixel(x, y)?);
             }
         }
         Some(rgba.into())
     };
+    let mut edges = Vec::with_capacity(52 * 4);
+    for (x, y) in (1..17).map(|y| (0, y))
+        .chain((1..17).map(|y| (11, y)))
+        .chain((1..11).map(|x| (x, 0)))
+        .chain((11..21).map(|x| (x, 0)))
+    {
+        edges.extend_from_slice(&pixel(x, y)?);
+    }
     Some(crate::CapeArt {
         width: 10,
         height: 16,
         rgba: crop(1)?,
         inner_rgba: crop(12)?,
+        edge_rgba: edges.into(),
     })
 }
 
@@ -381,6 +392,14 @@ mod tests {
             assert_eq!(art.inner_rgba.len(), 640);
             assert_eq!(&art.inner_rgba[..4], &[12 * scale, scale, 7, 255]);
             assert_eq!(&art.inner_rgba[636..], &[21 * scale, 16 * scale, 7, 255]);
+            assert_eq!(art.edge_rgba.len(), 52 * 4);
+            let positions = (1..17).map(|y| (0, y))
+                .chain((1..17).map(|y| (11, y)))
+                .chain((1..11).map(|x| (x, 0)))
+                .chain((11..21).map(|x| (x, 0)));
+            for (actual, (x, y)) in art.edge_rgba.chunks_exact(4).zip(positions) {
+                assert_eq!(actual, &[x * scale, y * scale, 7, 255]);
+            }
         }
         assert!(decode_art(b"not png").is_none());
         assert!(decode_art(&vec![0; MAX_ART_BYTES as usize + 1]).is_none());

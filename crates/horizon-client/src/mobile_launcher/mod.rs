@@ -23,9 +23,9 @@ mod widgets;
 
 use crate::launcher_backend::update::{Checker as UpdateChecker, State as UpdateState};
 use crate::launcher_backend::{
-    Account, Backend, CapeState, ELY_SKINS, GameOptions, ImportKind, Language, LanguageDownload,
-    ModInfo, ModSearch, NEEDS_OWNER, PickedSkin, Profile, ProfileState, SKIN_SLOTS, Setup, SignIn,
-    SkinUpload, VANILLA,
+    Account, AppearanceSync, Backend, CapeState, ELY_SKINS, GameOptions, ImportKind, Language,
+    LanguageDownload, ModInfo, ModSearch, NEEDS_OWNER, PickedSkin, Profile, ProfileState,
+    SKIN_SLOTS, Setup, SignIn, SkinUpload, VANILLA,
     i18n::{self, tr, trf},
 };
 use crate::menu_style;
@@ -340,6 +340,7 @@ pub struct MobileLauncher {
     settings_scroll_max: Cell<f32>,
     skin_drag_bounds: Cell<Option<(f32, f32, f32, f32)>>,
     skin_drag: bool,
+    play_with_last_appearance: bool,
     cape_strip_bounds: Cell<Option<((f32, f32, f32, f32), f32)>>,
     cape_scroll: Cell<f32>,
     cape_drag: bool,
@@ -511,6 +512,7 @@ impl MobileLauncher {
             settings_scroll_max: Cell::new(0.0),
             skin_drag_bounds: Cell::new(None),
             skin_drag: true,
+            play_with_last_appearance: false,
             cape_strip_bounds: Cell::new(None),
             cape_scroll: Cell::new(0.0),
             cape_drag: false,
@@ -586,6 +588,7 @@ impl MobileLauncher {
 
     /// Selects the active account's worn skin slot (or slot 1) and matches the arms switch to it.
     fn sync_skin_account(&mut self) {
+        self.play_with_last_appearance = false;
         self.cape_scroll.set(0.0);
         self.skin_pick = None;
         self.skin_error = None;
@@ -612,8 +615,9 @@ impl MobileLauncher {
             .unwrap_or(false);
     }
 
-    /// Saves and equips `png` into `slot_idx` with `slim` arms, marking upload in progress.
+    /// Saves and equips the local slot selection.
     fn auto_save_skin(&mut self, slot_idx: usize, png: Vec<u8>, slim: bool) {
+        self.play_with_last_appearance = false;
         self.skin_slim = slim;
         self.skin_slim_edited = false;
         self.skin_retry = false;
@@ -976,6 +980,26 @@ impl MobileLauncher {
 
     pub fn backend(&self) -> &dyn Backend {
         self.backend.as_ref()
+    }
+
+    pub fn start_play_appearance_sync(&mut self) {
+        if !self.play_with_last_appearance {
+            self.backend.start_appearance_sync();
+        }
+    }
+
+    pub fn play_appearance_sync(&self) -> AppearanceSync {
+        if self.play_with_last_appearance {
+            AppearanceSync::Idle
+        } else {
+            self.backend.appearance_sync()
+        }
+    }
+
+    pub fn play_appearance_failed(&mut self, reason: String) {
+        self.play_with_last_appearance = true;
+        self.route = Route::Home;
+        self.note(reason);
     }
 
     fn clear_ely_secrets(&mut self) {
@@ -1375,14 +1399,20 @@ impl MobileLauncher {
             }
             ButtonId::UseCape(index) => {
                 if let CapeState::Ready(capes) = self.backend.capes() {
-                    match index {
-                        Some(index) => {
-                            if let Some(cape) = capes.get(index).filter(|cape| !cape.active) {
-                                self.backend.use_cape(Some(cape.id.clone()));
-                            }
+                    let selection = match index {
+                        Some(index) => capes
+                            .get(index)
+                            .filter(|cape| !cape.active)
+                            .map(|cape| Some(cape.id.clone())),
+                        None if capes.iter().any(|cape| cape.active) => Some(None),
+                        None => None,
+                    };
+                    if let Some(selection) = selection {
+                        self.play_with_last_appearance = false;
+                        self.skin_error = self.backend.use_cape(selection).err();
+                        if self.skin_error.is_some() {
+                            self.cape_modal_open = false;
                         }
-                        None if capes.iter().any(|cape| cape.active) => self.backend.use_cape(None),
-                        None => {}
                     }
                 }
             }
@@ -3144,7 +3174,13 @@ impl MobileLauncher {
 
         // 3. Bottom-right: Primary Play / Install CTA
         let base_ready = matches!(setup, Setup::Ready);
-        if self.compiling_mods {
+        let syncing = matches!(self.play_appearance_sync(), AppearanceSync::Syncing);
+        let play_label = if self.play_with_last_appearance {
+            tr("Play anyway")
+        } else {
+            tr("Play")
+        };
+        if self.compiling_mods || syncing {
             draw_button(
                 ui,
                 hits,
@@ -3154,7 +3190,11 @@ impl MobileLauncher {
                 play_w,
                 bar_h,
                 Tone::Banner,
-                tr("Compiling mods…"),
+                if syncing {
+                    tr("Syncing appearance…")
+                } else {
+                    tr("Compiling mods…")
+                },
             );
         } else if account.is_none() {
             draw_play_button(
@@ -3221,7 +3261,7 @@ impl MobileLauncher {
                     by,
                     play_w,
                     bar_h,
-                    tr("Play"),
+                    play_label,
                     true,
                 ),
             }
@@ -3289,7 +3329,7 @@ impl MobileLauncher {
                     by,
                     play_w,
                     bar_h,
-                    tr("Play"),
+                    play_label,
                     true,
                 ),
             }

@@ -112,10 +112,11 @@ impl Backend for StubBackend {
         CapeState::Ready(self.capes.clone())
     }
 
-    fn use_cape(&mut self, id: Option<String>) {
+    fn use_cape(&mut self, id: Option<String>) -> Result<(), String> {
         for cape in &mut self.capes {
             cape.active = id.as_deref() == Some(cape.id.as_str());
         }
+        Ok(())
     }
 
     fn account(&self) -> Option<Account> {
@@ -2631,14 +2632,20 @@ fn cape_turns_with_the_player_and_uses_each_face() {
         height: 16,
         rgba: [255, 0, 0, 255].repeat(160).into(),
         inner_rgba: [0, 255, 0, 255].repeat(160).into(),
+        edge_rgba: [0, 0, 255, 255].repeat(52).into(),
     };
     let front = skin_quads(&skin, false, 0.0, 0.0, Some(&cape));
     let back = skin_quads(&skin, false, std::f32::consts::PI, 0.0, Some(&cape));
-    assert_eq!(front.len(), 160);
-    assert_eq!(back.len(), 160);
+    assert_eq!(front.len(), 170);
+    assert_eq!(back.len(), 170);
     assert!(front.iter().all(|q| q.1 < 0.0));
     assert!(back.iter().all(|q| q.1 > 0.0));
     assert_ne!(front[0].2, back[0].2);
+    for yaw in [-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2] {
+        let edge = skin_quads(&skin, false, yaw, 0.0, Some(&cape));
+        assert_eq!(edge.len(), 16);
+        assert!(edge.iter().all(|q| (q.0[1][0] - q.0[0][0]).abs() > 0.9));
+    }
 }
 
 #[test]

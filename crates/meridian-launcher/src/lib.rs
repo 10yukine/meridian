@@ -277,6 +277,8 @@ pub struct CapeArt {
     pub rgba: std::sync::Arc<[u8]>,
     /// Opposite 10x16 panel, in the atlas's original left-to-right order.
     pub inner_rgba: std::sync::Arc<[u8]>,
+    /// Four edge strips: left, right, top, bottom (16, 16, 10, 10 pixels).
+    pub edge_rgba: std::sync::Arc<[u8]>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -285,6 +287,15 @@ pub enum CapeState {
     Idle,
     Loading,
     Ready(Vec<Cape>),
+    Failed(String),
+}
+
+/// Progress of saving the selected Microsoft appearance before Play.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum AppearanceSync {
+    #[default]
+    Idle,
+    Syncing,
     Failed(String),
 }
 
@@ -369,7 +380,11 @@ pub trait Backend: Send {
         false
     }
     /// Wear an owned cape, or hide the current cape with None.
-    fn use_cape(&mut self, _id: Option<String>) {}
+    fn use_cape(&mut self, _id: Option<String>) -> Result<(), String> {
+        Err("Cape selection is unavailable.".into())
+    }
+    fn start_appearance_sync(&mut self) {}
+    fn appearance_sync(&self) -> AppearanceSync { AppearanceSync::Idle }
     /// The account's whole skin (64x64 RGBA, once loaded) and whether its arms are slim.
     fn player_skin(&self, _account: &Account) -> Option<(std::sync::Arc<[u8]>, bool)> {
         None

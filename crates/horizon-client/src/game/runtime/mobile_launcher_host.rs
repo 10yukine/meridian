@@ -6,7 +6,8 @@
 //! that process plays.
 use super::*;
 use horizon_client::launcher_backend::{
-    Account, ImportKind, Real, Setup, Stage, VANILLA, controls_art, diagnostics, files,
+    Account, AppearanceSync, ImportKind, Real, Setup, Stage, VANILLA, controls_art, diagnostics,
+    files,
     launch::{self, Launch},
     profile_dir,
 };
@@ -285,6 +286,7 @@ impl Host {
                     self.screen.game_args_refused(error);
                     return;
                 }
+                self.screen.start_play_appearance_sync();
                 let profile_dir = horizon_client::launcher_backend::profile_dir(
                     &self.root,
                     &self.screen.backend().selected_profile(),
@@ -316,9 +318,11 @@ impl Host {
                 }
                 let writing_files =
                     matches!(&self.game_files, GameFiles::Writing(job) if !job.is_finished());
-                if self.mod_compile.is_some() || writing_files {
+                let appearance_pending =
+                    !matches!(self.screen.play_appearance_sync(), AppearanceSync::Idle);
+                if self.mod_compile.is_some() || writing_files || appearance_pending {
                     self.play_requested_at.get_or_insert_with(Instant::now);
-                    if self.mod_compile.is_none() {
+                    if self.mod_compile.is_none() && !appearance_pending {
                         self.screen.note(horizon_client::launcher_backend::i18n::tr(
                             "Finishing game files…",
                         ));
@@ -1002,7 +1006,19 @@ impl ApplicationHandler for Host {
                 self.dirty = true;
             }
         }
-        if self.mod_compile.is_none()
+        let appearance_ready = match self.screen.play_appearance_sync() {
+            AppearanceSync::Idle => true,
+            AppearanceSync::Syncing => false,
+            AppearanceSync::Failed(reason) => {
+                if self.play_requested_at.take().is_some() {
+                    self.screen.play_appearance_failed(reason);
+                    self.dirty = true;
+                }
+                false
+            }
+        };
+        if appearance_ready
+            && self.mod_compile.is_none()
             && self.play_requested_at.is_some_and(|at| {
                 matches!(self.game_files, GameFiles::Done)
                     || now.saturating_duration_since(at) >= MAX_FILE_WAIT
