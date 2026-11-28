@@ -26,6 +26,146 @@ fn texture(url: &str) -> Option<String> {
         .then(|| format!("https://textures.minecraft.net/texture/{hash}"))
 }
 
+// These are public textures, fetched separately from the authenticated profile request.
+const MAX_ART_BYTES: u64 = 256 * 1024;
+const MAX_ART_ENTRIES: usize = 64;
+const MAX_ART_WORKERS: usize = 4;
+
+enum ArtStatus {
+    Loading,
+    Ready(crate::CapeArt),
+    RetryAt(std::time::Instant),
+}
+
+#[derive(Default)]
+pub(crate) struct ArtCache(std::sync::Arc<std::sync::Mutex<Vec<(String, ArtStatus)>>>);
+
+impl ArtCache {
+    pub(crate) fn get(&self, url: &str) -> Option<crate::CapeArt> {
+        // Validate again at the network boundary, including exact HTTPS normalization.
+        if texture(url).as_deref() != Some(url) {
+            return None;
+        }
+        let mut entries = self.0.lock().unwrap();
+        if let Some((_, status)) = entries.iter().find(|(key, _)| key == url) {
+            match status {
+                ArtStatus::Ready(art) => return Some(art.clone()),
+                ArtStatus::Loading => return None,
+                ArtStatus::RetryAt(at) if *at > std::time::Instant::now() => return None,
+                ArtStatus::RetryAt(_) => {}
+            }
+        }
+        if entries
+            .iter()
+            .filter(|(_, s)| matches!(s, ArtStatus::Loading))
+            .count()
+            >= MAX_ART_WORKERS
+        {
+            return None;
+        }
+        if let Some((_, status)) = entries.iter_mut().find(|(key, _)| key == url) {
+            *status = ArtStatus::Loading;
+        } else {
+            if entries.len() >= MAX_ART_ENTRIES {
+                let index = entries
+                    .iter()
+                    .position(|(_, s)| !matches!(s, ArtStatus::Loading))?;
+                entries.remove(index);
+            }
+            entries.push((url.to_owned(), ArtStatus::Loading));
+        }
+        let cache = self.0.clone();
+        let url = url.to_owned();
+        let worker_url = url.clone();
+        if std::thread::Builder::new()
+            .name("launcher-cape-art".into())
+            .spawn(move || {
+                let art = fetch_art(&worker_url);
+                if let Some((_, status)) = cache
+                    .lock()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|(key, _)| key == &worker_url)
+                {
+                    *status = art.map_or_else(
+                        || {
+                            ArtStatus::RetryAt(
+                                std::time::Instant::now() + std::time::Duration::from_secs(60),
+                            )
+                        },
+                        ArtStatus::Ready,
+                    );
+                }
+            })
+            .is_err()
+        {
+            if let Some((_, status)) = entries.iter_mut().find(|(key, _)| key == &url) {
+                *status = ArtStatus::RetryAt(
+                    std::time::Instant::now() + std::time::Duration::from_secs(60),
+                );
+            }
+        }
+        None
+    }
+}
+
+fn fetch_art(url: &str) -> Option<crate::CapeArt> {
+    use std::io::Read;
+    let response = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .get(url)
+        .call()
+        .ok()?;
+    let mut png = Vec::new();
+    response
+        .into_reader()
+        .take(MAX_ART_BYTES + 1)
+        .read_to_end(&mut png)
+        .ok()?;
+    decode_art(&png)
+}
+
+fn decode_art(png: &[u8]) -> Option<crate::CapeArt> {
+    use std::io::Cursor;
+    if png.len() as u64 > MAX_ART_BYTES {
+        return None;
+    }
+    let mut decoder = png::Decoder::new(Cursor::new(png));
+    decoder.set_limits(png::Limits { bytes: 512 * 1024 });
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let (width, height) = (reader.info().width, reader.info().height);
+    // Minecraft's cape atlas is 64x32 (or an integer-resolution multiple).
+    if width < 64 || width > 256 || width % 64 != 0 || height != width / 2 {
+        return None;
+    }
+    let scale = (width / 64) as usize;
+    let mut pixels = vec![0; reader.output_buffer_size()?];
+    let frame = reader.next_frame(&mut pixels).ok()?;
+    let channels = frame.color_type.samples();
+    let mut rgba = Vec::with_capacity(10 * 16 * 4);
+    for y in 1..17 {
+        for x in 1..11 {
+            let at = y * scale * frame.line_size + x * scale * channels;
+            let color = match &pixels[at..at + channels] {
+                [r, g, b, a] => [*r, *g, *b, *a],
+                [r, g, b] => [*r, *g, *b, 255],
+                [l, a] => [*l, *l, *l, *a],
+                [l] => [*l, *l, *l, 255],
+                _ => return None,
+            };
+            rgba.extend_from_slice(&color);
+        }
+    }
+    Some(crate::CapeArt {
+        width: 10,
+        height: 16,
+        rgba: rgba.into(),
+    })
+}
+
 pub(crate) fn inventory(
     ep: &Endpoints,
     secrets: &Secrets,
@@ -197,6 +337,75 @@ mod tests {
         assert_eq!(
             serde_json::from_slice::<Value>(&seen[2].2).unwrap(),
             json!({"capeId":"owned"})
+        );
+    }
+
+    #[test]
+    fn cape_art_crop_and_limits() {
+        fn encode(width: u32, height: u32) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            {
+                let mut encoder = png::Encoder::new(&mut bytes, width, height);
+                encoder.set_color(png::ColorType::Rgba);
+                encoder.set_depth(png::BitDepth::Eight);
+                let mut writer = encoder.write_header().unwrap();
+                let mut data = vec![0; (width * height * 4) as usize];
+                for y in 0..height {
+                    for x in 0..width {
+                        let i = ((y * width + x) * 4) as usize;
+                        data[i..i + 4].copy_from_slice(&[x as u8, y as u8, 7, 255]);
+                    }
+                }
+                writer.write_image_data(&data).unwrap();
+            }
+            bytes
+        }
+        for size in [64, 128, 256] {
+            let art = decode_art(&encode(size, size / 2)).unwrap();
+            let scale = (size / 64) as u8;
+            assert_eq!((art.width, art.height, art.rgba.len()), (10, 16, 640));
+            assert_eq!(&art.rgba[..4], &[scale, scale, 7, 255]);
+            assert_eq!(&art.rgba[636..], &[10 * scale, 16 * scale, 7, 255]);
+        }
+        assert!(decode_art(b"not png").is_none());
+        assert!(decode_art(&vec![0; MAX_ART_BYTES as usize + 1]).is_none());
+        assert!(decode_art(&encode(64, 64)).is_none());
+        assert!(decode_art(&encode(512, 256)).is_none());
+    }
+
+    #[test]
+    fn artwork_request_has_no_authorization_and_rejects_oversize() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/texture", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut headers = String::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                headers.push_str(&line);
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                MAX_ART_BYTES + 1
+            )
+            .unwrap();
+            let _ = stream.write_all(&vec![0; MAX_ART_BYTES as usize + 1]);
+            headers
+        });
+        assert!(fetch_art(&url).is_none());
+        assert!(
+            !server
+                .join()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("authorization:")
         );
     }
 

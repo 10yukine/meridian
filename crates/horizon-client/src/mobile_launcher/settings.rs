@@ -1093,6 +1093,21 @@ impl MobileLauncher {
                 value(ui, cy, row_h, Face::Mono, 11.5, version, palette::body());
             }
             if let Some(cy) = rows.next(row_h, row_h) {
+                use crate::launcher_backend::update::State;
+                let (id, label, tone) = match self.updates.state() {
+                    State::Available(_) => {
+                        (ButtonId::OpenUpdates, tr("Update available"), Tone::Banner)
+                    }
+                    _ => (
+                        ButtonId::CheckUpdates,
+                        tr("Check for updates"),
+                        Tone::Secondary,
+                    ),
+                };
+                name(ui, cy, row_h, tr("Updates"));
+                buttons(ui, hits, cy, row_h, &[(id, label, tone)]);
+            }
+            if let Some(cy) = rows.next(row_h, row_h) {
                 name(ui, cy, row_h, tr("Open Source"));
                 let links = [
                     (ButtonId::OpenSourceCode, tr("Source Code"), Tone::Secondary),

@@ -269,6 +269,14 @@ pub struct Cape {
     pub active: bool,
 }
 
+/// Decoded front of a cape, in row-major RGBA pixels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapeArt {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: std::sync::Arc<[u8]>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum CapeState {
     #[default]
@@ -349,6 +357,10 @@ pub trait Backend: Send {
     fn load_capes(&mut self) {}
     fn capes(&self) -> CapeState {
         CapeState::Idle
+    }
+    /// Starts loading an owned cape's artwork and returns it once available.
+    fn cape_art(&self, _id: &str) -> Option<CapeArt> {
+        None
     }
     /// Wear an owned cape, or hide the current cape with None.
     fn use_cape(&mut self, _id: Option<String>) {}
@@ -566,6 +578,7 @@ pub mod files;
 pub mod game_settings;
 pub mod i18n;
 pub mod launch;
+pub mod update;
 mod mojang;
 mod real;
 mod sources;

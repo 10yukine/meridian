@@ -18,8 +18,10 @@ mod motion;
 mod settings;
 #[cfg(test)]
 mod tests;
+mod updates;
 mod widgets;
 
+use crate::launcher_backend::update::{Checker as UpdateChecker, State as UpdateState};
 use crate::launcher_backend::{
     Account, Backend, CapeState, ELY_SKINS, GameOptions, ImportKind, Language, LanguageDownload,
     ModInfo, ModSearch, NEEDS_OWNER, PickedSkin, Profile, ProfileState, SKIN_SLOTS, Setup, SignIn,
@@ -136,6 +138,13 @@ enum Route {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProfileContent {
+    Mods,
+    Packs,
+    Shaders,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AuthForm {
     Offline,
     Ely,
@@ -197,6 +206,10 @@ enum ButtonId {
     // System health modal
     OpenHealthModal,
     CloseHealthModal,
+    CheckUpdates,
+    OpenUpdates,
+    CloseUpdates,
+    OpenReleasePage,
     OpenCapes,
     CloseCapes,
     RetryCapes,
@@ -223,6 +236,7 @@ enum ButtonId {
     OpenProfileModDetails(usize),
     OpenRegistryModDetails(usize),
     CloseModDetails,
+    SelectProfileContent(ProfileContent),
     RegistryModsNext,
     // Overlays
     CloseProfilePopup,
@@ -289,6 +303,8 @@ pub struct MobileLauncher {
     language_step: Cell<f32>,
     install_modal_open: bool,
     health_modal_open: bool,
+    updates: UpdateChecker,
+    updates_open: bool,
     cape_modal_open: bool,
     cape_page: usize,
     last_capes: CapeState,
@@ -368,6 +384,7 @@ pub struct MobileLauncher {
     mod_search_query: String,
     mod_search_focused: bool,
     mod_details: Option<ModInfo>,
+    profile_content: ProfileContent,
     mod_registry_page: usize,
     mods_error: Option<String>,
     // Modals: the profile to delete, its id and name.
@@ -458,6 +475,8 @@ impl MobileLauncher {
             language_step: Cell::new(36.0),
             install_modal_open: false,
             health_modal_open: false,
+            updates: UpdateChecker::default(),
+            updates_open: false,
             cape_modal_open: false,
             cape_page: 0,
             last_capes: CapeState::Idle,
@@ -517,6 +536,7 @@ impl MobileLauncher {
             mod_search_query: String::new(),
             mod_search_focused: false,
             mod_details: None,
+            profile_content: ProfileContent::Mods,
             mod_registry_page: 0,
             mods_error: None,
             confirm_remove_profile: None,
@@ -664,6 +684,7 @@ impl MobileLauncher {
             || self.skin_uploading
             || (self.route == Route::Skins && matches!(self.backend.capes(), CapeState::Loading))
             || self.diagnostics_exporting
+            || (self.updates_open && self.updates.state() == UpdateState::Checking)
             || self.file_busy
             || matches!(
                 self.backend.language_download(),
@@ -774,6 +795,7 @@ impl MobileLauncher {
             _ if self.confirm_free_space
                 || self.confirm_remove_profile.is_some()
                 || self.health_modal_open
+                || self.updates_open
                 || self.cape_modal_open
                 || self.mod_details.is_some()
                 || (self.install_modal_open
@@ -1190,6 +1212,7 @@ impl MobileLauncher {
         if !matches!(id, ButtonId::OpenHealthModal | ButtonId::ExportDiagnostics) {
             self.health_modal_open = false;
         }
+        self.updates_open = matches!(id, ButtonId::OpenUpdates | ButtonId::CheckUpdates);
         if !matches!(
             id,
             ButtonId::OpenCapes
@@ -1305,6 +1328,13 @@ impl MobileLauncher {
             ButtonId::CloseHealthModal => {
                 self.health_modal_open = false;
             }
+            ButtonId::CheckUpdates => self.updates.check(),
+            ButtonId::OpenUpdates | ButtonId::CloseUpdates => {}
+            ButtonId::OpenReleasePage => {
+                if let UpdateState::Available(offer) = self.updates.state() {
+                    return Some(Action::OpenUrl(offer.url));
+                }
+            }
             ButtonId::OpenCapes => {
                 if matches!(self.backend.account(), Some(Account::Microsoft { .. })) {
                     self.cape_modal_open = true;
@@ -1337,6 +1367,7 @@ impl MobileLauncher {
                 }
             }
             ButtonId::OpenMods => {
+                self.profile_content = ProfileContent::Mods;
                 self.profile_popup_open = false;
                 self.confirm_remove_profile = None;
                 self.profile_rename = None;
@@ -1610,8 +1641,16 @@ impl MobileLauncher {
                 if let Some(p) = self.backend.profiles().get(idx) {
                     self.mods_profile_id = Some(p.id.clone());
                     self.mods_list_page = 0;
+                    self.mod_registry_page = 0;
                     self.mods_error = None;
                 }
+            }
+            ButtonId::SelectProfileContent(content) => {
+                self.profile_content = content;
+                self.mods_list_page = 0;
+                self.mod_registry_page = 0;
+                self.mod_search_focused = false;
+                self.mods_error = None;
             }
             ButtonId::ToggleProfileMod(idx) => {
                 let profiles = self.backend.profiles();
@@ -2094,6 +2133,7 @@ impl MobileLauncher {
             || self.language_popup_open
             || install_active
             || self.health_modal_open
+            || self.updates_open
             || self.cape_modal_open
             || self.mod_details.is_some();
 
@@ -2271,6 +2311,9 @@ impl MobileLauncher {
             } else if self.cape_modal_open {
                 *self.last_dialog.borrow_mut() = None;
                 self.draw_cape_picker(ui, &mut hits, pop_x, pop_y, pop_w, pop_h);
+            } else if self.updates_open {
+                *self.last_dialog.borrow_mut() = None;
+                self.draw_updates(ui, &mut hits, pop_x, pop_y, pop_w, pop_h);
             } else if let Some(info) = &self.mod_details {
                 *self.last_dialog.borrow_mut() = None;
                 self.draw_mod_details(ui, &mut hits, x1 - pop_w - pad, pop_y, pop_w, pop_h, info);
@@ -2754,6 +2797,23 @@ impl MobileLauncher {
         let pill_x = ((x0 + x1 - nav_w) * 0.5)
             .round()
             .clamp(nav_min_x, (nav_max_x - nav_w).max(nav_min_x));
+        if let UpdateState::Available(offer) = self.updates.state() {
+            let x = left + logo + 8.0;
+            let w = (pill_x - x - 6.0).min(88.0);
+            if w >= 56.0 {
+                draw_button(
+                    ui,
+                    hits,
+                    ButtonId::OpenUpdates,
+                    x,
+                    chip_y,
+                    w,
+                    chip_h,
+                    Tone::Banner,
+                    &format!("↑ {}", offer.version),
+                );
+            }
+        }
         let nav_x = pill_x + 3.0;
         if let Some(p) = ui.paint() {
             let cap_r = 13.0_f32.min(pill_h * 0.5);

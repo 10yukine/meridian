@@ -1,7 +1,7 @@
 use super::widgets::{Canvas, count_label, log_levels, profile_stats_line};
 use super::{
-    Action, AuthForm, ButtonId, LICENSES, MobileLauncher, Route, SOURCE_CODE, SafeInsets,
-    SettingsTab,
+    Action, AuthForm, ButtonId, LICENSES, MobileLauncher, ProfileContent, Route, SOURCE_CODE,
+    SafeInsets, SettingsTab,
 };
 use crate::hud::{HudAtlas, HudBatch};
 use crate::launcher_backend::{
@@ -1862,6 +1862,55 @@ fn mods_tabs_scroll_sideways_on_one_row_and_a_new_profiles_name_shows() {
 }
 
 #[test]
+fn profile_content_selector_stays_aligned_when_switching_profiles() {
+    let mut backend = StubBackend {
+        accounts: vec![Account::Offline {
+            name: "Steve".into(),
+        }],
+        active: Some(0),
+        setup: Setup::Ready,
+        ..StubBackend::default()
+    };
+    backend.profiles.push(Profile {
+        id: "modded".into(),
+        name: "Profile 1".into(),
+        description: String::new(),
+        mods: 0,
+        size: 0,
+        worlds: 0,
+        state: ProfileState::Installed,
+    });
+    let mut l = MobileLauncher::new(Box::new(backend));
+    let size = [914, 411];
+    click_button(&mut l, size, ButtonId::OpenMods);
+    let selector = |l: &MobileLauncher| {
+        with_ui(size, (0.0, 0.0), |ui| {
+            let hits = l.layout(&mut Canvas::Hit(ui));
+            let hit = |id| hits.iter().find(|h| h.id == id).unwrap();
+            let mods = hit(ButtonId::SelectProfileContent(ProfileContent::Mods));
+            let packs = hit(ButtonId::SelectProfileContent(ProfileContent::Packs));
+            let shaders = hit(ButtonId::SelectProfileContent(ProfileContent::Shaders));
+            let profile = hit(ButtonId::ModManagerPickProfile(0));
+            let new = hit(ButtonId::OpenNewProfile);
+            assert!(profile.x + profile.w < mods.x && shaders.x + shaders.w < new.x);
+            assert!(mods.x < packs.x && packs.x < shaders.x);
+            assert_eq!(mods.y, profile.y);
+            (mods.x, mods.y)
+        })
+    };
+    let vanilla = selector(&l);
+    assert!(!shown(&l, size).contains(&ButtonId::FocusModSearch));
+    click_button(&mut l, size, ButtonId::SelectProfileContent(ProfileContent::Packs));
+    assert_eq!(l.profile_content, ProfileContent::Packs);
+    assert_eq!(selector(&l), vanilla);
+    click_button(&mut l, size, ButtonId::SelectProfileContent(ProfileContent::Mods));
+    click_button(&mut l, size, ButtonId::ModManagerPickProfile(1));
+    assert_eq!(selector(&l), vanilla);
+    assert!(shown(&l, size).contains(&ButtonId::FocusModSearch));
+    assert_hits_fit_without_overlap(&l, size, "profiles-content-selector");
+}
+
+#[test]
 fn a_local_mod_has_its_switch_and_no_remove() {
     let info = |id: &str| ModInfo {
         id: id.into(),
@@ -3066,6 +3115,38 @@ fn short_auth_view_keeps_focus_visible_and_scrolls_to_actions() {
         assert_eq!(confirm.h, 42.0);
         assert!(hits.iter().all(|hit| hit.y >= 40.0 && hit.y + hit.h <= 116.0));
     });
+}
+
+#[test]
+fn log_search_and_copy_are_ordered_and_field_survives_keyboard_height() {
+    let mut launcher = MobileLauncher::new(Box::new(StubBackend {
+        accounts: vec![Account::Offline {
+            name: "Player".into(),
+        }],
+        active: Some(0),
+        log: vec![
+            "[INFO] Renderer ready".into(),
+            "[WARN] Another message".into(),
+        ],
+        ..StubBackend::default()
+    }));
+    let wide = [914, 411];
+    with_ui(wide, (0.0, 0.0), |ui| {
+        let hits = launcher.layout(&mut Canvas::Hit(ui));
+        let x = |id| hits.iter().find(|hit| hit.id == id).unwrap().x;
+        assert!(x(ButtonId::ToggleLogSearch) < x(ButtonId::CopyLog));
+        assert!(x(ButtonId::CopyLog) < x(ButtonId::LogLevel(0)));
+    });
+    click_button(&mut launcher, wide, ButtonId::ToggleLogSearch);
+    let keyboard_open = [914, 172];
+    assert!(shown(&launcher, keyboard_open).contains(&ButtonId::FocusLogSearch));
+    launcher.typed("renderer");
+    assert!(shown(&launcher, keyboard_open).contains(&ButtonId::FocusLogSearch));
+    launcher.typed("\n");
+    assert_eq!(
+        click_button(&mut launcher, wide, ButtonId::CopyLog),
+        Some(Action::CopyText("[INFO] Renderer ready".into()))
+    );
 }
 
 #[test]

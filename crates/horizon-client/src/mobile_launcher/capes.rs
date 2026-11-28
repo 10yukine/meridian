@@ -1,12 +1,14 @@
 //! The Minecraft capes owned by the active Microsoft account.
 
-use super::widgets::{Canvas, HitRect, Tone, draw_button, draw_plate, palette, truncate_to_fit};
+use super::widgets::{
+    Canvas, HitRect, Tone, draw_button, draw_icon_check, draw_plate, palette, truncate_to_fit,
+};
 use super::{ButtonId, MobileLauncher};
 use crate::launcher_backend::{
     CapeState,
     i18n::{tr, trf},
 };
-use crate::ui_theme::{self, Face};
+use crate::ui_theme::{self, Face, color};
 
 impl MobileLauncher {
     pub(super) fn draw_cape_control(
@@ -120,17 +122,14 @@ impl MobileLauncher {
                         let cape = &capes[i - 1];
                         (cape.name.as_str(), cape.active)
                     };
-                    let label = if active {
-                        format!("✓ {name}")
-                    } else {
-                        name.to_owned()
-                    };
+                    let tile_x = ix + (at % cols) as f32 * (cell_w + gap);
+                    let tile_y = body_y + (at / cols) as f32 * (row_h + gap);
                     draw_button(
                         ui,
                         hits,
                         ButtonId::UseCape(i.checked_sub(1)),
-                        ix + (at % cols) as f32 * (cell_w + gap),
-                        body_y + (at / cols) as f32 * (row_h + gap),
+                        tile_x,
+                        tile_y,
                         cell_w,
                         row_h,
                         if active {
@@ -138,8 +137,51 @@ impl MobileLauncher {
                         } else {
                             Tone::Secondary
                         },
-                        &label,
+                        "",
                     );
+                    if let Some(p) = ui.paint() {
+                        let ink = if active {
+                            palette::text()
+                        } else {
+                            palette::body()
+                        };
+                        let art = i
+                            .checked_sub(1)
+                            .and_then(|i| self.backend.cape_art(&capes[i].id));
+                        let mut tx = tile_x + 10.0;
+                        if let Some(art) = art {
+                            let scale = 1.6;
+                            let ay = tile_y + (row_h - art.height as f32 * scale) * 0.5;
+                            for (j, rgba) in art.rgba.chunks_exact(4).enumerate() {
+                                if rgba[3] == 0 {
+                                    continue;
+                                }
+                                let (u, v) = (j % art.width as usize, j / art.width as usize);
+                                let rgb = u32::from_be_bytes([0, rgba[0], rgba[1], rgba[2]]);
+                                p.rounded(
+                                    tx + u as f32 * scale,
+                                    ay + v as f32 * scale,
+                                    scale,
+                                    scale,
+                                    0.0,
+                                    color::hex(rgb, rgba[3]),
+                                );
+                            }
+                            tx += art.width as f32 * scale + 8.0;
+                        }
+                        let room = tile_x + cell_w - tx - if active { 27.0 } else { 10.0 };
+                        let label = truncate_to_fit(p, Face::Medium, 12.0, name, room);
+                        p.text_line(Face::Medium, 12.0, row_h, tx, tile_y, ink, &label);
+                        if active {
+                            draw_icon_check(
+                                p,
+                                tile_x + cell_w - 13.0,
+                                tile_y + row_h * 0.5,
+                                12.0,
+                                palette::accent_star(),
+                            );
+                        }
+                    }
                 }
                 if pages > 1 {
                     let nav_y = body_y + shown_rows as f32 * (row_h + gap);

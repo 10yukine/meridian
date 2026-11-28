@@ -545,6 +545,38 @@ fn tabler(p: &mut Ui, cx: f32, cy: f32, size: f32, paths: &[&str], col: u32) {
     }
 }
 
+/// Search magnifier, or the close mark while search is expanded.
+pub(super) fn draw_icon_search(p: &mut Ui, cx: f32, cy: f32, size: f32, ink: u32, close: bool) {
+    if close {
+        icon_path(p, cx, cy, size, ink, &[[5.0, 5.0], [13.0, 13.0]], false);
+        icon_path(p, cx, cy, size, ink, &[[13.0, 5.0], [5.0, 13.0]], false);
+    } else {
+        tabler(
+            p,
+            cx,
+            cy,
+            size,
+            &["M3 10a7 7 0 1 0 14 0a7 7 0 1 0 -14 0", "M15 15l5 5"],
+            ink,
+        );
+    }
+}
+
+/// Two sheets, with the front sheet drawn as a complete outline.
+pub(super) fn draw_icon_copy(p: &mut Ui, cx: f32, cy: f32, size: f32, ink: u32) {
+    tabler(
+        p,
+        cx,
+        cy,
+        size,
+        &[
+            "M8 8h10a2 2 0 0 1 2 2v10a2 2 0 0 1 -2 2H8a2 2 0 0 1 -2 -2V10a2 2 0 0 1 2 -2",
+            "M4 16H3a1 1 0 0 1 -1 -1V4a2 2 0 0 1 2 -2h10a2 2 0 0 1 2 2v2",
+        ],
+        ink,
+    );
+}
+
 /// Tabler's `home`.
 pub(super) fn draw_icon_home(p: &mut Ui, cx: f32, cy: f32, sz: f32, col: u32) {
     let paths = [

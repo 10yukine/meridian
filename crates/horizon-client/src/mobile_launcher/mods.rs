@@ -2,10 +2,10 @@
 
 use super::widgets::{
     Canvas, HitRect, Tone, draw_button, draw_icon_box, draw_icon_check, draw_icon_trash_button,
-    draw_input_box, draw_m3_switch, draw_plate, draw_tab_with_tools, format_size, palette,
-    truncate_to_fit, wrap_lines,
+    draw_input_box, draw_m3_switch, draw_plate, draw_segmented, draw_tab_with_tools, format_size,
+    palette, truncate_to_fit, wrap_lines,
 };
-use super::{ButtonId, MobileLauncher};
+use super::{ButtonId, MobileLauncher, ProfileContent};
 use crate::launcher_backend::{ModInfo, ModSearch, Profile, ProfileMod, VANILLA, i18n::tr};
 use crate::ui_theme::{self, Face, color};
 use std::time::Instant;
@@ -103,6 +103,9 @@ impl MobileLauncher {
 
         let ix = x;
         let iw = w;
+        let pane_gap = 16.0;
+        let pane_w = ((iw - pane_gap) * 0.5).round();
+        let right_x = ix + pane_w + pane_gap;
         let mut cy = y + if ultra_v {
             0.0
         } else if compact_v {
@@ -116,6 +119,18 @@ impl MobileLauncher {
         let new_w = (ui.ro().measure(Face::Medium, ui_theme::sizes().ui, new_lbl) + 24.0)
             .max(124.0)
             .min(iw * 0.45);
+        let selector_room = iw - (right_x - ix) - new_w - 10.0;
+        let selector_inline = selector_room >= 126.0;
+        let selector_w = if selector_inline {
+            selector_room.min(pane_w * 0.59)
+        } else {
+            pane_w.min(214.0)
+        };
+        let selector_y = if selector_inline {
+            cy
+        } else {
+            cy + top_btn_h + 6.0
+        };
         draw_button(
             ui,
             hits,
@@ -127,14 +142,47 @@ impl MobileLauncher {
             Tone::Secondary,
             new_lbl,
         );
+        if selector_y + top_btn_h <= y + avail_h {
+            draw_segmented(
+                ui,
+                hits,
+                right_x,
+                selector_y,
+                selector_w,
+                top_btn_h,
+                &[
+                    (
+                        Some(ButtonId::SelectProfileContent(ProfileContent::Mods)),
+                        tr("Mods"),
+                    ),
+                    (
+                        Some(ButtonId::SelectProfileContent(ProfileContent::Packs)),
+                        tr("Packs"),
+                    ),
+                    (
+                        Some(ButtonId::SelectProfileContent(ProfileContent::Shaders)),
+                        tr("Shaders"),
+                    ),
+                ],
+                match self.profile_content {
+                    ProfileContent::Mods => 0,
+                    ProfileContent::Packs => 1,
+                    ProfileContent::Shaders => 2,
+                },
+            );
+        }
 
         let pid = self.effective_mods_profile_id(profiles);
         // The tabs keep to one row that a sideways drag scrolls, so the mods below keep their
-        // room. It ends before New Profile.
-        let view_w = iw - new_w - 10.0;
+        // room. Inline, it stops at the end of the left pane.
+        let view_w = if selector_inline {
+            pane_w
+        } else {
+            iw - new_w - 10.0
+        };
         let tool_w = top_btn_h;
         let done_w = 72.0;
-        let field_w = 200.0;
+        let field_w = (view_w - done_w - 6.0).clamp(60.0, 200.0);
         // Always show the profile's display name (not its folder id).
         let tab_ws: Vec<f32> = profiles
             .iter()
@@ -298,24 +346,15 @@ impl MobileLauncher {
             })
             .collect();
         hits.extend(cut);
-        cy += top_btn_h
+        cy = selector_y
+            + top_btn_h
             + if ultra_v {
                 4.0
             } else if compact_v {
-                6.0
+                8.0
             } else {
                 12.0
             };
-        if let Some(p) = ui.paint() {
-            p.rounded(x + 1.0, cy, w - 2.0, 1.0, 0.0, palette::border_subtle());
-        }
-        cy += if ultra_v {
-            4.0
-        } else if compact_v {
-            8.0
-        } else {
-            14.0
-        };
 
         if let Some(err) = &self.mods_error {
             if let Some(p) = ui.paint() {
@@ -333,17 +372,37 @@ impl MobileLauncher {
             cy += 20.0;
         }
 
+        let pane_h = (y + avail_h - cy).max(0.0);
+        if self.profile_content != ProfileContent::Mods {
+            let notice = match self.profile_content {
+                ProfileContent::Packs => tr("Resource packs are currently unavailable."),
+                ProfileContent::Shaders => tr("Shaders are currently unavailable."),
+                ProfileContent::Mods => unreachable!(),
+            };
+            if pane_h >= 22.0
+                && let Some(p) = ui.paint()
+            {
+                let size = ui_theme::small();
+                let label = truncate_to_fit(p, Face::Regular, size, notice, iw - 16.0);
+                let text_w = p.measure(Face::Regular, size, &label);
+                p.text_line(
+                    Face::Regular,
+                    size,
+                    22.0,
+                    ix + ((iw - text_w) * 0.5).round(),
+                    cy + ((pane_h - 22.0) * 0.5).round(),
+                    palette::muted(),
+                    &label,
+                );
+            }
+            return;
+        }
         if pid == VANILLA {
-            let rem_h = (y + avail_h - cy).max(0.0);
-            draw_vanilla_note(ui, hits, x, cy, w, rem_h, compact_v);
+            draw_vanilla_note(ui, hits, x, cy, w, pane_h, compact_v);
             return;
         }
 
         let profile_mods = self.backend.mods(&pid);
-        let pane_gap = 16.0;
-        let pane_w = ((iw - pane_gap) * 0.5).round();
-        let pane_h = (y + avail_h - cy).max(0.0);
-        let right_x = ix + pane_w + pane_gap;
         if let Some(p) = ui.paint() {
             let rule_x = (ix + pane_w + pane_gap * 0.5).round();
             p.rounded(rule_x, cy, 1.0, pane_h, 0.0, palette::border_subtle());

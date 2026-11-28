@@ -2,9 +2,9 @@
 //! Remove profile modal.
 
 use super::widgets::{
-    Canvas, HitRect, Tone, draw_button, draw_input_box, draw_plate, draw_segmented,
-    effective_profile_state, log_levels, palette, profile_badge_parts, profile_stats_line,
-    stage_fraction, truncate_to_fit, wrap_lines,
+    Canvas, HitRect, Tone, draw_button, draw_icon_check, draw_icon_copy, draw_icon_search,
+    draw_input_box, draw_plate, draw_segmented, effective_profile_state, log_levels, palette,
+    profile_badge_parts, profile_stats_line, stage_fraction, truncate_to_fit, wrap_lines,
 };
 use super::{ButtonId, MobileLauncher};
 use crate::launcher_backend::{
@@ -50,6 +50,11 @@ impl MobileLauncher {
         let sel_state = selected.map_or(ProfileState::Available, |p| {
             effective_profile_state(p, setup)
         });
+        let profile = selected.map_or(VANILLA, |p| p.id.as_str());
+        if self.log_search_open && avail_h < 160.0 {
+            self.draw_short_log_search(ui, hits, x, y, w, avail_h, profile);
+            return;
+        }
 
         // The page is the backdrop. Name and status sit on it; the log fills what is left.
         let hero_h = avail_h;
@@ -191,7 +196,6 @@ impl MobileLauncher {
         } else {
             y + hero_h - pad_y
         };
-        let profile = selected.map_or(VANILLA, |p| p.id.as_str());
         self.draw_game_log(
             ui,
             hits,
@@ -259,41 +263,22 @@ impl MobileLauncher {
                 &count_text,
             );
         }
-        let copy_lbl = if self.log_copied {
-            tr("Copied")
-        } else {
-            tr("Copy")
-        };
-        let copy_w = if lines.is_empty() {
-            0.0
-        } else {
-            (ui.ro().measure(Face::Medium, ui_theme::small(), copy_lbl) + 24.0).clamp(72.0, 96.0)
-        };
-        let copy_gap = if lines.is_empty() { 0.0 } else { 6.0 };
+        let copy_w = 32.0;
+        let copy_gap = 6.0;
         let left_used = title_w + 8.0 + count_w + 10.0;
-        let search_w = 56.0;
+        let search_w = 32.0;
         let search_gap = 6.0;
         let seg_avail = (iw - left_used - copy_w - copy_gap - search_w - search_gap).max(84.0);
         let seg_w = 204.0_f32.min(seg_avail);
-        let seg_x = ix + iw - copy_w - copy_gap - seg_w;
-        draw_button(
+        let seg_x = ix + iw - seg_w;
+        let copy_x = seg_x - copy_w - copy_gap;
+        self.draw_log_search_icon(
             ui,
             hits,
-            ButtonId::ToggleLogSearch,
-            seg_x - search_w - search_gap,
+            copy_x - search_w - search_gap,
             iy,
             search_w,
-            26.0,
-            if self.log_search_open {
-                Tone::Banner
-            } else {
-                Tone::Ghost
-            },
-            if self.log_search_open {
-                tr("Close")
-            } else {
-                tr("Search")
-            },
+            head_h,
         );
         draw_segmented(
             ui,
@@ -314,13 +299,30 @@ impl MobileLauncher {
                 ui,
                 hits,
                 ButtonId::CopyLog,
-                ix + iw - copy_w,
+                copy_x,
                 iy,
                 copy_w,
                 26.0,
-                Tone::Secondary,
-                copy_lbl,
+                if self.log_copied {
+                    Tone::Banner
+                } else {
+                    Tone::Ghost
+                },
+                "",
             );
+        }
+        if let Some(p) = ui.paint() {
+            let (cx, cy) = (copy_x + copy_w * 0.5, iy + head_h * 0.5);
+            if self.log_copied && !lines.is_empty() {
+                draw_icon_check(p, cx, cy, 15.0, palette::accent_star());
+            } else {
+                let ink = if lines.is_empty() {
+                    palette::muted()
+                } else {
+                    palette::body()
+                };
+                draw_icon_copy(p, cx, cy, 16.0, ink);
+            }
         }
         if let Some(p) = ui.paint() {
             p.rounded(
@@ -350,6 +352,10 @@ impl MobileLauncher {
             box_y += 38.0;
         }
         let box_h = (iy + ih - box_y).max(0.0);
+        if box_h < 18.0 {
+            self.log_scroll_max.set(0.0);
+            return;
+        }
         let (size, line_h) = (11.0, 16.0);
         // Keep wrapped lines intact, including long paths without spaces.
         let wrapped: Vec<(String, u8)> = shown
@@ -419,6 +425,96 @@ impl MobileLauncher {
         let g = |v: f32| (v * p.density).round() / p.batch.scale;
         p.batch
             .clip_since(first_vertex, g(ix), g(box_y), g(ix + iw), g(box_y + box_h));
+    }
+
+    fn draw_log_search_icon(
+        &self,
+        ui: &mut Canvas<'_, '_>,
+        hits: &mut Vec<HitRect>,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    ) {
+        draw_button(
+            ui,
+            hits,
+            ButtonId::ToggleLogSearch,
+            x,
+            y,
+            w,
+            h,
+            if self.log_search_open {
+                Tone::Banner
+            } else {
+                Tone::Ghost
+            },
+            "",
+        );
+        if let Some(p) = ui.paint() {
+            draw_icon_search(
+                p,
+                x + w * 0.5,
+                y + h * 0.5,
+                16.0,
+                palette::body(),
+                self.log_search_open,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_short_log_search(
+        &self,
+        ui: &mut Canvas<'_, '_>,
+        hits: &mut Vec<HitRect>,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        profile: &str,
+    ) {
+        self.log_scroll_max.set(0.0);
+        let pad = if h >= 54.0 { 7.0 } else { 0.0 };
+        let row_h = (h - pad * 2.0).clamp(0.0, 36.0);
+        if row_h <= 0.0 {
+            return;
+        }
+        let has_count = h >= 71.0;
+        let plate_h = row_h + pad * 2.0 + if has_count { 20.0 } else { 0.0 };
+        draw_plate(ui, x, y, w, plate_h, palette::border_subtle());
+        let (ix, iy, iw) = (x + pad, y + pad, w - pad * 2.0);
+        let close_w = 38.0;
+        draw_input_box(
+            ui,
+            hits,
+            ButtonId::FocusLogSearch,
+            ix,
+            iy,
+            iw - close_w - 6.0,
+            row_h,
+            tr("Filter log…"),
+            &self.log_query,
+            false,
+            self.log_search_focused,
+        );
+        self.draw_log_search_icon(ui, hits, ix + iw - close_w, iy, close_w, row_h);
+        if has_count {
+            let lines = self.backend.game_log(profile);
+            let count = self.filtered_game_log(&lines).len();
+            let summary = format!("{}  {count}/{}", tr("Game log"), lines.len());
+            if let Some(p) = ui.paint() {
+                p.text_line(
+                    Face::Mono,
+                    ui_theme::small(),
+                    20.0,
+                    ix + 6.0,
+                    iy + row_h,
+                    palette::muted(),
+                    &summary,
+                );
+            }
+        }
     }
 
     /// Upward profile dropdown anchored directly above the bottom Profile Bar, matching its width,

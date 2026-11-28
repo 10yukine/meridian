@@ -116,6 +116,7 @@ pub struct Real {
     reclaimable: Arc<AtomicU64>,
     skin_upload: Arc<Mutex<SkinUpload>>,
     capes: Arc<Mutex<(u64, CapeState)>>,
+    cape_art: account::capes::ArtCache,
     language: Arc<Mutex<Language>>,
     language_download: Arc<Mutex<LanguageDownload>>,
     language_cached: Arc<Mutex<u128>>,
@@ -165,6 +166,7 @@ impl Real {
             reclaimable: Arc::new(AtomicU64::new(if ready { MEASURING } else { 0 })),
             skin_upload: Arc::default(),
             capes: Arc::default(),
+            cape_art: account::capes::ArtCache::default(),
             language: Arc::new(Mutex::new(saved_lang)),
             language_download: Arc::default(),
             language_cached: Arc::new(Mutex::new(lang_cached)),
@@ -846,6 +848,12 @@ impl Backend for Real {
         } else {
             CapeState::Idle
         }
+    }
+
+    fn cape_art(&self, id: &str) -> Option<CapeArt> {
+        let CapeState::Ready(capes) = self.capes() else { return None };
+        let url = capes.into_iter().find(|cape| cape.id == id)?.url?;
+        self.cape_art.get(&url)
     }
 
     fn use_cape(&mut self, id: Option<String>) {
