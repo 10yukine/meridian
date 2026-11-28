@@ -272,8 +272,6 @@ enum ButtonId {
     ToggleLanguagePicker,
     CloseLanguagePicker,
     SelectLanguage(usize),
-    LanguageScrollUp,
-    LanguageScrollDown,
     SelectSettingsTab(SettingsTab),
     ToggleGameOption(u8),
     ImportFile(ImportKind),
@@ -1248,8 +1246,6 @@ impl MobileLauncher {
         if !matches!(
             id,
             ButtonId::ToggleLanguagePicker
-                | ButtonId::LanguageScrollUp
-                | ButtonId::LanguageScrollDown
         ) {
             self.language_popup_open = false;
         }
@@ -1303,16 +1299,6 @@ impl MobileLauncher {
                     self.backend.set_language(lang);
                     self.sync_language();
                 }
-            }
-            ButtonId::LanguageScrollUp => {
-                let max_scroll = self.scroll_max.get();
-                self.language_scroll = self.language_scroll.min(max_scroll).saturating_sub(4);
-                self.language_fraction = 0.0;
-            }
-            ButtonId::LanguageScrollDown => {
-                let max_scroll = self.scroll_max.get();
-                self.language_scroll = (self.language_scroll + 4).min(max_scroll);
-                self.language_fraction = 0.0;
             }
             ButtonId::ToggleProfilePicker => {
                 self.confirm_remove_profile = None;

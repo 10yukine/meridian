@@ -624,7 +624,7 @@ impl MobileLauncher {
                         content_h += row_h;
                     }
                     if full {
-                        content_h += 4.0 * row_h + 22.0;
+                        content_h += 5.0 * row_h + 26.0;
                     }
                     content_h
                 }
@@ -1212,7 +1212,7 @@ impl MobileLauncher {
                     }
                 }
             }
-            if let (Some(cy), Some(p)) = (rows.next(22.0, 20.0), ui.paint()) {
+            if let (Some(cy), Some(p)) = (rows.next(26.0, 26.0), ui.paint()) {
                 let note = tr(
                     "Not an official Minecraft product. Not approved by or associated \
                             with Mojang or Microsoft.",
@@ -1365,36 +1365,9 @@ impl MobileLauncher {
             Tone::Secondary,
             tr("Done"),
         );
-        if Language::ALL.len() > shown_rows {
-            let nav_w = 60.0;
-            let down_x = done_x - 6.0 - nav_w;
-            let up_x = down_x - 6.0 - nav_w;
-            draw_button(
-                ui,
-                hits,
-                ButtonId::LanguageScrollUp,
-                up_x,
-                hdr_y,
-                nav_w,
-                hdr_h,
-                Tone::Ghost,
-                tr("Up"),
-            );
-            draw_button(
-                ui,
-                hits,
-                ButtonId::LanguageScrollDown,
-                down_x,
-                hdr_y,
-                nav_w,
-                hdr_h,
-                Tone::Ghost,
-                tr("Down"),
-            );
-        }
-
         let max_scroll = Language::ALL.len().saturating_sub(shown_rows);
         self.scroll_max.set(max_scroll);
+        let row_w = inner_w - if max_scroll > 0 { 10.0 } else { 0.0 };
         let start = self.language_scroll.min(max_scroll);
         let chosen = self.backend.language();
         let dl_status = self.backend.language_download();
@@ -1421,7 +1394,7 @@ impl MobileLauncher {
                 id: ButtonId::SelectLanguage(idx),
                 x: inner_x,
                 y: ry,
-                w: inner_w,
+                w: row_w,
                 h: row_h,
             };
             let is_chosen = lang == chosen;
@@ -1441,8 +1414,8 @@ impl MobileLauncher {
                 } else {
                     palette::border_subtle()
                 };
-                p.rounded(inner_x, ry, inner_w, row_h, 9.0, fill);
-                p.border(inner_x, ry, inner_w, row_h, 9.0, bdr);
+                p.rounded(inner_x, ry, row_w, row_h, 9.0, fill);
+                p.border(inner_x, ry, row_w, row_h, 9.0, bdr);
 
                 // Supported languages (all 87 once the prepared pack's Unifont sheets are loaded)
                 // show their native name; scripts Geist lacks show their plain Latin name until
@@ -1457,7 +1430,7 @@ impl MobileLauncher {
                     Face::Medium,
                     ui_theme::sizes().ui,
                     display_name,
-                    inner_w * 0.62,
+                    row_w * 0.62,
                 );
                 p.text_line(
                     Face::Medium,
@@ -1492,7 +1465,7 @@ impl MobileLauncher {
                     Face::Regular,
                     ui_theme::small(),
                     row_h,
-                    inner_x + inner_w - 14.0 - tw,
+                    inner_x + row_w - 14.0 - tw,
                     ry,
                     tag_col,
                     &tag,
@@ -1510,9 +1483,21 @@ impl MobileLauncher {
             first_hit,
             inner_x,
             rows_top,
-            inner_w,
+            row_w,
             rows_h,
         );
+        if max_scroll > 0 && let Some(p) = ui.paint() {
+            // Include fractional row progress so the scrollbar follows a short drag.
+            draw_scrollbar(
+                p,
+                inner_x + inner_w - 4.0,
+                rows_top,
+                rows_h,
+                rows_h as usize,
+                (rows_h + max_scroll as f32 * step) as usize,
+                ((start as f32 + fraction) * step).round() as usize,
+            );
+        }
     }
 
     /// Runtime Health modal: version, game files, active profile, install cache, launcher UI,

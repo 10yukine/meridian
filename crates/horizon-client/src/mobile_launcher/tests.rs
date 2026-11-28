@@ -2867,13 +2867,13 @@ fn language_picker_lists_all_87_languages_and_falls_back_until_loaded() {
     l.scroll(0.0, -10.0);
     assert!(l.language_fraction > 0.0);
     assert_hits_fit_without_overlap(&l, size, "language-popup-partial");
-    // Scroll to the bottom of the 87-language list and back up; Down never overshoots `scroll_max`.
+    // Direct drags reach both ends without overshooting the list.
     l.scroll(0.0, -10_000.0);
     assert!(shown(&l, size).contains(&ButtonId::SelectLanguage(Language::Venetian.index())));
     let max_scroll = l.scroll_max.get();
-    click_button(&mut l, size, ButtonId::LanguageScrollDown);
+    l.scroll(0.0, -40.0);
     assert_eq!(l.language_scroll, max_scroll);
-    click_button(&mut l, size, ButtonId::LanguageScrollUp);
+    l.scroll(0.0, 40.0);
     assert!(l.language_scroll < max_scroll);
     l.scroll(0.0, 10_000.0);
     assert!(shown(&l, size).contains(&ButtonId::SelectLanguage(0)));
@@ -3368,6 +3368,15 @@ fn settings_drag_moves_partial_rows_and_clamps_each_tab() {
         shown(&l, size);
         assert_eq!(l.settings_scroll, l.settings_scroll_max.get());
         assert_hits_fit_without_overlap(&l, size, "settings-clipped-bottom");
+        if tab == SettingsTab::Launcher {
+            with_ui(size, (0.0, 0.0), |ui| {
+                let hits = l.layout(&mut Canvas::Hit(ui));
+                for id in [ButtonId::OpenHealthModal, ButtonId::ExportDiagnostics] {
+                    let hit = hits.iter().find(|hit| hit.id == id).unwrap();
+                    assert_eq!(hit.h, 28.0, "the last settings row must be fully tappable");
+                }
+            });
+        }
         l.scroll(0.0, 10_000.0);
         assert_eq!(l.settings_scroll, 0.0);
     }
