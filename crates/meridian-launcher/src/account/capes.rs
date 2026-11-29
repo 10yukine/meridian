@@ -203,7 +203,12 @@ pub(crate) fn inventory(
         "the Minecraft services",
     )?;
     checked(status)?;
-    if str_field(&v, "id")
+    profile_capes(&v, uuid)
+}
+
+/// The capes in a Minecraft profile body, which must be the account's own.
+fn profile_capes(v: &Value, uuid: &str) -> Result<Vec<Cape>, String> {
+    if str_field(v, "id")
         .map(|id| id.replace('-', "").to_lowercase())
         .as_deref()
         != Some(uuid)
@@ -239,6 +244,8 @@ pub(crate) fn inventory(
         .collect()
 }
 
+pub(crate) const NOT_OWNED: &str = "This cape is not owned by this account.";
+
 pub(crate) fn change(
     ep: &Endpoints,
     secrets: &Secrets,
@@ -246,9 +253,9 @@ pub(crate) fn change(
     id: Option<&str>,
     still_current: impl FnOnce() -> bool,
 ) -> Result<Vec<Cape>, String> {
-    let owned = inventory(ep, secrets, uuid)?;
+    let mut owned = inventory(ep, secrets, uuid)?;
     if id.is_some_and(|id| !owned.iter().any(|c| c.id == id)) {
-        return Err("This cape is not owned by this account.".into());
+        return Err(NOT_OWNED.into());
     }
     if !still_current() {
         return Err("Account changed.".into());
@@ -260,13 +267,19 @@ pub(crate) fn change(
         ),
         token(secrets)?,
     );
-    let (status, _) = send(
+    let (status, v) = send(
         request,
         id.map(|id| Body::Json(json!({"capeId": id}))),
         "the Minecraft services",
     )?;
     checked(status)?;
-    inventory(ep, secrets, uuid)
+    // The reply is the updated profile; a second GET can still show the old cape. The account is
+    // rate limited, so with no usable body the request that succeeded is trusted instead.
+    if v.get("capes").is_some() {
+        return profile_capes(&v, uuid);
+    }
+    owned.iter_mut().for_each(|c| c.active = Some(c.id.as_str()) == id);
+    Ok(owned)
 }
 
 #[cfg(test)]
@@ -280,12 +293,18 @@ mod tests {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let requests = seen.clone();
-        let profile = json!({"id":"1234", "capes":[
-            {"id":"owned", "state":"INACTIVE", "alias":"Migrator", "url":"http://textures.minecraft.net/texture/abc"},
-            {"id":"worn", "state":"ACTIVE", "alias":"Vanilla"}
-        ]}).to_string();
+        let profile = |active: &str| {
+            let state = |id| if id == active { "ACTIVE" } else { "INACTIVE" };
+            json!({"id":"1234", "capes":[
+                {"id":"owned", "state":state("owned"), "alias":"Migrator", "url":"http://textures.minecraft.net/texture/abc"},
+                {"id":"worn", "state":state("worn"), "alias":"Vanilla"}
+            ]}).to_string()
+        };
+        // The server really changes its active cape: PUT answers with the new profile, DELETE
+        // with no body, and nothing is fetched again afterwards.
         let server = std::thread::spawn(move || {
-            for _ in 0..7 {
+            let mut active = "worn".to_owned();
+            for _ in 0..5 {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut line = String::new();
@@ -308,23 +327,30 @@ mod tests {
                 }
                 let mut body = vec![0; length];
                 reader.read_exact(&mut body).unwrap();
-                let deleting = line.starts_with("DELETE ");
-                requests.lock().unwrap().push((line, auth, body));
-                if deleting {
+                if line.starts_with("DELETE ") {
+                    active.clear();
                     write!(
                         stream,
                         "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                     )
                     .unwrap();
-                    continue;
+                } else {
+                    if line.starts_with("PUT ") {
+                        active = serde_json::from_slice::<Value>(&body).unwrap()["capeId"]
+                            .as_str()
+                            .unwrap()
+                            .to_owned();
+                    }
+                    let profile = profile(&active);
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        profile.len(),
+                        profile
+                    )
+                    .unwrap();
                 }
-                write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    profile.len(),
-                    profile
-                )
-                .unwrap();
+                requests.lock().unwrap().push((line, auth, body));
             }
         });
         let ep = Endpoints {
@@ -339,13 +365,18 @@ mod tests {
             xuid: None,
             owns: true,
         };
-        assert!(change(&ep, &secrets, "1234", Some("unowned"), || true).is_err());
+        assert_eq!(
+            change(&ep, &secrets, "1234", Some("unowned"), || true).unwrap_err(),
+            NOT_OWNED
+        );
         let capes = change(&ep, &secrets, "1234", Some("owned"), || true).unwrap();
         assert_eq!(capes.len(), 2);
-        assert!(capes[1].active);
-        change(&ep, &secrets, "1234", None, || true).unwrap();
+        assert!(capes[0].active && !capes[1].active);
+        let capes = change(&ep, &secrets, "1234", None, || true).unwrap();
+        assert!(capes.iter().all(|c| !c.active));
         server.join().unwrap();
         let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 5);
         assert!(
             seen[2]
                 .0
@@ -353,7 +384,7 @@ mod tests {
         );
         assert_eq!(seen[2].1, "Bearer secret");
         assert!(
-            seen[5]
+            seen[4]
                 .0
                 .starts_with("DELETE /minecraft/profile/capes/active ")
         );

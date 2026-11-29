@@ -272,6 +272,8 @@ enum ButtonId {
     ToggleLanguagePicker,
     CloseLanguagePicker,
     SelectLanguage(usize),
+    LanguageScrollUp,
+    LanguageScrollDown,
     SelectSettingsTab(SettingsTab),
     ToggleGameOption(u8),
     ImportFile(ImportKind),
@@ -586,7 +588,6 @@ impl MobileLauncher {
 
     /// Selects the active account's worn skin slot (or slot 1) and matches the arms switch to it.
     fn sync_skin_account(&mut self) {
-        self.play_with_last_appearance = false;
         self.cape_scroll.set(0.0);
         self.skin_pick = None;
         self.skin_error = None;
@@ -1161,6 +1162,7 @@ impl MobileLauncher {
             self.ely_error = Some(tr("Enter your Ely.by password.").to_owned());
             return;
         }
+        self.play_with_last_appearance = false;
         let result = self
             .backend
             .sign_in_ely(&user, &self.ely_password, self.ely_otp.trim());
@@ -1253,6 +1255,8 @@ impl MobileLauncher {
         if !matches!(
             id,
             ButtonId::ToggleLanguagePicker
+                | ButtonId::LanguageScrollUp
+                | ButtonId::LanguageScrollDown
         ) {
             self.language_popup_open = false;
         }
@@ -1298,6 +1302,17 @@ impl MobileLauncher {
             }
             ButtonId::CloseLanguagePicker => {
                 self.language_popup_open = false;
+            }
+            // A tap on the list's scrollbar track: a controller's pointer cannot drag.
+            ButtonId::LanguageScrollUp => {
+                let max_scroll = self.scroll_max.get();
+                self.language_scroll = self.language_scroll.min(max_scroll).saturating_sub(4);
+                self.language_fraction = 0.0;
+            }
+            ButtonId::LanguageScrollDown => {
+                let max_scroll = self.scroll_max.get();
+                self.language_scroll = (self.language_scroll + 4).min(max_scroll);
+                self.language_fraction = 0.0;
             }
             ButtonId::SelectLanguage(idx) => {
                 if let Some(&lang) = Language::ALL.get(idx)
@@ -1465,6 +1480,7 @@ impl MobileLauncher {
                 self.clear_ely_secrets();
                 self.status_note = None;
                 self.code_copied = false;
+                self.play_with_last_appearance = false;
                 self.backend.sign_in_microsoft();
             }
             ButtonId::OpenOfflineEntry => {
@@ -1503,6 +1519,7 @@ impl MobileLauncher {
             ButtonId::FocusOfflineName => {}
             ButtonId::ConfirmOffline => {
                 let name = self.offline_name.trim().to_owned();
+                self.play_with_last_appearance = false;
                 match self.backend.sign_in_offline(&name) {
                     Ok(_) => {
                         self.auth_form = None;
@@ -1558,6 +1575,7 @@ impl MobileLauncher {
             ButtonId::RetrySignIn => {
                 self.status_note = None;
                 self.code_copied = false;
+                self.play_with_last_appearance = false;
                 match self.sign_in_provider {
                     SignInProvider::Microsoft => self.backend.sign_in_microsoft(),
                     SignInProvider::Ely => {
@@ -1629,6 +1647,7 @@ impl MobileLauncher {
                     self.status_note = Some(err);
                 } else {
                     self.status_note = None;
+                    self.play_with_last_appearance = false;
                     self.sync_skin_account();
                     self.route = Route::Home;
                 }
@@ -1637,6 +1656,7 @@ impl MobileLauncher {
                 if let Err(err) = self.backend.remove_account(idx) {
                     self.status_note = Some(err);
                 } else {
+                    self.play_with_last_appearance = false;
                     self.sync_skin_account();
                     if self.backend.accounts().is_empty() {
                         self.route = Route::Home;

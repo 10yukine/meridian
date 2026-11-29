@@ -294,7 +294,7 @@ impl MobileLauncher {
             ],
             self.log_level.min(2) as usize,
         );
-        if !lines.is_empty() {
+        if !shown.is_empty() {
             draw_button(
                 ui,
                 hits,
@@ -313,10 +313,10 @@ impl MobileLauncher {
         }
         if let Some(p) = ui.paint() {
             let (cx, cy) = (copy_x + copy_w * 0.5, iy + head_h * 0.5);
-            if self.log_copied && !lines.is_empty() {
+            if self.log_copied && !shown.is_empty() {
                 draw_icon_check(p, cx, cy, 15.0, palette::accent_star());
             } else {
-                let ink = if lines.is_empty() {
+                let ink = if shown.is_empty() {
                     palette::muted()
                 } else {
                     palette::body()

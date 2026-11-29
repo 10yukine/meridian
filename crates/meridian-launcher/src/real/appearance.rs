@@ -56,17 +56,31 @@ impl Store {
         file.take(6 * 1024 * 1024 + 1)
             .read_to_end(&mut bytes)
             .map_err(|_| "Could not read saved appearance.")?;
-        if bytes.len() > 6 * 1024 * 1024 {
-            return Err("Saved appearance is too large.".into());
+        let record = (bytes.len() <= 6 * 1024 * 1024)
+            .then(|| serde_json::from_slice::<Record>(&bytes).ok())
+            .flatten()
+            .filter(|record| {
+                !record.skin.as_ref().is_some_and(|skin| {
+                    skin.png.len() > account::skins::MAX_PNG || heads::decode(&skin.png).is_none()
+                })
+            });
+        Ok(record.unwrap_or_else(|| {
+            // A corrupt file would fail every later read: set it aside and start fresh.
+            let mut bad = path.as_os_str().to_owned();
+            bad.push(".bad");
+            let _ = fs::rename(path, bad);
+            Record::default()
+        }))
+    }
+    /// Forget an account's queued changes (sign-out), in memory and on disk.
+    pub(super) fn remove(&self, root: &Path, key: &str) {
+        let mut records = self.0.lock().unwrap();
+        if let Ok(path) = Self::path(root, key) {
+            records.remove(&path);
+            // ponytail: best effort; if the delete fails, the queued change can come back when
+            // the account is added again.
+            let _ = fs::remove_file(path);
         }
-        let record: Record =
-            serde_json::from_slice(&bytes).map_err(|_| "Could not read saved appearance.")?;
-        if record.skin.as_ref().is_some_and(|skin| {
-            skin.png.len() > account::skins::MAX_PNG || heads::decode(&skin.png).is_none()
-        }) {
-            return Err("Could not read saved appearance.".into());
-        }
-        Ok(record)
     }
     fn edit<T>(
         &self,
@@ -167,8 +181,17 @@ impl Store {
                 Ok(()) => self.edit(root, key, |r| {
                     r.applied_cape = Some(value.clone());
                 })?,
-                Err(e) if error.is_none() => error = Some(e),
-                Err(_) => {}
+                Err(e) => {
+                    if e == account::capes::NOT_OWNED {
+                        // The account lost this cape: show the error once, not on every Play.
+                        self.edit(root, key, |r| {
+                            if r.cape.as_ref() == Some(&value) {
+                                r.cape = r.applied_cape.clone();
+                            }
+                        })?;
+                    }
+                    error = error.or(Some(e));
+                }
             }
         }
         if let Some(error) = error {
@@ -310,6 +333,40 @@ mod tests {
         assert!(!store.pending(&root, KEY).unwrap());
         fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn a_corrupt_file_is_set_aside_and_a_lost_cape_is_dropped() {
+        let mut nonce = [0; 8];
+        getrandom::fill(&mut nonce).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "meridian-appearance-{:x}",
+            u64::from_ne_bytes(nonce)
+        ));
+        let path = Store::path(&root, KEY).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"").unwrap();
+        let store = Store::default();
+        assert!(!store.pending(&root, KEY).unwrap());
+        store.select_skin(&root, KEY, skin(1)).unwrap();
+        assert!(path.with_extension("json.bad").exists());
+        assert!(store.pending(&root, KEY).unwrap());
+        // The account no longer owns the queued cape: the error shows once, then it is gone.
+        store
+            .select_cape(&root, KEY, Some("gone".into()), Some("worn".into()))
+            .unwrap();
+        let error = store
+            .apply(
+                &root,
+                KEY,
+                |_| Ok(()),
+                |_| Err(account::capes::NOT_OWNED.into()),
+            )
+            .unwrap_err();
+        assert_eq!(error, account::capes::NOT_OWNED);
+        assert!(!store.pending(&root, KEY).unwrap());
+        store.apply(&root, KEY, |_| Ok(()), |_| panic!("retried")).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn successful_cape_is_not_repeated_when_skin_fails() {
         let mut nonce = [0; 8];

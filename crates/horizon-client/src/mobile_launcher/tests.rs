@@ -783,21 +783,40 @@ fn assert_text_entry_visible(
         "{label}: expected wants_text() == true"
     );
     assert_hits_fit_without_overlap(launcher, size, label);
-    with_ui(size, (0.0, 0.0), |ui| {
-        let hits = launcher.layout(&mut Canvas::Hit(ui));
-        for &id in required {
-            let hit = hits
-                .iter()
-                .find(|h| h.id == id)
-                .unwrap_or_else(|| panic!("{label} @ {size:?}: missing required control {id:?}"));
-            assert!(
-                hit.w >= 48.0 && hit.h >= 30.0,
-                "{label} @ {size:?}: control {id:?} too small ({}x{})",
-                hit.w,
-                hit.h
-            );
-        }
-    });
+    // A sign-in form taller than the room above the keyboard scrolls: `required[0]`, the focused
+    // field, shows as it is, and every other control comes into full view as the form scrolls.
+    let shown = |l: &MobileLauncher| {
+        with_ui(size, (0.0, 0.0), |ui| {
+            l.layout(&mut Canvas::Hit(ui))
+                .into_iter()
+                .filter(|h| h.w >= 48.0 && h.h >= 30.0)
+                .map(|h| h.id)
+                .collect::<Vec<_>>()
+        })
+    };
+    let at_rest = shown(launcher);
+    assert!(
+        at_rest.contains(&required[0]),
+        "{label} @ {size:?}: focused control {:?} missing or under 48x30",
+        required[0]
+    );
+    let (start, max) = (launcher.auth_scroll.get(), launcher.auth_scroll_max.get());
+    let mut reached = at_rest;
+    let mut offset = 0.0;
+    while offset <= max {
+        launcher.auth_scroll.set(offset);
+        reached.extend(shown(launcher));
+        offset += 8.0;
+    }
+    launcher.auth_scroll.set(max);
+    reached.extend(shown(launcher));
+    launcher.auth_scroll.set(start);
+    for &id in required {
+        assert!(
+            reached.contains(&id),
+            "{label} @ {size:?}: control {id:?} missing, under 48x30 or out of scroll reach"
+        );
+    }
 }
 
 #[test]
@@ -851,6 +870,7 @@ fn text_entry_screens_fit_above_phone_keyboard() {
                 size,
                 tag,
                 &[
+                    focus,
                     ButtonId::FocusElyUsername,
                     ButtonId::FocusElyPassword,
                     ButtonId::FocusElyOtp,
@@ -865,6 +885,7 @@ fn text_entry_screens_fit_above_phone_keyboard() {
             size,
             "kb-ely-error",
             &[
+                ButtonId::FocusElyOtp, // still focused from the loop above
                 ButtonId::FocusElyUsername,
                 ButtonId::FocusElyPassword,
                 ButtonId::FocusElyOtp,
@@ -2877,6 +2898,13 @@ fn language_picker_lists_all_87_languages_and_falls_back_until_loaded() {
     assert!(l.language_scroll < max_scroll);
     l.scroll(0.0, 10_000.0);
     assert!(shown(&l, size).contains(&ButtonId::SelectLanguage(0)));
+    // A controller's pointer cannot drag: a tap on the scrollbar track pages the list.
+    click_button(&mut l, size, ButtonId::LanguageScrollDown);
+    assert!(l.language_popup_open);
+    assert_eq!(l.language_scroll, 4);
+    click_button(&mut l, size, ButtonId::LanguageScrollUp);
+    assert!(l.language_popup_open);
+    assert_eq!(l.language_scroll, 0);
 
     // Pick French (index 1): before its table is loaded, `tr` falls back to English.
     click_button(&mut l, size, ButtonId::SelectLanguage(1));
@@ -3174,6 +3202,10 @@ fn log_search_and_copy_are_ordered_and_field_survives_keyboard_height() {
         click_button(&mut launcher, wide, ButtonId::CopyLog),
         Some(Action::CopyText("[INFO] Renderer ready".into()))
     );
+    // A filter that shows nothing leaves nothing to copy.
+    click_button(&mut launcher, wide, ButtonId::FocusLogSearch);
+    launcher.typed("zzz");
+    assert!(!shown(&launcher, wide).contains(&ButtonId::CopyLog));
 }
 
 #[test]

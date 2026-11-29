@@ -328,26 +328,35 @@ impl Real {
         *status.lock().unwrap() = (generation, CapeState::Loading);
         let status_worker = status.clone();
         let account_file = self.account_file.clone();
+        let appearance_running = self.appearance_running.clone();
         if std::thread::Builder::new()
             .name("launcher-capes".into())
             .spawn(move || {
                 let ep = account::Endpoints::live();
                 let result = (|| {
                     let secrets = if secrets.expired() {
+                        // The appearance sync refreshes with the same token: leave it to that.
+                        if appearance_running.load(Relaxed) {
+                            return Err(SYNCING.into());
+                        }
                         let client = account::client_id().ok_or(account::NOT_CONFIGURED)?;
                         let ms = account::refresh(&ep, &client, secrets.refresh_token())?;
                         let (profile, refreshed) = account::finish_sign_in(&ep, ms)?;
-                        let mut state = identity.lock().unwrap();
-                        if state.cape_generation != generation || profile.uuid != uuid {
+                        if profile.uuid != uuid {
                             return Err("Account changed.".into());
                         }
-                        let item =
-                            Session::Microsoft(profile.clone(), refreshed.clone()).remembered();
-                        let mut shelf = state.shelf.clone();
-                        let i = shelf.active.ok_or("Account changed.")?;
-                        shelf.entries[i] = item;
-                        state.commit(shelf, account_file.as_deref())?;
-                        state.session = Some(Session::Microsoft(profile, refreshed.clone()));
+                        let mut state = identity.lock().unwrap();
+                        // Saved even if the player switched account meanwhile: the old token is spent.
+                        keep_refreshed(
+                            &mut state,
+                            account_file.as_deref(),
+                            secrets.refresh_token(),
+                            profile,
+                            refreshed.clone(),
+                        )?;
+                        if state.cape_generation != generation {
+                            return Err("Account changed.".into());
+                        }
                         refreshed
                     } else {
                         secrets
@@ -389,6 +398,62 @@ impl Real {
                 generation,
                 CapeState::Failed("Could not start the cape request.".into()),
             );
+        }
+    }
+}
+
+/// Saves a rotated Microsoft refresh token for the account it was refreshed for, even when
+/// another account is selected now. It only replaces the token it was refreshed from, so a newer
+/// one saved by another refresh is never overwritten. The live session follows when it is still
+/// that account.
+fn keep_refreshed(
+    state: &mut Identity,
+    file: Option<&Path>,
+    old: &str,
+    profile: account::Account,
+    refreshed: account::Secrets,
+) -> Result<(), String> {
+    let Some(i) = state.shelf.entries.iter().position(|entry| {
+        matches!(entry, Remembered::Microsoft { refresh_token, profile: Some(p) }
+            if p.uuid == profile.uuid && refresh_token.as_str() == old)
+    }) else {
+        return Ok(());
+    };
+    let mut shelf = state.shelf.clone();
+    shelf.entries[i] = Session::Microsoft(profile.clone(), refreshed.clone()).remembered();
+    state.commit(shelf, file)?;
+    if matches!(&state.session, Some(Session::Microsoft(current, _)) if current.uuid == profile.uuid)
+    {
+        state.session = Some(Session::Microsoft(profile, refreshed));
+    }
+    Ok(())
+}
+
+/// The cape load's failure while an appearance sync holds the refresh token.
+const SYNCING: &str = "Your appearance is syncing. Try again in a moment.";
+
+/// Ends an appearance sync even if its thread panics: Play must not wait on it forever.
+struct SyncGuard {
+    running: Arc<AtomicBool>,
+    status: Arc<Mutex<(String, AppearanceSync)>>,
+    capes: Arc<Mutex<(u64, CapeState)>>,
+    key: String,
+}
+
+impl Drop for SyncGuard {
+    fn drop(&mut self) {
+        self.running.store(false, Relaxed);
+        // The cape strip may show "syncing": Idle makes the UI load the capes again.
+        let mut capes = self.capes.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(&capes.1, CapeState::Failed(reason) if reason == SYNCING) {
+            capes.1 = CapeState::Idle;
+        }
+        drop(capes);
+        if std::thread::panicking() {
+            let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
+            if status.0 == self.key {
+                status.1 = AppearanceSync::Failed("Appearance sync stopped. Press Play again.".into());
+            }
         }
     }
 }
@@ -539,6 +604,7 @@ impl Backend for Real {
             self.heads.remove(&removed);
             if let Some(key) = skin_slots::account_key(&removed_entry) {
                 self.skin_slots.remove(&key);
+                self.appearance.remove(&self.root, &key);
             }
             // Cancel any index-based restoration, whose target shifted on removal.
             self.cancel_sign_in();
@@ -939,7 +1005,7 @@ impl Backend for Real {
     }
 
     fn start_appearance_sync(&mut self) {
-        let (uuid, secrets, key) = {
+        let (session, key) = {
             let state = self.identity.lock().unwrap();
             let Some(key) = state
                 .shelf
@@ -950,14 +1016,13 @@ impl Backend for Real {
             else {
                 return;
             };
-            let Some(Session::Microsoft(profile, secrets)) = &state.session else {
-                *self.appearance_sync.lock().unwrap() = (
-                    key,
-                    AppearanceSync::Failed("Microsoft session is not ready. Sign in again.".into()),
-                );
-                return;
+            let session = match &state.session {
+                Some(Session::Microsoft(profile, secrets)) => {
+                    Some((profile.uuid.clone(), secrets.clone()))
+                }
+                _ => None,
             };
-            (profile.uuid.clone(), secrets.clone(), key)
+            (session, key)
         };
         let mut status = self.appearance_sync.lock().unwrap();
         if status.0 == key && status.1 == AppearanceSync::Syncing {
@@ -974,6 +1039,14 @@ impl Backend for Real {
             }
             Ok(true) => {}
         }
+        // Only a queued change needs the session: Play with nothing queued never waits for it.
+        let Some((uuid, secrets)) = session else {
+            *status = (
+                key,
+                AppearanceSync::Failed("Microsoft session is not ready. Sign in again.".into()),
+            );
+            return;
+        };
         if self.appearance_running.swap(true, Relaxed) {
             *status = (
                 key,
@@ -995,7 +1068,14 @@ impl Backend for Real {
             self.capes.clone(),
         );
         let worker_key = key.clone();
+        let guard = SyncGuard {
+            running: running.clone(),
+            status: status.clone(),
+            capes: capes.clone(),
+            key: key.clone(),
+        };
         let spawned = std::thread::Builder::new().name("launcher-appearance".into()).spawn(move || {
+            let _guard = guard;
             let ep = account::Endpoints::live();
             let result = (|| {
                 let secrets = if secrets.expired() {
@@ -1004,13 +1084,8 @@ impl Backend for Real {
                     let (profile, refreshed) = account::finish_sign_in(&ep, ms)?;
                     if profile.uuid != uuid { return Err("Account changed.".into()); }
                     let mut state = identity.lock().unwrap();
+                    keep_refreshed(&mut state, file.as_deref(), secrets.refresh_token(), profile, refreshed.clone())?;
                     if !matches!(&state.session, Some(Session::Microsoft(current, _)) if current.uuid == uuid) { return Err("Account changed.".into()); }
-                    let session = Session::Microsoft(profile, refreshed.clone());
-                    let mut shelf = state.shelf.clone();
-                    let i = shelf.active.ok_or("Account changed.")?;
-                    shelf.entries[i] = session.remembered();
-                    state.commit(shelf, file.as_deref())?;
-                    state.session = Some(session);
                     refreshed
                 } else { secrets };
                 appearance.apply(&root, &worker_key,
@@ -1031,6 +1106,8 @@ impl Backend for Real {
                         let i = shelf.active.ok_or("Account changed.")?;
                         shelf.entries[i] = item;
                         identity.commit(shelf, file.as_deref())?;
+                        // A cape load that started before this change must not land over it.
+                        identity.cape_generation = identity.cape_generation.wrapping_add(1);
                         let generation = identity.cape_generation;
                         *capes.lock().unwrap() = (generation, CapeState::Ready(list));
                         Ok(())
@@ -1700,6 +1777,76 @@ mod account_tests {
         assert_eq!(backend.capes(), CapeState::Idle);
         drop(backend);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn play_without_queued_changes_needs_no_session_and_a_panicking_sync_is_released() {
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "meridian-appearance-sync-{}",
+            u64::from_ne_bytes(nonce)
+        ));
+        fs::create_dir(&root).unwrap();
+        let mut backend = Real::with_store(root.clone(), None);
+        {
+            let mut identity = backend.identity.lock().unwrap();
+            identity.shelf.entries.push(Remembered::Microsoft {
+                refresh_token: "fixture".into(),
+                profile: Some(account::Account {
+                    uuid: "069a79f444e94726a5befca90e38aaf5".into(),
+                    name: "Owner".into(),
+                    skin: None,
+                    cape: None,
+                }),
+            });
+            identity.shelf.active = Some(0);
+        }
+        // The session is still restoring: nothing queued means Play goes on.
+        backend.start_appearance_sync();
+        assert_eq!(backend.appearance_sync(), AppearanceSync::Idle);
+        let key = "microsoft-069a79f4-44e9-4726-a5be-fca90e38aaf5";
+        backend
+            .appearance
+            .select_cape(&root, key, Some("a".into()), None)
+            .unwrap();
+        backend.start_appearance_sync();
+        assert!(matches!(backend.appearance_sync(), AppearanceSync::Failed(_)));
+        // Signing out forgets what was queued.
+        let saved = root.join("skins").join(key).join("appearance.json");
+        assert!(saved.exists());
+        backend.remove_account(0).unwrap();
+        assert!(!saved.exists());
+        assert!(!backend.appearance.pending(&root, key).unwrap());
+        drop(backend);
+        fs::remove_dir_all(&root).unwrap();
+
+        let running = Arc::new(AtomicBool::new(true));
+        let status = Arc::new(Mutex::new(("k".to_owned(), AppearanceSync::Syncing)));
+        let capes = Arc::new(Mutex::new((3, CapeState::Failed(SYNCING.into()))));
+        let guard = SyncGuard {
+            running: running.clone(),
+            status: status.clone(),
+            capes: capes.clone(),
+            key: "k".into(),
+        };
+        let _ = std::thread::spawn(move || {
+            let _guard = guard;
+            panic!("sync worker failed");
+        })
+        .join();
+        assert!(!running.load(Relaxed));
+        assert!(matches!(status.lock().unwrap().1, AppearanceSync::Failed(_)));
+        // The "syncing" cape failure clears for a reload; any other state is left alone.
+        assert_eq!(capes.lock().unwrap().1, CapeState::Idle);
+        *capes.lock().unwrap() = (3, CapeState::Failed("Offline.".into()));
+        drop(SyncGuard {
+            running: running.clone(),
+            status: status.clone(),
+            capes: capes.clone(),
+            key: "k".into(),
+        });
+        assert_eq!(capes.lock().unwrap().1, CapeState::Failed("Offline.".into()));
     }
 
     #[test]

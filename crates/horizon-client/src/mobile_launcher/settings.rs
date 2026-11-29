@@ -1498,6 +1498,23 @@ impl MobileLauncher {
                 ((start as f32 + fraction) * step).round() as usize,
             );
         }
+        if max_scroll > 0 {
+            // The track's gutter pages the list: a controller's pointer cannot drag.
+            // ponytail: two halves of the track, not above/below the thumb; fine for a pointer.
+            let half = (rows_h * 0.5).floor();
+            for (id, y, h) in [
+                (ButtonId::LanguageScrollUp, rows_top, half),
+                (ButtonId::LanguageScrollDown, rows_top + half, rows_h - half),
+            ] {
+                hits.push(HitRect {
+                    id,
+                    x: inner_x + row_w,
+                    y,
+                    w: inner_w - row_w,
+                    h,
+                });
+            }
+        }
     }
 
     /// Runtime Health modal: version, game files, active profile, install cache, launcher UI,

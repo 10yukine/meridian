@@ -1516,6 +1516,8 @@ pub(super) fn draw_segmented(
 ) {
     let count = items.len().max(1);
     let slice_w = w / count as f32;
+    // Whole-dp edges: neighbouring hit rects then meet exactly instead of overlapping by a rounding error.
+    let edge = |i: usize| (x + i as f32 * slice_w).round();
     if let Some(p) = ui.paint() {
         let outer_r = (h * 0.38).clamp(9.0, 13.0);
         let inner_r = (outer_r - 3.0).max(6.0);
@@ -1549,8 +1551,7 @@ pub(super) fn draw_segmented(
         let ui_size = ui_theme::sizes().ui;
         for (i, &(id, label)) in items.iter().enumerate() {
             let px = x + 3.0 + i as f32 * seg_w;
-            let hx = x + i as f32 * slice_w;
-            let hw = if i + 1 == count { x + w - hx } else { slice_w };
+            let (hx, hw) = (edge(i), edge(i + 1) - edge(i));
             let active = i == active_idx;
             let hovered = id.is_some_and(|id| {
                 HitRect {
@@ -1579,13 +1580,11 @@ pub(super) fn draw_segmented(
     }
     for (i, &(id, _)) in items.iter().enumerate() {
         if let Some(id) = id {
-            let hx = x + i as f32 * slice_w;
-            let hw = if i + 1 == count { x + w - hx } else { slice_w };
             hits.push(HitRect {
                 id,
-                x: hx,
+                x: edge(i),
                 y,
-                w: hw,
+                w: edge(i + 1) - edge(i),
                 h,
             });
         }
