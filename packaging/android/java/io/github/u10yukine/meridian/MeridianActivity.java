@@ -161,7 +161,7 @@ public class MeridianActivity extends NativeActivity {
         if (!"content".equals(uri.getScheme())) {
             Log.w("Meridian", "Ignoring a non-content import URI");
             if (writeCancelMarker) {
-                importCopier.execute(() -> {
+                runCopy(dest, () -> {
                     try {
                         new File(getFilesDir(), dest + ".cancelled").createNewFile();
                     } catch (Exception ignored) {
@@ -170,7 +170,7 @@ public class MeridianActivity extends NativeActivity {
             }
             return;
         }
-        importCopier.execute(() -> {
+        runCopy(dest, () -> {
             String displayName = uri.getLastPathSegment();
             if (displayName == null || displayName.isEmpty()) {
                 displayName = dest;
@@ -231,6 +231,19 @@ public class MeridianActivity extends NativeActivity {
                 onDone.onStaged(displayName);
             }
         });
+    }
+
+    /**
+     * VIEW/SEND stagings share one set of pending-open files, so they run one at a time. Picker
+     * imports have their own dest names and get their own thread: a stalled content provider
+     * must not block them.
+     */
+    private void runCopy(String dest, Runnable copy) {
+        if (PENDING_OPEN.equals(dest)) {
+            importCopier.execute(copy);
+        } else {
+            new Thread(copy, "import-copy").start();
+        }
     }
 
     /** Active link DNS servers, for _minecraft._tcp SRV resolution (Android lacks /etc/resolv.conf). */

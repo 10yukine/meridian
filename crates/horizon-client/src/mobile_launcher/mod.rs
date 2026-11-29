@@ -1919,6 +1919,7 @@ impl MobileLauncher {
                             (false, Some(slot)) => slot.slim,
                             _ => self.skin_slim,
                         };
+                        self.play_with_last_appearance = false;
                         self.skin_slim = slim;
                         self.skin_slim_edited = false;
                         self.skin_retry = false;

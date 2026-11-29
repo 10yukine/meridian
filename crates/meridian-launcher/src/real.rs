@@ -384,10 +384,16 @@ impl Real {
                         Err("Account changed.".into())
                     }
                 });
-                *status_worker.lock().unwrap() = (
+                let mut published = status_worker.lock().unwrap();
+                *published = (
                     generation,
                     match result {
                         Ok(capes) => CapeState::Ready(capes),
+                        // The sync may have ended since the check: its guard resets only a
+                        // failure already published, so decide under the capes lock.
+                        Err(error) if error == SYNCING && !appearance_running.load(Relaxed) => {
+                            CapeState::Idle
+                        }
                         Err(error) => CapeState::Failed(error),
                     },
                 );
@@ -1114,7 +1120,6 @@ impl Backend for Real {
                     }
                 )
             })();
-            running.store(false, Relaxed);
             let mut status = status.lock().unwrap();
             if status.0 == worker_key {
                 status.1 = match result { Ok(()) => AppearanceSync::Idle, Err(error) => AppearanceSync::Failed(error) };

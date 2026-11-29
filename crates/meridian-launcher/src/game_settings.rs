@@ -164,12 +164,14 @@ pub fn save(profile_home: &Path, opts: GameOptions) -> Result<(), String> {
         graphics_updates.push(("targetFps", target_fps.to_string()));
         options_updates.push(("maxFps", max_fps.to_string()));
     }
-    update_kv_file(&graphics_path, &graphics_updates, None)?;
+    // options.txt first: the preset is read back from the graphics file, so if this write
+    // fails a retry still sees the change and writes `maxFps`.
     update_kv_file(
         &profile_home.join(OPTIONS_FILE),
         &options_updates,
         Some(("version", "4892")),
     )?;
+    update_kv_file(&graphics_path, &graphics_updates, None)?;
     Ok(())
 }
 
