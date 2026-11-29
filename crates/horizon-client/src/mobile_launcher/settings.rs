@@ -1422,16 +1422,20 @@ impl MobileLauncher {
                 &fit_title,
             );
             cy += if compact_v { 30.0 } else { 40.0 };
-            let body = if open.detail.is_empty() {
-                format!(
-                    "Import '{}' into profile '{}'?",
-                    open.display_name, profile_name
+            let args = [
+                ("name", open.display_name.as_str()),
+                ("detail", open.detail.as_str()),
+                ("profile", profile_name),
+            ];
+            let body = if open.replaces {
+                trf(
+                    "Import '{name}' ({detail}) into profile '{profile}'? This replaces the installed mod.",
+                    &args,
                 )
+            } else if open.detail.is_empty() {
+                trf("Import '{name}' into profile '{profile}'?", &args)
             } else {
-                format!(
-                    "Import '{}' ({}) into profile '{}'?",
-                    open.display_name, open.detail, profile_name
-                )
+                trf("Import '{name}' ({detail}) into profile '{profile}'?", &args)
             };
             let lines = ((btn_y - 8.0 - cy) / 20.0).floor().max(0.0) as usize;
             for (i, line) in wrap_lines(p, Face::Regular, ui_theme::sizes().ui, &body, inner_w)

@@ -49,6 +49,8 @@ import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * The game runs in libmeridian.so (NativeActivity); this only does what the NDK cannot: hides the
@@ -71,6 +73,10 @@ public class MeridianActivity extends NativeActivity {
     private static final int MAX_SKIN = 1024 * 1024;
     private static final long MAX_PENDING_OPEN = 512L * 1024 * 1024;
     private static final String PENDING_OPEN = "pending-open.bin";
+    /** The longest display name kept for a staged import (the launcher caps it the same way). */
+    private static final int MAX_DISPLAY_NAME = 96;
+    /** One copy at a time: two stagings would share the same .part and .name files. */
+    private static final ExecutorService importCopier = Executors.newSingleThreadExecutor();
     private volatile String pendingImportDest;
     private volatile long pendingImportMaxBytes;
 
@@ -93,7 +99,11 @@ public class MeridianActivity extends NativeActivity {
                 return view.onApplyWindowInsets(insets);
             });
         }
-        handleIncomingIntent(getIntent());
+        // Not on a re-creation (Android re-delivers the VIEW intent after the process died):
+        // that would stage the same file again.
+        if (savedInstanceState == null) {
+            handleIncomingIntent(getIntent());
+        }
     }
 
     @Override
@@ -146,7 +156,21 @@ public class MeridianActivity extends NativeActivity {
             final long maxBytes,
             final boolean writeCancelMarker,
             final StagedCallback onDone) {
-        new Thread(() -> {
+        // Only content:// is read: a file:// URI would let another app make this one copy its own
+        // private files.
+        if (!"content".equals(uri.getScheme())) {
+            Log.w("Meridian", "Ignoring a non-content import URI");
+            if (writeCancelMarker) {
+                importCopier.execute(() -> {
+                    try {
+                        new File(getFilesDir(), dest + ".cancelled").createNewFile();
+                    } catch (Exception ignored) {
+                    }
+                });
+            }
+            return;
+        }
+        importCopier.execute(() -> {
             String displayName = uri.getLastPathSegment();
             if (displayName == null || displayName.isEmpty()) {
                 displayName = dest;
@@ -161,6 +185,9 @@ public class MeridianActivity extends NativeActivity {
                 }
             } catch (Exception e) {
                 Log.w("Meridian", "Could not query display name", e);
+            }
+            if (displayName.codePointCount(0, displayName.length()) > MAX_DISPLAY_NAME) {
+                displayName = displayName.substring(0, displayName.offsetByCodePoints(0, MAX_DISPLAY_NAME));
             }
             File target = new File(getFilesDir(), dest);
             File part = new File(getFilesDir(), dest + ".part");
@@ -203,7 +230,7 @@ public class MeridianActivity extends NativeActivity {
             if (onDone != null) {
                 onDone.onStaged(displayName);
             }
-        }, "import-copy").start();
+        });
     }
 
     /** Active link DNS servers, for _minecraft._tcp SRV resolution (Android lacks /etc/resolv.conf). */

@@ -2257,6 +2257,26 @@ fn account_switcher_pages_by_swipe_and_shows_dots_instead_of_buttons() {
 }
 
 #[test]
+fn confirming_an_incoming_file_while_busy_keeps_its_prompt() {
+    let mut l = MobileLauncher::new(Box::new(StubBackend::default()));
+    l.set_pending_open(super::PendingOpenPrompt {
+        kind: ImportKind::Mod,
+        display_name: "demo.hmod".into(),
+        detail: "Demo 1.0".into(),
+        replaces: false,
+    });
+    l.file_busy = true;
+    assert_eq!(l.handle_button(ButtonId::ConfirmPendingOpen), None);
+    assert!(l.has_pending_open());
+    l.file_busy = false;
+    assert_eq!(
+        l.handle_button(ButtonId::ConfirmPendingOpen),
+        Some(Action::ConfirmPendingOpen)
+    );
+    assert!(!l.has_pending_open());
+}
+
+#[test]
 fn a_release_build_without_a_game_owner_says_why_on_the_offline_and_ely_forms() {
     use crate::launcher_backend::NEEDS_OWNER;
     let mut l = MobileLauncher::new(Box::new(StubBackend {

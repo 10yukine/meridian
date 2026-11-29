@@ -724,11 +724,7 @@ impl Host {
             if picked.is_file() {
                 let pending = self.pending_import.take().unwrap();
                 let name_path = self.root.join(format!("{}.name", pending.dest));
-                let display_name = std::fs::read_to_string(&name_path)
-                    .ok()
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "import".to_owned());
+                let display_name = files::read_staged_name(&name_path, "import");
                 self.spawn_import_job(
                     pending.kind,
                     picked,
@@ -753,6 +749,7 @@ impl Host {
                         kind: staged.kind,
                         display_name: staged.display_name.clone(),
                         detail: staged.detail.clone(),
+                        replaces: staged.replaces,
                     });
                     self.staged_open = Some((staged, bin_path));
                 }
@@ -771,15 +768,14 @@ impl Host {
             let bin = self.root.join("pending-open.bin");
             if bin.is_file() {
                 let name_path = self.root.join("pending-open.name");
+                let profile_home =
+                    profile_dir(&self.root, &self.screen.backend().selected_profile());
                 match std::thread::Builder::new()
                     .name("Meridian stage probe".into())
                     .spawn(move || {
-                        let display_name = std::fs::read_to_string(&name_path)
-                            .ok()
-                            .map(|s| s.trim().to_owned())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| "incoming.zip".to_owned());
-                        files::classify_staged_file(&bin, &display_name).map(|s| (s, bin))
+                        let display_name = files::read_staged_name(&name_path, "incoming.zip");
+                        files::classify_staged_file(&bin, &display_name, &profile_home)
+                            .map(|s| (s, bin))
                     }) {
                     Ok(job) => self.pending_open_probe = Some(job),
                     Err(error) => {

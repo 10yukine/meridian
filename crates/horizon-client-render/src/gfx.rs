@@ -5057,15 +5057,27 @@ impl Renderer {
             self.config.height = height;
         }
         self.recreate_surface()?;
-        if size_changed {
+        // `resize` while detached only updated the config, so `size_changed` can't tell
+        // whether depth and the external pipeline still have the old size: always rebuild.
+        if drawable_size(self.config.width, self.config.height, max) {
             self.depth = Self::depth(&self.device, &self.config);
             if let Some(pipeline) = &mut self.external {
-                pipeline.resize([width, height]);
+                pipeline.resize([self.config.width, self.config.height]);
             }
         }
         self.detached = false;
         self.suspended = !drawable_size(self.config.width, self.config.height, max);
         Ok(())
+    }
+    /// Retries a [`Self::resume`] that failed: still detached, but the window's native handle
+    /// is back, so `about_to_wait` can call it every poll instead of staying black.
+    pub fn retry_resume(&mut self) -> Result<()> {
+        use winit::raw_window_handle::HasWindowHandle;
+        if !self.detached || self.window.window_handle().is_err() {
+            return Ok(());
+        }
+        let size = self.window.inner_size();
+        self.resume(size.width, size.height)
     }
     /// Reattach a window after surface loss or a failed renderer replacement.
     pub fn recreate_surface(&mut self) -> Result<()> {

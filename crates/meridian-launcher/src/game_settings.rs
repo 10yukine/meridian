@@ -34,7 +34,13 @@ fn update_kv_file(
     updates: &[(&str, String)],
     create_header: Option<(&str, &str)>,
 ) -> Result<(), String> {
-    let existing = fs::read_to_string(path).ok();
+    // Only a missing file starts fresh: any other read error (a non-UTF-8 options.txt, say)
+    // fails the save rather than rebuilding the file from these few keys.
+    let existing = match fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
     let mut lines: Vec<String> = existing
         .as_deref()
         .map(|s| s.lines().map(ToOwned::to_owned).collect())
@@ -46,7 +52,8 @@ fn update_kv_file(
     }
     for (key, value) in updates {
         let formatted = format!("{key}:{value}");
-        if let Some(pos) = lines.iter().position(|line| {
+        // The last copy, which is the one `find_val` (and the game) reads.
+        if let Some(pos) = lines.iter().rposition(|line| {
             line.trim_start()
                 .split_once(':')
                 .is_some_and(|(k, _)| k.trim() == *key)
@@ -107,6 +114,11 @@ pub fn load(profile_home: &Path) -> GameOptions {
 /// preserving all unrelated lines in each file.
 pub fn save(profile_home: &Path, opts: GameOptions) -> Result<(), String> {
     let bool_str = |b: bool| if b { "true" } else { "false" }.to_owned();
+    // A profile with no `maxFps` yet gets its preset's caps too.
+    let has_cap = fs::read_to_string(profile_home.join(OPTIONS_FILE))
+        .ok()
+        .is_some_and(|s| find_val(&parse_kv(&s), "maxFps").is_some());
+    let perf_changed = !has_cap || load(profile_home).perf_mode != opts.perf_mode;
     update_kv_file(
         &profile_home.join(EXTRAS_FILE),
         &[
@@ -135,28 +147,27 @@ pub fn save(profile_home: &Path, opts: GameOptions) -> Result<(), String> {
     } else {
         0
     };
-    let (max_fps, battery_mode, target_fps) = match opts.perf_mode {
-        PerfMode::Battery60 => (60, true, 60),
-        PerfMode::Balanced => (90, false, 60),
-        PerfMode::MaxFps => (260, false, 120),
-    };
-    update_kv_file(
-        &graphics_path,
-        &[
-            ("lodDistance", lod.to_string()),
-            ("batteryMode", bool_str(battery_mode)),
-            ("targetFps", target_fps.to_string()),
-        ],
-        None,
-    )?;
-
+    // The preset's frame caps are written only when the preset changed: every other save
+    // would clobber a `maxFps`/`targetFps` the player set themselves.
+    let mut graphics_updates = vec![("lodDistance", lod.to_string())];
+    let mut options_updates = vec![
+        ("autoJump", bool_str(opts.auto_jump)),
+        ("pauseOnLostFocus", bool_str(opts.pause_in_background)),
+    ];
+    if perf_changed {
+        let (max_fps, battery_mode, target_fps) = match opts.perf_mode {
+            PerfMode::Battery60 => (60, true, 60),
+            PerfMode::Balanced => (90, false, 60),
+            PerfMode::MaxFps => (260, false, 120),
+        };
+        graphics_updates.push(("batteryMode", bool_str(battery_mode)));
+        graphics_updates.push(("targetFps", target_fps.to_string()));
+        options_updates.push(("maxFps", max_fps.to_string()));
+    }
+    update_kv_file(&graphics_path, &graphics_updates, None)?;
     update_kv_file(
         &profile_home.join(OPTIONS_FILE),
-        &[
-            ("autoJump", bool_str(opts.auto_jump)),
-            ("pauseOnLostFocus", bool_str(opts.pause_in_background)),
-            ("maxFps", max_fps.to_string()),
-        ],
+        &options_updates,
         Some(("version", "4892")),
     )?;
     Ok(())
@@ -233,6 +244,37 @@ mod tests {
                 .contains("lodDistance:64")
         );
 
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn keeps_the_players_frame_caps_unless_the_preset_changes_and_wont_rebuild_an_unreadable_file() {
+        let dir = scratch();
+        fs::write(dir.join(OPTIONS_FILE), "maxFps:144\nmaxFps:120\nautoJump:false\n").unwrap();
+        fs::write(dir.join(GRAPHICS_FILE), "targetFps:75\n").unwrap();
+        let mut opts = load(&dir);
+        opts.auto_jump = true;
+        save(&dir, opts).unwrap();
+        let options_text = fs::read_to_string(dir.join(OPTIONS_FILE)).unwrap();
+        assert!(options_text.contains("maxFps:144\nmaxFps:120\n"));
+        assert!(options_text.contains("autoJump:true"));
+        assert!(fs::read_to_string(dir.join(GRAPHICS_FILE)).unwrap().contains("targetFps:75"));
+
+        // A preset change writes its caps over the last copy, the one that is read.
+        opts.perf_mode = PerfMode::MaxFps;
+        save(&dir, opts).unwrap();
+        assert!(
+            fs::read_to_string(dir.join(OPTIONS_FILE))
+                .unwrap()
+                .contains("maxFps:144\nmaxFps:260\n")
+        );
+        assert_eq!(load(&dir).perf_mode, PerfMode::MaxFps);
+
+        // Not UTF-8: the save fails and the file is left as it was.
+        let bytes = [b'k', b'e', b'y', b':', 0xff, 0xfe, b'\n'];
+        fs::write(dir.join(OPTIONS_FILE), bytes).unwrap();
+        assert!(save(&dir, opts).is_err());
+        assert_eq!(fs::read(dir.join(OPTIONS_FILE)).unwrap(), bytes);
         fs::remove_dir_all(dir).unwrap();
     }
 

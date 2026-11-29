@@ -183,10 +183,18 @@ pub fn import_file(path: &Path, profile_dir: &Path, display_name: &str) -> Resul
         .strip_suffix(".json")
         .or_else(|| display_name.strip_suffix(".JSON"))
         .unwrap_or(display_name);
-    let slug = slugify(stem);
+    let mut slug = slugify(stem);
     let profiles_dir = profile_dir.join("touch-layouts");
     std::fs::create_dir_all(&profiles_dir)
         .map_err(|e| format!("Could not create touch-layouts folder: {e}"))?;
+    // Never replace a saved layout: importing the same name again makes `name-2`.
+    let base = slug.clone();
+    for n in 2.. {
+        if !profiles_dir.join(format!("{slug}.json")).exists() {
+            break;
+        }
+        slug = format!("{base}-{n}");
+    }
     let saved_profile = profiles_dir.join(format!("{slug}.json"));
     imported
         .settings
@@ -531,6 +539,10 @@ mod tests {
         assert!(summary.contains("my-pvp"));
         assert!(dir.join("touch-layouts/my-pvp.json").is_file());
         assert!(dir.join("touch-layout.json").is_file());
+        let again = import_file(&src, &dir, "My PvP.json").unwrap();
+        assert!(again.contains("my-pvp-2"));
+        assert!(dir.join("touch-layouts/my-pvp.json").is_file());
+        assert!(dir.join("touch-layouts/my-pvp-2.json").is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

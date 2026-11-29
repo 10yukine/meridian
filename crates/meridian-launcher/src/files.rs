@@ -20,6 +20,21 @@ pub struct StagedFile {
     pub kind: crate::ImportKind,
     pub display_name: String,
     pub detail: String,
+    /// A mod whose id is installed already: importing replaces it (and keeps whether it is on).
+    pub replaces: bool,
+}
+
+/// The longest display name taken from a staged file's `.name` sidecar (the activity caps it too).
+pub const MAX_DISPLAY_NAME: usize = 96;
+
+/// The display name the activity wrote beside a staged file: trimmed and capped at
+/// [`MAX_DISPLAY_NAME`] characters, `fallback` when it is missing or empty.
+pub fn read_staged_name(name_path: &Path, fallback: &str) -> String {
+    fs::read_to_string(name_path)
+        .ok()
+        .map(|s| s.trim().chars().take(MAX_DISPLAY_NAME).collect::<String>())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback.to_owned())
 }
 
 fn slugify(name: &str, fallback: &str) -> String {
@@ -110,6 +125,12 @@ pub fn import_world(
     profile_home: &Path,
     display_name: &str,
 ) -> Result<String, String> {
+    // The activity copies one byte past its limit, so a bigger file reads as too big here
+    // rather than as a cut-off, invalid ZIP.
+    let size = fs::metadata(zip_path).map_err(|e| format!("Could not read world ZIP: {e}"))?;
+    if size.len() > MAX_PACK_BYTES {
+        return Err("World ZIP is larger than 512 MiB.".into());
+    }
     let file = File::open(zip_path).map_err(|e| format!("Could not open world ZIP: {e}"))?;
     let mut archive =
         ZipArchive::new(BufReader::new(file)).map_err(|e| format!("Invalid world ZIP: {e}"))?;
@@ -482,11 +503,15 @@ pub fn import_mod(hmod_path: &Path, profile_home: &Path) -> Result<String, Strin
     let dir = profile_home.join(horizon_mod_package::mod_list::DIR);
     fs::create_dir_all(&dir).map_err(|e| format!("Could not create horizon-mods folder: {e}"))?;
     let dest = dir.join(format!("{}.hmod", manifest.id));
+    let replacing = dest.exists();
     copy_zip_atomically(hmod_path, &dest)?;
-    let mut list = horizon_mod_package::mod_list::ModList::load(profile_home);
-    list.disabled.remove(&manifest.id);
-    list.enabled.insert(manifest.id.clone());
-    list.save(profile_home);
+    // A mod that was installed keeps the player's on/off choice; a new one starts on.
+    if !replacing {
+        let mut list = horizon_mod_package::mod_list::ModList::load(profile_home);
+        list.disabled.remove(&manifest.id);
+        list.enabled.insert(manifest.id.clone());
+        list.save(profile_home);
+    }
     Ok(if manifest.name.is_empty() {
         manifest.id
     } else {
@@ -496,7 +521,12 @@ pub fn import_mod(hmod_path: &Path, profile_home: &Path) -> Result<String, Strin
 
 /// Inspects a staged incoming file (`VIEW`/`SEND` intent) and determines whether it is a valid
 /// Meridian world, resource pack, shader pack, `.hmod` mod, or Pojav/Amethyst touch layout JSON.
-pub fn classify_staged_file(path: &Path, display_name: &str) -> Result<StagedFile, String> {
+/// `profile_home` is the profile it would be imported into (to tell a mod that replaces one).
+pub fn classify_staged_file(
+    path: &Path,
+    display_name: &str,
+    profile_home: &Path,
+) -> Result<StagedFile, String> {
     let meta = fs::metadata(path).map_err(|e| format!("Could not read staged file: {e}"))?;
     if meta.len() > MAX_PACK_BYTES {
         return Err("File is larger than 512 MiB.".into());
@@ -522,6 +552,7 @@ pub fn classify_staged_file(path: &Path, display_name: &str) -> Result<StagedFil
             kind: crate::ImportKind::TouchLayout,
             display_name: display_name.to_owned(),
             detail: "Touch controls layout".to_owned(),
+            replaces: false,
         });
     }
 
@@ -549,7 +580,11 @@ pub fn classify_staged_file(path: &Path, display_name: &str) -> Result<StagedFil
         {
             has_manifest = true;
         }
-        if !entry.is_dir() && parts.len() <= 2 && parts.last().map(String::as_str) == Some("level.dat")
+        // `__MACOSX/level.dat` is Finder's metadata, which `import_world` ignores too.
+        if !entry.is_dir()
+            && parts.len() <= 2
+            && parts.last().map(String::as_str) == Some("level.dat")
+            && parts.first().map(String::as_str) != Some("__MACOSX")
         {
             has_world = true;
         }
@@ -572,6 +607,10 @@ pub fn classify_staged_file(path: &Path, display_name: &str) -> Result<StagedFil
             kind: crate::ImportKind::Mod,
             display_name: display_name.to_owned(),
             detail: format!("{} {}", manifest.name, manifest.version).trim().to_owned(),
+            replaces: profile_home
+                .join(horizon_mod_package::mod_list::DIR)
+                .join(format!("{}.hmod", manifest.id))
+                .exists(),
         });
     }
     if has_world {
@@ -579,6 +618,7 @@ pub fn classify_staged_file(path: &Path, display_name: &str) -> Result<StagedFil
             kind: crate::ImportKind::World,
             display_name: display_name.to_owned(),
             detail: String::new(),
+            replaces: false,
         });
     }
     if has_shader {
@@ -586,6 +626,7 @@ pub fn classify_staged_file(path: &Path, display_name: &str) -> Result<StagedFil
             kind: crate::ImportKind::ShaderPack,
             display_name: display_name.to_owned(),
             detail: String::new(),
+            replaces: false,
         });
     }
     if has_resource_pack {
@@ -593,6 +634,7 @@ pub fn classify_staged_file(path: &Path, display_name: &str) -> Result<StagedFil
             kind: crate::ImportKind::ResourcePack,
             display_name: display_name.to_owned(),
             detail: String::new(),
+            replaces: false,
         });
     }
     Err(
@@ -710,6 +752,18 @@ mod tests {
     }
 
     #[test]
+    fn staged_names_are_trimmed_and_capped() {
+        let root = scratch();
+        let name = root.join("pending-open.name");
+        fs::write(&name, format!("  {}  ", "é".repeat(300))).unwrap();
+        assert_eq!(read_staged_name(&name, "x").chars().count(), MAX_DISPLAY_NAME);
+        fs::write(&name, "  ").unwrap();
+        assert_eq!(read_staged_name(&name, "incoming.zip"), "incoming.zip");
+        assert_eq!(read_staged_name(&root.join("missing"), "incoming.zip"), "incoming.zip");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn imports_resource_and_shader_packs() {
         let root = scratch();
         let rp = root.join("rp.zip");
@@ -763,7 +817,7 @@ mixins = "0123456789abcdef0123456789abcdef01234567"
 
         let hmod = root.join("demo.hmod");
         make_zip(&hmod, &[("horizon-mod.toml", SAMPLE_WASM_MOD.as_bytes())]);
-        let staged_mod = classify_staged_file(&hmod, "Demo.hmod").unwrap();
+        let staged_mod = classify_staged_file(&hmod, "Demo.hmod", &root).unwrap();
         assert_eq!(staged_mod.kind, crate::ImportKind::Mod);
         assert_eq!(staged_mod.detail, "Demo Mod 1.2.3");
 
@@ -776,46 +830,62 @@ mixins = "0123456789abcdef0123456789abcdef01234567"
 
         let native_hmod = root.join("native.hmod");
         make_zip(&native_hmod, &[("horizon-mod.toml", SAMPLE_NATIVE_MOD.as_bytes())]);
-        assert!(classify_staged_file(&native_hmod, "Native.hmod").is_err());
+        assert!(classify_staged_file(&native_hmod, "Native.hmod", &root).is_err());
 
         let world = root.join("world.zip");
         make_zip(&world, &[("MyWorld/level.dat", b"nbt")]);
         assert_eq!(
-            classify_staged_file(&world, "world.zip").unwrap().kind,
+            classify_staged_file(&world, "world.zip", &root).unwrap().kind,
             crate::ImportKind::World
         );
 
         let rp = root.join("rp.zip");
         make_zip(&rp, &[("pack.mcmeta", b"{}")]);
         assert_eq!(
-            classify_staged_file(&rp, "rp.zip").unwrap().kind,
+            classify_staged_file(&rp, "rp.zip", &root).unwrap().kind,
             crate::ImportKind::ResourcePack
         );
 
         let sp = root.join("sp.zip");
         make_zip(&sp, &[("shaders/main.fsh", b"")]);
         assert_eq!(
-            classify_staged_file(&sp, "sp.zip").unwrap().kind,
+            classify_staged_file(&sp, "sp.zip", &root).unwrap().kind,
             crate::ImportKind::ShaderPack
         );
 
         let layout = root.join("controls.json");
         fs::write(&layout, br#"{"version":8}"#).unwrap();
         assert_eq!(
-            classify_staged_file(&layout, "controls.json").unwrap().kind,
+            classify_staged_file(&layout, "controls.json", &root).unwrap().kind,
             crate::ImportKind::TouchLayout
         );
 
-        assert!(classify_staged_file(&rp, "Addon.mcpack").is_err());
-        assert!(classify_staged_file(&world, "World.mcworld").is_err());
+        assert!(classify_staged_file(&rp, "Addon.mcpack", &root).is_err());
+        assert!(classify_staged_file(&world, "World.mcworld", &root).is_err());
 
         let slip = root.join("slip.zip");
         make_zip(&slip, &[("../bad.txt", b"x"), ("pack.mcmeta", b"{}")]);
-        assert!(classify_staged_file(&slip, "slip.zip").is_err());
+        assert!(classify_staged_file(&slip, "slip.zip", &root).is_err());
+
+        // Finder's metadata folder is not a world, and an installed mod id is a replacement.
+        let finder = root.join("finder.zip");
+        make_zip(&finder, &[("__MACOSX/level.dat", b"x"), ("notes.txt", b"hi")]);
+        assert!(classify_staged_file(&finder, "finder.zip", &root).is_err());
+        assert!(!staged_mod.replaces);
+        let replaced = classify_staged_file(&hmod, "Demo.hmod", &profile).unwrap();
+        assert!(replaced.replaces);
+
+        // Re-importing keeps the player's choice: a mod they turned off stays off.
+        let mut list = horizon_mod_package::mod_list::ModList::load(&profile);
+        list.enabled.remove("demo_mod");
+        list.save(&profile);
+        import_mod(&hmod, &profile).unwrap();
+        let list = horizon_mod_package::mod_list::ModList::load(&profile);
+        assert!(!list.enabled.contains("demo_mod"));
 
         let unknown = root.join("unknown.zip");
         make_zip(&unknown, &[("notes.txt", b"hello")]);
-        assert!(classify_staged_file(&unknown, "unknown.zip").is_err());
+        assert!(classify_staged_file(&unknown, "unknown.zip", &root).is_err());
 
         fs::remove_dir_all(root).unwrap();
     }

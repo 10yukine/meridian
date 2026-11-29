@@ -89,9 +89,15 @@ pub fn server_redirect(host: &str, port: u16) -> (String, u16) {
 }
 
 fn srv_redirect(name: &str) -> Option<(String, u16)> {
-    let servers = NAME_SERVERS
-        .get()
-        .map_or_else(dns::system_name_servers, |source| source());
+    srv_redirect_with(name, NAME_SERVERS.get().copied())
+}
+
+/// `srv_redirect` with the DNS server source given (`None`: the system's).
+fn srv_redirect_with(
+    name: &str,
+    source: Option<fn() -> Vec<SocketAddr>>,
+) -> Option<(String, u16)> {
+    let servers = source.map_or_else(dns::system_name_servers, |source| source());
     dns::query_srv(name, &servers, dns::SERVER_TIMEOUT)
 }
 
@@ -243,7 +249,10 @@ mod tests {
         fn empty_dns() -> Vec<SocketAddr> {
             Vec::new()
         }
-        set_name_servers(empty_dns);
-        assert_eq!(srv_redirect("_minecraft._tcp.example.invalid."), None);
+        // The source is passed in: `set_name_servers` would leak into the other tests.
+        assert_eq!(
+            srv_redirect_with("_minecraft._tcp.example.invalid.", Some(empty_dns)),
+            None
+        );
     }
 }

@@ -80,9 +80,9 @@ pub fn relax(spv: &[u32]) -> Vec<u32> {
             first_type = Some(at);
         }
         match op {
-            OP_TYPE_FLOAT if id(2) == 32 => float[id(1) as usize] = true,
-            OP_TYPE_VECTOR | OP_TYPE_MATRIX if is(&float, id(2)) => float[id(1) as usize] = true,
-            OP_TYPE_POINTER if is(&float, id(3)) => float_pointer[id(1) as usize] = true,
+            OP_TYPE_FLOAT if id(2) == 32 => mark(&mut float, id(1)),
+            OP_TYPE_VECTOR | OP_TYPE_MATRIX if is(&float, id(2)) => mark(&mut float, id(1)),
+            OP_TYPE_POINTER if is(&float, id(3)) => mark(&mut float_pointer, id(1)),
             OP_DECORATE if id(2) == DECORATION_BUILT_IN => {
                 full.push(id(1));
                 if id(3) == BUILT_IN_FRAG_COORD {
@@ -213,6 +213,13 @@ fn is(set: &[bool], id: u32) -> bool {
     set.get(id as usize).copied().unwrap_or(false)
 }
 
+/// Sets `id`'s flag, ignoring an id past the module's bound (malformed SPIR-V).
+fn mark(set: &mut [bool], id: u32) {
+    if let Some(flag) = set.get_mut(id as usize) {
+        *flag = true;
+    }
+}
+
 fn instructions(spv: &[u32]) -> impl Iterator<Item = (usize, u32, &[u32])> {
     let mut at = 5;
     std::iter::from_fn(move || {
@@ -277,5 +284,13 @@ mod tests {
             "FragCoord and its load must stay FP32: {decorated:?}"
         );
         assert!(!decorated.contains(&6), "float->int conversion must stay FP32: {decorated:?}");
+    }
+
+    #[test]
+    fn a_result_id_past_the_bound_is_ignored() {
+        let mut spv = vec![0x0723_0203, 0x0001_0000, 0, 4, 0];
+        spv.extend(word(OP_TYPE_FLOAT, &[100, 32]));
+        spv.extend(word(OP_TYPE_POINTER, &[101, STORAGE_FUNCTION, 100]));
+        assert_eq!(relax(&spv), spv);
     }
 }

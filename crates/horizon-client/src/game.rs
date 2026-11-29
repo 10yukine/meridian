@@ -9315,14 +9315,18 @@ impl Game<'_> {
                     self.focus_lost = (!focused).then(Instant::now);
                     if focused {
                         self.saved_for_background = false;
+                        #[cfg(any(target_os = "android", target_os = "ios"))]
                         self.audio.resume_output();
                         self.regrab_on_refocus();
                     } else {
                         #[cfg(any(target_os = "android", target_os = "ios"))]
-                        self.pad.touch.clear();
-                        self.save_for_background();
-                        if self.settings.file.bool("pauseOnLostFocus") {
-                            self.audio.suspend_output();
+                        {
+                            self.pad.touch.clear();
+                            // Phones only: a desktop alt-tab neither saves nor mutes.
+                            self.save_for_background();
+                            if self.settings.file.bool("pauseOnLostFocus") {
+                                self.audio.suspend_output();
+                            }
                         }
                         // A held pointer goes with the focus, wherever the
                         // system keeps the grab: the window asks for it back

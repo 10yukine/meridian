@@ -579,11 +579,18 @@ impl Arena {
         .max(len)
         .min(ceiling);
         // A page just large enough when memory is short, for its buffer or its looks.
-        let (((buffer, host), looks), capacity) = match self.take_spare(capacity) {
-            Some(buffer) => match self.look_buffer(device, capacity) {
-                Some(looks) => (((buffer, false), looks), capacity),
-                None => return None,
-            },
+        let spared = self.take_spare(capacity).and_then(|buffer| {
+            match self.look_buffer(device, capacity) {
+                Some(looks) => Some((((buffer, false), looks), capacity)),
+                None => {
+                    // No room for its looks: keep the spare and fall back to a fresh page below.
+                    self.spare = Some(buffer);
+                    None
+                }
+            }
+        });
+        let (((buffer, host), looks), capacity) = match spared {
+            Some(spared) => spared,
             None => match self.new_page(device, capacity) {
                 Some(made) => (made, capacity),
                 None if capacity > len => (self.new_page(device, len)?, len),

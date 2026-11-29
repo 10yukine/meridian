@@ -77,6 +77,12 @@ impl GovernorState {
             .min(base_distance)
     }
 
+    /// Whether `observe` would poll at `now`: callers skip their `/proc` and thermal reads until then.
+    pub fn due(&self, now: Instant) -> bool {
+        self.last_poll
+            .is_none_or(|t| now.saturating_duration_since(t) >= POLL_INTERVAL)
+    }
+
     /// Evaluates pressure/recovery on `POLL_INTERVAL`; returns `true` if effective limits changed.
     pub fn observe(
         &mut self,
@@ -86,10 +92,7 @@ impl GovernorState {
         mem: Option<MemReading>,
         thermal_status: i32,
     ) -> bool {
-        if self
-            .last_poll
-            .is_some_and(|t| now.saturating_duration_since(t) < POLL_INTERVAL)
-        {
+        if !self.due(now) {
             return false;
         }
         self.last_poll = Some(now);
@@ -218,6 +221,16 @@ mod tests {
         // 10 s later: restore LOD
         assert!(gov.observe(t0 + Duration::from_secs(70), 6, true, high, 0));
         assert!(!gov.lod_suppressed);
+    }
+
+    #[test]
+    fn is_due_once_per_poll_interval() {
+        let mut gov = GovernorState::default();
+        let t0 = Instant::now();
+        assert!(gov.due(t0));
+        gov.observe(t0, 8, false, None, 0);
+        assert!(!gov.due(t0 + Duration::from_secs(1)));
+        assert!(gov.due(t0 + POLL_INTERVAL));
     }
 
     #[test]

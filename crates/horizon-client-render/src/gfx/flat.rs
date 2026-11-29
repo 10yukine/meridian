@@ -209,10 +209,11 @@ pub fn for_vanilla(info: &wgpu::AdapterInfo) -> bool {
         || super::adreno::adreno_vulkan(info)
 }
 
-/// PowerVR Rogue's Vulkan driver draws terrain in pieces with per-section draws: flat frames
+/// On Android, PowerVR Rogue's Vulkan driver draws terrain in pieces with per-section draws: flat frames
 /// need neither `first_instance` nor a vertex offset.
 pub fn is_powervr_vulkan(info: &wgpu::AdapterInfo) -> bool {
-    info.backend == wgpu::Backend::Vulkan
+    cfg!(target_os = "android")
+        && info.backend == wgpu::Backend::Vulkan
         && (info.vendor == 0x1010 || info.name.contains("PowerVR"))
 }
 

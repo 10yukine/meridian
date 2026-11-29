@@ -102,6 +102,8 @@ pub struct PendingOpenPrompt {
     pub kind: ImportKind,
     pub display_name: String,
     pub detail: String,
+    /// A mod whose id is installed already: importing replaces it.
+    pub replaces: bool,
 }
 
 /// Action requested by clicking on [`MobileLauncher`].
@@ -1995,8 +1997,10 @@ impl MobileLauncher {
                 }
             }
             ButtonId::ConfirmPendingOpen => {
-                self.pending_open = None;
+                // While busy the prompt stays: the host still holds the staged file, and
+                // clearing the prompt now would leave it with no way to be confirmed.
                 if !self.file_busy {
+                    self.pending_open = None;
                     self.file_busy = true;
                     self.file_status = None;
                     return Some(Action::ConfirmPendingOpen);

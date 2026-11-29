@@ -237,6 +237,9 @@ impl Game<'_> {
     #[cfg(target_os = "android")]
     pub(in crate::game) fn tick_mobile_governor(&mut self) {
         let now = std::time::Instant::now();
+        if !self.mobile_governor.due(now) {
+            return;
+        }
         let meminfo = std::fs::read_to_string("/proc/meminfo").ok();
         let mem = meminfo
             .as_deref()

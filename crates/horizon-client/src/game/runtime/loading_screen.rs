@@ -304,6 +304,12 @@ impl Loading {
         self.poll_menu_realms(event_loop);
         let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
         if self.renderer.as_ref().is_some_and(|r| r.detached) && !offscreen {
+            // A `resumed` whose surface failed leaves the renderer detached: try again here.
+            if let Some(renderer) = &mut self.renderer
+                && let Err(error) = renderer.retry_resume()
+            {
+                log::debug!("Horizon: the window's surface still isn't back: {error}");
+            }
             event_loop.set_control_flow(ControlFlow::WaitUntil(
                 Instant::now() + Duration::from_millis(100),
             ));
