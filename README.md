@@ -10,6 +10,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/10yukine/meridian/releases/latest"><strong>Download</strong></a> ·
   <a href="#what-you-can-do"><strong>Features</strong></a> ·
   <a href="packaging/android/README.md"><strong>Build guide</strong></a> ·
   <a href="CONTRIBUTING.md"><strong>Contributing</strong></a> ·
@@ -17,7 +18,7 @@
 </p>
 
 > [!NOTE]
-> **In development.** Meridian is available to build from source. There is no public APK release yet. Android is the current focus.
+> **Meridian 0.1.1 is out.** Download `meridian-release-arm64-v8a.apk` from the [latest release](https://github.com/10yukine/meridian/releases/latest). Android is the current focus.
 
 <p align="center">
   <img src="docs/media/meridian/gameplay.png" alt="Meridian running on a Galaxy A32, looking up at a jungle cliff with the on-screen joystick and action buttons visible" width="100%"><br>
@@ -37,13 +38,15 @@
 <img src="docs/media/meridian/touch-layout-editor.png" alt="Meridian's touch layout editor with a draggable joystick, action buttons, and size and opacity controls" width="100%">
 </details>
 
-## Build and play
+## Install and play
 
-You'll need an **ARM64 phone running Android 8.0 or later** with Vulkan support, plus your own copy of **Minecraft: Java Edition**. Development builds have been tested on the Galaxy A14 5G and Galaxy A32.
+You'll need an **ARM64 phone running Android 8.0 or later** with Vulkan support, plus your own copy of **Minecraft: Java Edition**. Meridian has been tested on the Galaxy A14 5G and Galaxy A32.
 
-Follow the [Android build guide](packaging/android/README.md) to install the toolchain, build an APK, and prepare the game files. The game files come from Mojang and are downloaded or prepared separately from the APK.
+1. Install the APK from the [latest release](https://github.com/10yukine/meridian/releases/latest).
+2. Sign in with the Microsoft account that owns Minecraft: Java Edition. Meridian's app registration is allowlisted by Mojang for Minecraft API access.
+3. On first start, the phone downloads and prepares the game files from Mojang. These files are not part of the APK.
 
-**Microsoft sign-in** has been tested with Meridian's app registration, which Mojang has allowlisted for Minecraft API access. Sign-in requires a build configured with that registration.
+To build it yourself, follow the [Android build guide](packaging/android/README.md).
 
 ## Credits and license
 
