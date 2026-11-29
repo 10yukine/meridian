@@ -248,10 +248,25 @@ impl KeyButton {
 pub const NEW_KEY: Placement = Placement::new(0.5, 0.5, 0.12);
 pub const CLOSE: Placement = Placement::new(0.955, 0.08, 0.11);
 
+/// Meridian's factory top-row placement: snug to the top edge (`TOP_ROW_Y`), sized close to
+/// Bedrock's native 18px buttons (`TOP_ROW_SIZE`), and crisp (`TOP_ROW_OPACITY`).
+pub const TOP_ROW_Y: f32 = 0.042;
+pub const TOP_ROW_SIZE: f32 = 0.067;
+pub const TOP_ROW_OPACITY: f32 = 0.90;
+
+const fn new_top(x: f32) -> Placement {
+    Placement {
+        center: [x, TOP_ROW_Y],
+        size: TOP_ROW_SIZE,
+        opacity: TOP_ROW_OPACITY,
+    }
+}
+
 /// Meridian's factory layout. 2: Bedrock's (its two-column action cluster, its D-pad, the top
 /// row as its icons, the inventory on the hotbar). 3: F3 shows in the top row, centred again.
-/// 4: Swap hands joins the top row, centred around 0.50.
-pub const LAYOUT_VERSION: u32 = 4;
+/// 4: Swap hands joins the top row, centred around 0.50. 5: Top row matches Bedrock's crisp
+/// 18px top edge row (higher, slightly smaller, higher opacity).
+pub const LAYOUT_VERSION: u32 = 5;
 
 /// The top row's factory x before F3 showed in it (layout version 2), and in version 3.
 const TOP_ROW: [(Control, f32, f32); 5] = [
@@ -297,16 +312,16 @@ impl Default for Settings {
             Placement::new(0.81, 0.52, 0.14),    // Sprint
             Placement::new(0.925, 0.42, 0.14),   // Jump
             Placement::new(0.925, 0.62, 0.14),   // Sneak
-            Placement::new(0.81, 0.72, 0.14),    // Attack
-            Placement::new(0.925, 0.82, 0.14),   // Use
-            Placement::new(0.475, 0.055, 0.075), // Chat
-            Placement::new(0.525, 0.055, 0.075), // Pause
-            Placement::new(0.575, 0.055, 0.075), // Settings
-            Placement::new(0.73, 0.95, 0.075),   // Inventory, unless on the hotbar
-            Placement::new(0.375, 0.055, 0.075), // Debug
-            Placement::new(0.425, 0.055, 0.075), // Perspective
-            Placement::new(0.625, 0.055, 0.075), // Offhand
-            Placement::new(0.81, 0.32, 0.12),    // Shield
+            Placement::new(0.81, 0.72, 0.14),  // Attack
+            Placement::new(0.925, 0.82, 0.14), // Use
+            new_top(0.475),                    // Chat
+            new_top(0.525),                    // Pause
+            new_top(0.575),                    // Settings
+            Placement::new(0.73, 0.95, 0.075), // Inventory, unless on the hotbar
+            new_top(0.375),                    // Debug
+            new_top(0.425),                    // Perspective
+            new_top(0.625),                    // Offhand
+            Placement::new(0.81, 0.32, 0.12),  // Shield
         ];
         let mut layouts = [row; 3];
         // Bedrock's D-pad: large, where the joystick is, with sneak as its centre; jump alone on
@@ -399,6 +414,28 @@ impl Settings {
                 settings.offhand_button = true;
             }
             settings.layout_version = 4;
+        }
+        if settings.layout_version == 4 {
+            for row in &mut settings.layouts {
+                for (control, x) in [
+                    (Control::Debug, 0.375),
+                    (Control::Perspective, 0.425),
+                    (Control::Chat, 0.475),
+                    (Control::Pause, 0.525),
+                    (Control::Settings, 0.575),
+                    (Control::Offhand, 0.625),
+                ] {
+                    let p = &mut row[control as usize];
+                    if p.center == [x, 0.055] && p.size == 0.075 {
+                        p.center[1] = TOP_ROW_Y;
+                        p.size = TOP_ROW_SIZE;
+                        if (p.opacity - 0.65).abs() < 0.001 {
+                            p.opacity = TOP_ROW_OPACITY;
+                        }
+                    }
+                }
+            }
+            settings.layout_version = 5;
         }
         if settings.layout_version < LAYOUT_VERSION {
             let factory = Self::default();
@@ -628,7 +665,9 @@ mod tests {
         old.button_visibility[Control::Debug as usize] = HIDDEN;
         for row in &mut old.layouts {
             for (control, x, _) in TOP_ROW {
-                row[control as usize].center[0] = x;
+                row[control as usize].center = [x, 0.055];
+                row[control as usize].size = 0.075;
+                row[control as usize].opacity = 0.65;
             }
         }
         old.layouts[Mode::Tap.index()][Control::Chat as usize].center = [0.30, 0.2];
@@ -641,12 +680,32 @@ mod tests {
         assert_eq!(read.mode, Mode::Tap, "the player's scheme stays");
         let factory = Settings::default();
         for (control, _, new_x) in TOP_ROW_V4 {
-            assert_eq!(factory.layouts[0][control as usize].center, [new_x, 0.055]);
+            assert_eq!(
+                factory.layouts[0][control as usize].center,
+                [new_x, TOP_ROW_Y]
+            );
+            assert_eq!(factory.layouts[0][control as usize].size, TOP_ROW_SIZE);
+            assert_eq!(
+                factory.layouts[0][control as usize].opacity,
+                TOP_ROW_OPACITY
+            );
             if control != Control::Chat {
-                assert_eq!(read.placement(control).center, [new_x, 0.055], "{control:?}");
+                assert_eq!(
+                    read.placement(control).center,
+                    [new_x, TOP_ROW_Y],
+                    "{control:?}"
+                );
+                assert_eq!(read.placement(control).size, TOP_ROW_SIZE, "{control:?}");
+                assert_eq!(
+                    read.placement(control).opacity,
+                    TOP_ROW_OPACITY,
+                    "{control:?}"
+                );
             }
         }
-        assert_eq!(read.placement(Control::Offhand).center, [0.625, 0.055]);
+        assert_eq!(read.placement(Control::Offhand).center, [0.625, TOP_ROW_Y]);
+        assert_eq!(read.placement(Control::Offhand).size, TOP_ROW_SIZE);
+        assert_eq!(read.placement(Control::Offhand).opacity, TOP_ROW_OPACITY);
         assert!(read.visible(Control::Offhand));
         assert_eq!(
             read.placement(Control::Chat).center,

@@ -1108,7 +1108,7 @@ impl Game<'_> {
     /// The mouse wheel over the screen (ScrollableLayout, 10 pixels a step).
     pub(super) fn world_options_scroll(&mut self, delta: f32) {
         let (w, h) = self.gui_size();
-        let stick_scroll = self.pad_stick_scroll();
+        let stick_scroll = self.pad_stick_scroll() || self.is_touch_scrolling();
         match self.world_options.as_mut() {
             Some(o) if o.view == View::Options => {
                 let hit_btn = o.hit(self.cursor, (w, h)).or(o.focused_button);

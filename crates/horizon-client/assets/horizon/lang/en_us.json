@@ -1326,5 +1326,9 @@
   "horizon.options.menu_navigation": "Menu Navigation",
   "horizon.options.menu_pointer": "Pointer",
   "horizon.screenshot.canceled": "Screenshot canceled",
-  "horizon.screenshot.success_hdr": "Saved screenshot as %s and %s"
+  "horizon.screenshot.success_hdr": "Saved screenshot as %s and %s",
+  "Show Coordinates": "Show Coordinates",
+  "Show Paper Doll": "Show Paper Doll",
+  "Show your current position in the top-left corner.": "Show your current position in the top-left corner.",
+  "Shows your character in the top-left corner while moving or using items.": "Shows your character in the top-left corner while moving or using items."
 }

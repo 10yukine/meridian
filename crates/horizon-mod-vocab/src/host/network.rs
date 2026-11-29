@@ -32,6 +32,13 @@ pub trait NetworkClientHost {
     #[access(WorldOnly)]
     fn open_chat(&mut self, text: &str) -> Result<(), String>;
     /// Side: client.
+    /// Submits the open chat screen's current input as pressing Enter does
+    /// (normalizing, recording history, firing chat hooks, and closing the
+    /// chat screen unless sleeping in bed). Returns false when no chat screen
+    /// is open or the Chat option blocks the input.
+    #[access(WorldOnly)]
+    fn submit_chat(&mut self) -> bool;
+    /// Side: client.
     /// Adds `line` to this client's chat HUD and history (vanilla's
     /// `ChatComponent.addClientSystemMessage`): it shows here only, so
     /// nothing is sent to the server. The Chat option's server-message filter

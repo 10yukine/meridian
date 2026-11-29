@@ -1132,6 +1132,14 @@ struct Game<'a> {
     /// Meridian: the finger an inventory follows (tap, drag, long press, scroll).
     #[cfg(any(target_os = "android", target_os = "ios"))]
     touch_menu: horizon_client_render::touch::MenuFinger,
+    /// Meridian: the finger on any other menu screen (tap, slider/2D drag, vertical scroll).
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    touch_screen: horizon_client_render::touch::MenuFinger,
+    /// Meridian: carried sub-step GUI pixels for line/row-stepped touch scrolls (Chat, Trading).
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    touch_scroll_carry: f64,
+    /// Meridian: true while dispatching a synthetic `MouseWheel` from a finger drag.
+    touch_scrolling: bool,
     /// Meridian: the finger on the close button or the quick-move switch; its moves and lift are
     /// not the inventory's.
     #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -5107,6 +5115,7 @@ impl Game<'_> {
         match screen {
             #[cfg(any(target_os = "android", target_os = "ios"))]
             Screen::Paused if self.pad.touch.editing() => {
+                self.pad.touch.hud_size(batch.width, batch.height);
                 self.pad.touch.draw_editor(&mut batch, &self.gui.atlas);
             }
             _ if !drawn => {}
@@ -9440,12 +9449,17 @@ impl Game<'_> {
                     // MouseHandler.onScroll: discrete scrolling and the wheel sensitivity.
                     let discrete = self.settings.discrete_scroll;
                     let wheel_sensitivity = f64::from(self.settings.mouse_wheel_sensitivity);
+                    let touch_scroll = self.touch_scrolling;
                     let scaled = |v: f64| {
-                        (if discrete {
-                            horizon_client::mouse::java_signum(v)
-                        } else {
+                        if touch_scroll {
                             v
-                        }) * wheel_sensitivity
+                        } else {
+                            (if discrete {
+                                horizon_client::mouse::java_signum(v)
+                            } else {
+                                v
+                            }) * wheel_sensitivity
+                        }
                     };
                     let d = scaled(raw_y) as f32;
                     // ScreenEvent.MouseScrolled.Pre: the open screen hears of
@@ -9501,7 +9515,7 @@ impl Game<'_> {
                             self.settings.gui_scale_inputs(),
                         );
                         let gui = (batch.width, batch.height);
-                        if step_scroll {
+                        if step_scroll || touch_scroll {
                             title.step_scroll(d, self.cursor, gui);
                         } else if stick_scroll {
                             title.stick_scroll(d, self.cursor, gui);
@@ -10643,6 +10657,11 @@ impl<'a> Game<'a> {
             caret_row: None,
             #[cfg(any(target_os = "android", target_os = "ios"))]
             touch_menu: Default::default(),
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            touch_screen: Default::default(),
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            touch_scroll_carry: 0.0,
+            touch_scrolling: false,
             #[cfg(any(target_os = "android", target_os = "ios"))]
             touch_overlay_finger: None,
             #[cfg(any(target_os = "android", target_os = "ios"))]

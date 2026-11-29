@@ -114,6 +114,14 @@ impl EnchantBook {
 pub(super) const INPUT: usize = 600;
 pub(super) const RESULT: usize = 650;
 
+#[cfg(any(target_os = "android", target_os = "ios"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StationTouchScroll {
+    Row18,
+    Row14,
+    Merchant,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Kind {
     Enchanting,
@@ -1253,6 +1261,63 @@ impl Game<'_> {
         let before = shown(self);
         self.station_scroll(if up { 1.0 } else { -1.0 });
         shown(self) != before
+    }
+    /// Row metrics (`row_px`, `is_merchant`) for whichever touch-scrollable station is active.
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub(in crate::game) fn station_touch_scroll_row(&self) -> (f64, bool) {
+        let Some(s) = self.station.as_ref() else {
+            return (18.0, false);
+        };
+        if s.merchant
+            .as_ref()
+            .is_some_and(|m| m.session.offers.len() > 7)
+        {
+            (20.0, true)
+        } else if s.kind == Kind::Loom && s.loom.display && s.loom.offscreen_rows() > 0 {
+            (14.0, false)
+        } else {
+            (18.0, false)
+        }
+    }
+    /// Whether `pos` (surface pixels) landed directly on a scrollable station's item/offer list
+    /// rather than its narrow scrollbar thumb or inventory slots.
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub(in crate::game) fn station_touch_may_scroll(&self, pos: (f64, f64)) -> bool {
+        let Some(s) = self.station.as_ref() else {
+            return false;
+        };
+        let kind = if s
+            .merchant
+            .as_ref()
+            .is_some_and(|m| m.session.offers.len() > 7)
+        {
+            StationTouchScroll::Merchant
+        } else if s.kind == Kind::Loom && s.loom.display && s.loom.offscreen_rows() > 0 {
+            StationTouchScroll::Row14
+        } else if s.kind == Kind::Stonecutter && s.stonecutter_scrolls() {
+            StationTouchScroll::Row18
+        } else {
+            return false;
+        };
+        let size = self
+            .renderer
+            .as_ref()
+            .map_or([1, 1], |r| [r.config.width, r.config.height]);
+        let batch = HudBatch::new(size, self.settings.gui_scale_inputs());
+        let (ox, oy) = self.inventory_origin(&batch);
+        let lx = pos.0 as f32 / batch.scale - ox;
+        let ly = pos.1 as f32 / batch.scale - oy;
+        match kind {
+            // Merchant offers list: 5.0 + SHIFT .. 93.0 + SHIFT (SHIFT = -50.0 -> -45.0..43.0),
+            // y = 18.0..158.0, leaving the 6 px scroller at SHIFT + 94..100 draggable.
+            StationTouchScroll::Merchant => {
+                (-45.0..43.0).contains(&lx) && (18.0..158.0).contains(&ly)
+            }
+            // Loom pattern grid: 4x4 of 14x14 at (60, 13), leaving the scroller at x = 119..131.
+            StationTouchScroll::Row14 => (60.0..116.0).contains(&lx) && (13.0..69.0).contains(&ly),
+            // Stonecutter recipe grid: 4x3 of 16x18 at (52, 14), leaving scroller at x = 119..131.
+            StationTouchScroll::Row18 => (52.0..116.0).contains(&lx) && (14.0..68.0).contains(&ly),
+        }
     }
     /// `StonecutterScreen.mouseScrolled`.
     pub(super) fn station_scroll(&mut self, d: f32) {

@@ -220,6 +220,13 @@ pub struct Settings {
     /// The name of the Horizon shader pack the renderer has loaded, from its manifest (set by
     /// the game, not saved): `shader_packs` holds no titles until its page was opened.
     pub running_pack: Option<String>,
+    /// True when the built-in hidden `meridian_bedrock_hud` mod is active, exposing its HUD
+    /// toggles directly inside Video Settings (not persisted in `options.txt`).
+    pub bedrock_hud_available: bool,
+    /// Mirrors `meridian_bedrock_hud`'s `coordinates` setting while Options is open.
+    pub bedrock_hud_coordinates: bool,
+    /// Mirrors `meridian_bedrock_hud`'s `paper_doll` setting while Options is open.
+    pub bedrock_hud_paper_doll: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -306,6 +313,9 @@ impl Default for Settings {
             shader_packs: Vec::new(),
             shader_options: None,
             running_pack: None,
+            bedrock_hud_available: false,
+            bedrock_hud_coordinates: true,
+            bedrock_hud_paper_doll: false,
         }
     }
 }
@@ -560,6 +570,9 @@ impl Settings {
             shader_packs: Vec::new(),
             shader_options: None,
             running_pack: None,
+            bedrock_hud_available: false,
+            bedrock_hud_coordinates: true,
+            bedrock_hud_paper_doll: false,
             auto_jump: f.bool("autoJump"),
             language: f.string("lang"),
             force_unicode: f.bool("forceUnicodeFont"),

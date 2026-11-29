@@ -24,7 +24,7 @@ pub use aim::{
     projectile_crosshair, screen_direction,
 };
 pub use layout::{Control, Mode, Placement, Settings};
-pub use menu::{MenuButton, MenuEvent, MenuFinger};
+pub use menu::{MenuButton, MenuEvent, MenuFinger, on_scrollbar, take_scroll_steps};
 
 use crate::gamepad::{Button, PadState};
 use std::collections::BTreeMap;
@@ -175,6 +175,15 @@ pub struct TouchControls {
     editor: Option<editor::Editor>,
 }
 
+const TOP_ROW_SLOTS: [(Control, f32); 6] = [
+    (Control::Debug, 0.375),
+    (Control::Perspective, 0.425),
+    (Control::Chat, 0.475),
+    (Control::Pause, 0.525),
+    (Control::Settings, 0.575),
+    (Control::Offhand, 0.625),
+];
+
 impl TouchControls {
     /// Whether attack and use act on the crosshair rather than on a tap.
     pub fn crosshair(&self) -> bool {
@@ -187,9 +196,13 @@ impl TouchControls {
     }
 
     /// Meridian: the HUD's size in GUI pixels (`HudBatch::width`, `height`), where the hotbar
-    /// is drawn: the inventory button sits at its end.
+    /// is drawn: the inventory button sits at its end, and the aspect ratio stays in sync from
+    /// frame 0 (even before the first touch or after a resize).
     pub fn hud_size(&mut self, width: f32, height: f32) {
         self.hud = [width, height];
+        if width > 0.0 && height > 0.0 {
+            self.aspect = width / height;
+        }
     }
 
     /// Align touch targets with the HUD's raised bottom edge, in GUI pixels.
@@ -416,41 +429,59 @@ impl TouchControls {
         {
             p = stack[usize::from(c == Control::Sneak)];
         }
-        // Pack the factory top row snugly side-by-side around the horizontal centre (1-texel gap,
-        // 19/18 of the rendered button width, matching Bedrock's top bar) at every aspect ratio.
-        // Moved or resized buttons stay where the player saved them.
-        if p.center[1] == 0.055 && p.size == 0.075 {
-            let mirror = |x: f32| {
-                if self.settings.left_handed {
-                    1.0 - x
-                } else {
-                    x
-                }
+        // Pack the active factory top-row buttons snugly side-by-side around the horizontal centre
+        // (1-texel gap, 19/18 of the rendered button width, matching Bedrock's 18×18 top bar at 2
+        // GUI px from the top edge) at every aspect ratio. Moved or resized buttons stay where the
+        // player saved them.
+        if self.is_factory_top_row(c) {
+            let mut active: Vec<Control> = TOP_ROW_SLOTS
+                .into_iter()
+                .filter_map(|(ctrl, _)| {
+                    (self.visible(ctrl) && self.is_factory_top_row(ctrl)).then_some(ctrl)
+                })
+                .collect();
+            if !active.contains(&c) {
+                active = TOP_ROW_SLOTS.into_iter().map(|(ctrl, _)| ctrl).collect();
+            }
+            let count = active.len();
+            let slot = active.iter().position(|&ctrl| ctrl == c).unwrap();
+            const TOP_ROW_STEP: f32 = 19.0 / 18.0;
+            let hud_h = (self.hud[1] as i32) as f32;
+            let base_size = if hud_h > 0.0 {
+                (18.0 / hud_h).clamp(0.052, 0.080)
+            } else {
+                p.size
             };
-            let top = match c {
-                Control::Debug => Some((0.375, 0usize)),
-                Control::Perspective => Some((0.425, 1)),
-                Control::Chat => Some((0.475, 2)),
-                Control::Pause => Some((0.525, 3)),
-                Control::Settings => Some((0.575, 4)),
-                Control::Offhand => Some((0.625, 5)),
-                _ => None,
-            };
-            if let Some((factory_x, slot)) = top
-                && (p.center[0] - mirror(factory_x)).abs() < 0.0001
-            {
-                const TOP_ROW_STEP: f32 = 19.0 / 18.0;
-                let total_units = 5.0 * TOP_ROW_STEP + 1.0;
-                let scale = self.settings.button_scale.max(f32::EPSILON);
-                let max_scaled = (aspect * 0.92 / total_units).min(aspect).min(1.0);
-                let scaled_size = (p.size * scale).min(max_scaled);
-                p.size = scaled_size / scale;
-                let btn_w = scaled_size / aspect;
-                let sign = if self.settings.left_handed { -1.0 } else { 1.0 };
-                p.center[0] = 0.5 + sign * (slot as f32 - 2.5) * btn_w * TOP_ROW_STEP;
+            let total_units = (count.saturating_sub(1) as f32) * TOP_ROW_STEP + 1.0;
+            let scale = self.settings.button_scale.max(f32::EPSILON);
+            let max_scaled = (aspect * 0.92 / total_units).min(aspect).min(1.0);
+            let scaled_size = (base_size * scale).min(max_scaled);
+            p.size = scaled_size / scale;
+            let btn_w = scaled_size / aspect;
+            let sign = if self.settings.left_handed { -1.0 } else { 1.0 };
+            let mid = (count as f32 - 1.0) * 0.5;
+            p.center[0] = 0.5 + sign * (slot as f32 - mid) * btn_w * TOP_ROW_STEP;
+            if hud_h > 0.0 {
+                p.center[1] =
+                    (2.0 / hud_h + scaled_size * 0.5).clamp(scaled_size * 0.5, 1.0 - scaled_size * 0.5);
             }
         }
         self.fit(p)
+    }
+
+    fn is_factory_top_row(&self, c: Control) -> bool {
+        let Some((_, factory_x)) = TOP_ROW_SLOTS.into_iter().find(|&(ctrl, _)| ctrl == c) else {
+            return false;
+        };
+        let expected_x = if self.settings.left_handed {
+            1.0 - factory_x
+        } else {
+            factory_x
+        };
+        let raw = self.settings.placement(c);
+        (raw.center[0] - expected_x).abs() < 0.0001
+            && (raw.center[1] - layout::TOP_ROW_Y).abs() < 0.0001
+            && (raw.size - layout::TOP_ROW_SIZE).abs() < 0.0001
     }
 
     /// Meridian: swimming or flying on the D-pad with sneak in its centre, Bedrock stacks up over

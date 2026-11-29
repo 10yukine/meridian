@@ -58,6 +58,22 @@ impl Game<'_> {
         Ok(())
     }
 
+    /// Submits the open chat screen's current input through the same Enter path
+    /// the keyboard uses. Returns false if chat is not open or blocked.
+    pub(super) fn submit_chat(&mut self) -> bool {
+        if self.screen != super::Screen::Chat
+            || self
+                .ui
+                .chat_screen
+                .as_ref()
+                .is_none_or(|s| !s.abilities.allows(s.value()))
+        {
+            return false;
+        }
+        self.chat_key_code(winit::keyboard::KeyCode::Enter, None);
+        true
+    }
+
     /// Validate and reserve a vanilla packet for root-commit publication on this
     /// exact physical protocol incarnation. Registered and engine-reserved
     /// channels require their payload/service API; unrelated plugin payloads

@@ -2,5 +2,7 @@
   "meridian_bedrock_hud.coordinates": "Show coordinates",
   "meridian_bedrock_hud.paper_doll": "Show activity paper doll",
   "meridian_bedrock_hud.chat_layout": "Move chat up",
-  "meridian_bedrock_hud.position": "Position: %s, %s, %s"
+  "meridian_bedrock_hud.position": "Position: %s, %s, %s",
+  "meridian_bedrock_hud.back": "< Back",
+  "meridian_bedrock_hud.chat_title": "Chat"
 }

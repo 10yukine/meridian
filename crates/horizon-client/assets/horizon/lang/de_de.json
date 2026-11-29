@@ -1048,5 +1048,9 @@
   "A tick when you break a block, as in Bedrock.": "Wenn du einen Block abbaust, vibriert er, wie in Bedrock.",
   "A short buzz when you split a stack, as in Bedrock.": "Ein kurzes Vibrieren beim Teilen eines Stapels, wie in Bedrock.",
   "An Xbox One controller's triggers buzz with its handles.": "Die Trigger eines Xbox-One-Controllers vibrieren zusammen mit seinen Griffen.",
-  "horizon.developer_offline.single_player": "Offline developer session: single-player only."
+  "horizon.developer_offline.single_player": "Offline developer session: single-player only.",
+  "Show Coordinates": "Koordinaten anzeigen",
+  "Show Paper Doll": "Papierpuppe anzeigen",
+  "Show your current position in the top-left corner.": "Zeigt deine aktuelle Position oben links an.",
+  "Shows your character in the top-left corner while moving or using items.": "Zeigt deinen Charakter oben links beim Bewegen oder Benutzen von Gegenständen."
 }

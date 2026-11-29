@@ -358,6 +358,12 @@ pub struct Chat {
     search: Option<String>,
     /// Optional GUI-space top edge and the frame used to place the chat panel.
     panel: Option<ChatPanel>,
+    /// Optional GUI-space left edge for the chat panel (`None` keeps x = 0).
+    panel_left: Option<i32>,
+    /// Optional GUI-space maximum width before chat scale (`None` keeps vanilla chat width).
+    panel_max_width: Option<i32>,
+    /// Optional GUI-space bottom margin for focused chat (None keeps vanilla's 40 GUI px).
+    bottom_margin: Option<i32>,
     /// The tests' clock in place of the local time.
     #[cfg(test)]
     clock: Option<(u8, u8)>,
@@ -382,6 +388,32 @@ pub fn queue_line(queued: usize) -> Text {
     })
 }
 impl Chat {
+    fn panel_left(&self) -> i32 {
+        self.panel_left.unwrap_or(0).max(0)
+    }
+    fn effective_width_px(&self) -> i32 {
+        self.panel_max_width
+            .unwrap_or_else(|| self.options.width_px())
+            .max(20)
+    }
+    fn layout_max_width(&self) -> i32 {
+        hud_layout::ceil(self.effective_width_px() as f32 / self.options.scale as f32)
+    }
+    fn panel_pose(&self, scale: f32) -> Vec<PoseOp> {
+        let left = self.panel_left();
+        if left != 0 {
+            vec![
+                PoseOp::Translate(left as f32, 0.0),
+                PoseOp::Scale(scale, scale),
+                PoseOp::Translate(4.0, 0.0),
+            ]
+        } else {
+            vec![PoseOp::Scale(scale, scale), PoseOp::Translate(4.0, 0.0)]
+        }
+    }
+    fn focused_bottom_margin(&self, height: i32) -> i32 {
+        self.bottom_margin.unwrap_or(40).clamp(0, height.max(0))
+    }
     pub fn lines_per_page(&self, focused: bool) -> usize {
         let stock = (self.options.height_px(focused) / self.options.line_height().max(1)) as usize;
         match &self.panel {
@@ -389,7 +421,7 @@ impl Chat {
                 let scale = self.options.scale as f32;
                 let top = hud_layout::ceil(panel.top as f32 / scale);
                 let hud_bottom = if focused {
-                    panel.height - 40
+                    panel.height - self.focused_bottom_margin(panel.height)
                 } else {
                     panel.height
                 };
@@ -403,9 +435,30 @@ impl Chat {
             _ => stock,
         }
     }
-    /// Place the first visible row at `top` in GUI pixels. `None` keeps the stock layout.
-    pub fn set_panel_top(&mut self, top: Option<i32>, height: i32, ticks: f32, focused: bool) {
+    /// Place the first visible row at `top` in GUI pixels and optionally override `left`,
+    /// `max_width`, and the focused `bottom_margin` (`None` keeps stock layout).
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_panel_layout(
+        &mut self,
+        font: Option<&crate::font::Font>,
+        top: Option<i32>,
+        left: Option<i32>,
+        max_width: Option<i32>,
+        bottom_margin: Option<i32>,
+        height: i32,
+        ticks: f32,
+        focused: bool,
+    ) {
         let height = height.max(0);
+        self.panel_left = left.map(|x| x.max(0));
+        let max_width = max_width.map(|w| w.max(20));
+        if self.panel_max_width != max_width {
+            self.panel_max_width = max_width;
+            if let Some(font) = font {
+                self.rewrap(font);
+            }
+        }
+        self.bottom_margin = bottom_margin;
         self.panel = top.map(|top| ChatPanel {
             top: top.clamp(0, height),
             height,
@@ -416,9 +469,18 @@ impl Chat {
             self.scroll_by(0, focused);
         }
     }
+    /// Place the first visible row at `top` in GUI pixels. `None` keeps the stock layout.
+    pub fn set_panel_top(&mut self, top: Option<i32>, height: i32, ticks: f32, focused: bool) {
+        self.set_panel_layout(None, top, None, None, None, height, ticks, focused);
+    }
     fn chat_bottom(&self, height: i32, focused: bool) -> i32 {
         let scale = self.options.scale as f32;
-        let stock = hud_layout::floor((height - 40) as f32 / scale);
+        let margin = if focused {
+            self.focused_bottom_margin(height)
+        } else {
+            40
+        };
+        let stock = hud_layout::floor((height - margin) as f32 / scale);
         let Some(panel) = &self.panel else {
             return stock;
         };
@@ -465,7 +527,7 @@ impl Chat {
     }
     /// The wrapping width, `Mth.floor(getWidth() / getScale())`.
     fn max_width(&self) -> i32 {
-        (f64::from(self.options.width_px()) / self.options.scale).floor() as i32
+        (f64::from(self.effective_width_px()) / self.options.scale).floor() as i32
     }
     /// ChatComponent.addMessage: wrap, prepend and trim to 100 lines. A
     /// message the Chat option hides is dropped, unlogged.
@@ -878,7 +940,7 @@ impl Chat {
         }
         let o = &self.options;
         let scale = o.scale as f32;
-        let max_width = hud_layout::ceil(o.width_px() as f32 / scale);
+        let max_width = self.layout_max_width();
         let chat_bottom = self.chat_bottom(height, focused);
         let text_opacity = o.opacity as f32 * 0.9 + 0.1;
         let background_opacity = o.background_opacity as f32;
@@ -894,10 +956,7 @@ impl Chat {
             })
             .filter(|(_, _, alpha, _)| *alpha > 1.0e-5)
             .collect();
-        let mut out = vec![GuiDraw::Push(vec![
-            PoseOp::Scale(scale, scale),
-            PoseOp::Translate(4.0, 0.0),
-        ])];
+        let mut out = vec![GuiDraw::Push(self.panel_pose(scale))];
         for &(i, _, alpha, slide) in &lines {
             let bottom = chat_bottom - i as i32 * entry_height;
             if slide != 0.0 {
@@ -1010,7 +1069,10 @@ impl Chat {
         let o = &self.options;
         let scale = o.scale as f32;
         let chat_bottom = self.chat_bottom(height, true);
-        let (mouse_x, mouse_y) = (x / f64::from(scale) - 4.0, y / f64::from(scale));
+        let (mouse_x, mouse_y) = (
+            (x - f64::from(self.panel_left())) / f64::from(scale) - 4.0,
+            y / f64::from(scale),
+        );
         if mouse_y < f64::from(chat_bottom + 1) || mouse_y >= f64::from(chat_bottom + 10) {
             return None;
         }
@@ -1096,7 +1158,7 @@ impl Chat {
     ) -> Vec<GuiDraw> {
         let o = &self.options;
         let scale = o.scale as f32;
-        let max_width = hud_layout::ceil(o.width_px() as f32 / scale);
+        let max_width = self.layout_max_width();
         let chat_bottom = self.chat_bottom(height, true);
         let entry_height = o.line_height();
         let bottom_to_text =
@@ -1121,10 +1183,7 @@ impl Chat {
             prompt = prompt.slice(0, fits);
         }
         vec![
-            GuiDraw::Push(vec![
-                PoseOp::Scale(scale, scale),
-                PoseOp::Translate(4.0, 0.0),
-            ]),
+            GuiDraw::Push(self.panel_pose(scale)),
             hud_layout::fill(
                 -2,
                 top,
@@ -1169,7 +1228,7 @@ impl Chat {
     /// the cursor's x within it (the text starts at 0).
     fn line_at(&self, height: i32, x: f64, y: f64) -> Option<(&Line, f64)> {
         let scale = self.options.scale as f32;
-        let x = x / f64::from(scale) - 4.0;
+        let x = (x - f64::from(self.panel_left())) / f64::from(scale) - 4.0;
         let bottom = self.chat_bottom(height, true);
         let from_bottom = f64::from(bottom) - y / f64::from(scale);
         if x >= f64::from(self.max_width()) || from_bottom <= 0.0 {
@@ -1223,7 +1282,10 @@ impl Chat {
         let entry_height = o.line_height();
         let bottom_to_text =
             (8.0 * (o.line_spacing + 1.0) - 4.0 * o.line_spacing + 0.5).floor() as i32;
-        let (mouse_x, mouse_y) = (x / f64::from(scale) - 4.0, y / f64::from(scale));
+        let (mouse_x, mouse_y) = (
+            (x - f64::from(self.panel_left())) / f64::from(scale) - 4.0,
+            y / f64::from(scale),
+        );
         let inside = |left: i32, top: i32, right: i32, bottom: i32| {
             mouse_x >= f64::from(left)
                 && mouse_x < f64::from(right)
@@ -1284,10 +1346,7 @@ impl Chat {
         if icons.is_empty() {
             return (tooltip, icons);
         }
-        let mut draws = vec![GuiDraw::Push(vec![
-            PoseOp::Scale(scale, scale),
-            PoseOp::Translate(4.0, 0.0),
-        ])];
+        let mut draws = vec![GuiDraw::Push(self.panel_pose(scale))];
         draws.extend(icons);
         draws.push(GuiDraw::Pop);
         (tooltip, draws)
@@ -1454,6 +1513,8 @@ pub struct ChatScreen {
     /// `MouseHandler.lastClick`: a click within 250 ms of the last one on
     /// this screen is a double click.
     last_click: Option<std::time::Instant>,
+    /// Optional mod-supplied input box rectangle `[x, y, width, height]` in GUI pixels.
+    custom_input_rect: Option<[i32; 4]>,
 }
 /// Local completions waiting for the server's reply to request `id`.
 struct Awaiting {
@@ -1577,6 +1638,7 @@ impl ChatScreen {
             abilities,
             layout: SuggestLayout::CHAT,
             last_click: None,
+            custom_input_rect: None,
         };
         s.update_command_info(m, c);
         s
@@ -1616,9 +1678,30 @@ impl ChatScreen {
             abilities: ChatAbilities::new(ChatVisibility::Full),
             layout: SuggestLayout::COMMAND_BLOCK,
             last_click: None,
+            custom_input_rect: None,
         };
         s.update_command_info(m, c);
         s
+    }
+    /// Override the focused chat input box bounds (`[x, y, width, height]` in GUI pixels),
+    /// or `None` to restore the stock bottom bar.
+    pub fn set_input_rect(&mut self, rect: Option<[i32; 4]>) {
+        self.custom_input_rect = rect;
+        match rect {
+            Some([x, y, w, h]) => {
+                self.input.x = x.max(0);
+                self.input.y = y.max(0);
+                self.input.width = w.max(1);
+                self.input.height = h.max(1);
+            }
+            None if self.layout == SuggestLayout::CHAT => {
+                self.input.x = 4;
+                self.input.y = self.height - 12;
+                self.input.width = (self.width - 4).max(1);
+                self.input.height = 12;
+            }
+            None => {}
+        }
     }
     pub fn value(&self) -> &str {
         &self.input.value
@@ -1640,6 +1723,7 @@ impl ChatScreen {
             let value = self.input.value.clone();
             let auto = self.auto_suggestions;
             let abilities = self.abilities;
+            let custom_input_rect = self.custom_input_rect;
             let message = std::mem::take(&mut self.input.message);
             *self = if self.layout == SuggestLayout::CHAT {
                 Self::new(
@@ -1657,6 +1741,9 @@ impl ChatScreen {
             };
             self.auto_suggestions = auto;
             self.input.message = message;
+            if self.layout == SuggestLayout::CHAT {
+                self.set_input_rect(custom_input_rect);
+            }
         }
     }
     /// `ChatScreen.onEdited`.
@@ -1907,7 +1994,7 @@ impl ChatScreen {
             self.input.screen_x(m, 0) + self.input.inner_width() - width,
         );
         let y = if self.layout.anchor_to_bottom {
-            self.height - 12
+            self.custom_input_rect.map_or(self.height - 12, |r| r[1] - 6)
         } else {
             72
         };
@@ -2238,7 +2325,7 @@ impl ChatScreen {
     ) -> Vec<Draw> {
         let (w, h) = (self.width, self.height);
         let mut out = Vec::new();
-        if self.layout.anchor_to_bottom {
+        if self.layout.anchor_to_bottom && self.custom_input_rect.is_none() {
             d::fill(&mut out, 2, h - 14, w - 2, h - 2, background);
         }
         let format = |s: &str, o: usize| self.format(s, o);
@@ -2249,7 +2336,7 @@ impl ChatScreen {
         } else {
             for (i, line) in self.usage.iter().enumerate() {
                 let y = if self.layout.anchor_to_bottom {
-                    h - 27 - 12 * i as i32
+                    self.custom_input_rect.map_or(h - 27, |r| r[1] - 21) - 12 * i as i32
                 } else {
                     72 + 12 * i as i32
                 };

@@ -75,6 +75,7 @@ if (!$LibraryPath) {
     $previousWasmStd = $env:MERIDIAN_WASM_STD
     $previousLogicalZoom = $env:MERIDIAN_BUILTIN_LOGICAL_ZOOM
     $previousExportersZip = $env:MERIDIAN_EXPORTERS_ZIP
+    $previousBedrockHud = $env:MERIDIAN_BUILTIN_BEDROCK_HUD
     Push-Location -LiteralPath $root
     try {
         $env:ANDROID_NDK_HOME = $ndk
@@ -85,7 +86,7 @@ if (!$LibraryPath) {
         } elseif ([string]::IsNullOrWhiteSpace($previousClientId)) {
             Write-Warning 'Microsoft sign-in disabled.'
         }
-        # The game's wasm std member and built-in Logical Zoom mod are carried in libmeridian.so
+        # The game's wasm std member and built-in mods are carried in libmeridian.so
         # (crates/meridian-android/build.rs). They are rebuilt with every APK so they match this tree.
         cargo build --locked -p cargo-horizon-mod --target-dir $cargoOutput
         $horizonModTool = Join-Path $cargoOutput 'debug/cargo-horizon-mod.exe'
@@ -160,6 +161,24 @@ if (!$LibraryPath) {
             Write-Warning "Precompiled exporters skipped: $($_.Exception.Message)"
         }
 
+        $bedrockHudDir = Join-Path $root 'mods/bedrock-hud'
+        $bedrockHudManifest = Join-Path $bedrockHudDir 'horizon-mod.toml'
+        $bedrockHudManifestBackup = [IO.File]::ReadAllBytes($bedrockHudManifest)
+        $bedrockHudWasm = Join-Path $bedrockHudDir 'mod.wasm'
+        $bedrockHud = Join-Path $cargoOutput 'meridian_bedrock_hud.hmod'
+        Push-Location -LiteralPath $bedrockHudDir
+        try {
+            & $horizonModTool build --wasm
+        } finally {
+            Pop-Location
+            [IO.File]::WriteAllBytes($bedrockHudManifest, $bedrockHudManifestBackup)
+            if (Test-Path -LiteralPath $bedrockHudWasm -PathType Leaf) {
+                Remove-Item -LiteralPath $bedrockHudWasm -Force
+            }
+        }
+        Copy-Item -LiteralPath (Join-Path $bedrockHudDir 'target/horizon-mod/meridian_bedrock_hud.hmod') -Destination $bedrockHud -Force
+        $env:MERIDIAN_BUILTIN_BEDROCK_HUD = $bedrockHud
+
         cargo ndk -t arm64-v8a -P 26 build --locked -p meridian-android --profile $Profile --target-dir $cargoOutput
     } finally {
         $env:ANDROID_NDK_HOME = $previousNdk
@@ -168,6 +187,7 @@ if (!$LibraryPath) {
         $env:MERIDIAN_WASM_STD = $previousWasmStd
         $env:MERIDIAN_BUILTIN_LOGICAL_ZOOM = $previousLogicalZoom
         $env:MERIDIAN_EXPORTERS_ZIP = $previousExportersZip
+        $env:MERIDIAN_BUILTIN_BEDROCK_HUD = $previousBedrockHud
         Pop-Location
     }
     $LibraryPath = Join-Path $cargoOutput "aarch64-linux-android/$Profile/libmeridian.so"

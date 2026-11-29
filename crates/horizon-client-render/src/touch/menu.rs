@@ -33,6 +33,7 @@ enum State {
         since: Instant,
         slop: f64,
         may_scroll: bool,
+        long_press: bool,
     },
     /// Dragging with the left button held.
     Pressed {
@@ -73,6 +74,29 @@ impl MenuFinger {
                 since: now,
                 slop,
                 may_scroll,
+                long_press: true,
+            };
+        }
+        Vec::new()
+    }
+
+    /// Like [`Self::down`] for menus and lists outside inventories: never fires a long-press
+    /// right-click, only tap, drag, or vertical scroll.
+    pub fn down_plain(
+        &mut self,
+        id: u64,
+        at: [f64; 2],
+        slop: f64,
+        may_scroll: bool,
+    ) -> Vec<MenuEvent> {
+        if matches!(self.state, State::Idle) {
+            self.state = State::Pending {
+                id,
+                start: at,
+                since: Instant::now(),
+                slop,
+                may_scroll,
+                long_press: false,
             };
         }
         Vec::new()
@@ -126,10 +150,32 @@ impl MenuFinger {
         events
     }
 
+    /// Cancels `id` without clicking if still pending; releases Left if a drag had started.
+    pub fn cancel(&mut self, id: u64) -> Vec<MenuEvent> {
+        let events = match self.state {
+            State::Pressed { id: own } if own == id => vec![MenuEvent::Release(MenuButton::Left)],
+            State::Pending { id: own, .. }
+            | State::Scrolling { id: own, .. }
+            | State::Spent { id: own }
+                if own == id =>
+            {
+                Vec::new()
+            }
+            _ => return Vec::new(),
+        };
+        self.state = State::Idle;
+        events
+    }
+
     /// Fires the long press once the finger has held still long enough.
     pub fn tick(&mut self, now: Instant) -> Vec<MenuEvent> {
         match self.state {
-            State::Pending { id, since, .. } if now.duration_since(since) >= LONG_PRESS => {
+            State::Pending {
+                id,
+                since,
+                long_press: true,
+                ..
+            } if now.duration_since(since) >= LONG_PRESS => {
                 self.state = State::Spent { id };
                 vec![
                     MenuEvent::Press(MenuButton::Right),
@@ -158,13 +204,44 @@ impl MenuFinger {
 
     /// A long press may still fire: the game keeps ticking.
     pub fn pending(&self) -> bool {
-        matches!(self.state, State::Pending { .. })
+        matches!(
+            self.state,
+            State::Pending {
+                long_press: true,
+                ..
+            }
+        )
     }
 
     /// Drops the finger without any event (the screen closed).
     pub fn reset(&mut self) {
         self.state = State::Idle;
     }
+}
+
+/// Whether `gui` (GUI pixels) lands on the right-edge scrollbar column of any registered
+/// scroll area (with a slightly wider touch target so intentional scrollbar drags still grab
+/// the thumb instead of scrolling in reverse).
+pub fn on_scrollbar(areas: &[crate::gamepad::ScrollArea], gui: (f32, f32)) -> bool {
+    areas.iter().any(|area| {
+        let [x, y, w, h] = area.rect;
+        let right = x + w;
+        let bar_left = (right - 10.0).max(x);
+        gui.0 >= bar_left && gui.0 <= right + 4.0 && gui.1 >= y && gui.1 < y + h
+    })
+}
+
+/// Adds `delta` GUI pixels to `carry` and drains whole steps of `step_px` (positive or negative).
+pub fn take_scroll_steps(carry: &mut f64, delta: f64, step_px: f64) -> i32 {
+    if step_px <= 0.0 {
+        return 0;
+    }
+    *carry += delta;
+    let steps = (*carry / step_px).trunc() as i32;
+    if steps != 0 {
+        *carry -= f64::from(steps) * step_px;
+    }
+    steps
 }
 
 #[cfg(test)]
@@ -252,5 +329,74 @@ mod tests {
         assert_eq!(f.up(1, [50.0, 0.0], ms(t, 50))[1], Release(Left));
         f.reset();
         assert!(!f.owns(1));
+    }
+
+    #[test]
+    fn down_plain_taps_scrolls_and_never_long_presses() {
+        let mut f = MenuFinger::default();
+        assert!(f.down_plain(1, [20.0, 20.0], SLOP, true).is_empty());
+        assert!(!f.pending(), "plain menus do not schedule long-press ticks");
+        assert!(f.tick(Instant::now() + Duration::from_secs(2)).is_empty());
+        assert_eq!(
+            f.up(1, [20.0, 20.0], Instant::now()),
+            [Press(Left), Release(Left)]
+        );
+
+        // Vertical drag past slop scrolls cleanly.
+        assert!(f.down_plain(2, [50.0, 100.0], SLOP, true).is_empty());
+        assert_eq!(f.moved(2, [50.0, 60.0], Instant::now()), [Wheel(-40.0)]);
+        assert!(f.up(2, [50.0, 60.0], Instant::now()).is_empty());
+
+        // Horizontal drag (e.g. a slider) presses and drags Left instead of scrolling.
+        assert!(f.down_plain(3, [50.0, 100.0], SLOP, true).is_empty());
+        assert_eq!(
+            f.moved(3, [90.0, 100.0], Instant::now()),
+            [Move([50.0, 100.0]), Press(Left), Move([90.0, 100.0])]
+        );
+        assert_eq!(
+            f.up(3, [100.0, 100.0], Instant::now()),
+            [Move([100.0, 100.0]), Release(Left)]
+        );
+    }
+
+    #[test]
+    fn cancel_never_clicks_and_releases_active_drag() {
+        let mut f = MenuFinger::default();
+        f.down_plain(1, [10.0, 10.0], SLOP, true);
+        assert!(f.cancel(1).is_empty());
+        assert!(!f.busy());
+
+        f.down_plain(2, [10.0, 10.0], SLOP, false);
+        f.moved(2, [50.0, 10.0], Instant::now());
+        assert_eq!(f.cancel(2), [Release(Left)]);
+        assert!(!f.busy());
+
+        f.down_plain(3, [10.0, 100.0], SLOP, true);
+        f.moved(3, [10.0, 50.0], Instant::now());
+        assert!(f.cancel(3).is_empty());
+        assert!(!f.busy());
+    }
+
+    #[test]
+    fn on_scrollbar_only_matches_right_edge_strip() {
+        let areas = [crate::gamepad::ScrollArea {
+            rect: [40.0, 32.0, 260.0, 180.0],
+            amount: 0.0,
+            up: false,
+            down: true,
+        }];
+        assert!(!on_scrollbar(&areas, (160.0, 100.0)));
+        assert!(on_scrollbar(&areas, (295.0, 100.0)));
+        assert!(on_scrollbar(&areas, (300.0, 100.0)));
+        assert!(!on_scrollbar(&areas, (295.0, 250.0)));
+    }
+
+    #[test]
+    fn take_scroll_steps_accumulates_fractional_deltas_symmetrically() {
+        let mut carry = 0.0;
+        assert_eq!(take_scroll_steps(&mut carry, -4.5, 9.0), 0);
+        assert_eq!(take_scroll_steps(&mut carry, -4.5, 9.0), -1);
+        assert_eq!(take_scroll_steps(&mut carry, 5.0, 9.0), 0);
+        assert_eq!(take_scroll_steps(&mut carry, 14.0, 9.0), 2);
     }
 }

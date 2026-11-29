@@ -16,7 +16,7 @@ fn factory_swap_stays_in_top_row_and_moved_swap_stays_put() {
                 t.viewport(w, h);
                 t.settings.left_handed = left_handed;
                 t.settings.mode = mode;
-                assert!((t.placement(Control::Offhand).center[1] - 0.055).abs() < 0.0001);
+                assert!((t.placement(Control::Offhand).center[1] - layout::TOP_ROW_Y).abs() < 0.0001);
                 let swap = t.placement(Control::Offhand).rect(t.aspect());
                 for control in [
                     Control::Debug,
@@ -225,7 +225,7 @@ fn shortcuts_take_their_finger_and_leave_movement_alone() {
         (4, Control::Chat),
         (5, Control::Settings),
     ] {
-        let point = t.settings.placement(control).center;
+        let point = t.placement(control).center;
         t.update(id, point, true, false);
         assert!(matches!(role(&t, id), Role::Ignore));
         assert_eq!(t.poll_state().left, moving);
@@ -921,4 +921,62 @@ fn holding_buttons_and_zoom_key_can_pan_the_camera_while_held() {
         [0.0; 2]
     );
     t.update(6, [shield[0] - 0.12, shield[1]], false, true);
+}
+
+#[test]
+fn hud_size_syncs_aspect_so_top_row_packs_before_first_touch() {
+    let mut t = TouchControls::default();
+    // Fresh TouchControls before any touch event (`viewport` not yet called): `hud_size` syncs
+    // aspect on frame 0 and snaps the top bar to native 18x18 GUI pixels at 2 GUI px from top.
+    t.hud_size(602.0, 270.0);
+    let aspect = 602.0 / 270.0;
+    let top = [
+        Control::Debug,
+        Control::Perspective,
+        Control::Chat,
+        Control::Pause,
+        Control::Settings,
+        Control::Offhand,
+    ];
+    let rects: Vec<_> = top.iter().map(|c| t.placement(*c).rect(aspect)).collect();
+    for r in &rects {
+        let px_w = r[2] * 602.0;
+        let px_h = r[3] * 270.0;
+        let px_top = r[1] * 270.0;
+        assert!((px_w - 18.0).abs() < 1e-3, "px_w={px_w}");
+        assert!((px_h - 18.0).abs() < 1e-3, "px_h={px_h}");
+        assert!((px_top - 2.0).abs() < 1e-3, "px_top={px_top}");
+    }
+    for pair in rects.windows(2) {
+        let gap_px = (pair[1][0] - (pair[0][0] + pair[0][2])) * 602.0;
+        assert!((gap_px - 1.0).abs() < 1e-3, "gap_px={gap_px}");
+    }
+}
+
+#[test]
+fn hiding_top_row_button_keeps_remaining_buttons_centered_and_snug() {
+    let mut t = TouchControls::default();
+    t.hud_size(602.0, 270.0);
+    t.settings.offhand_button = false;
+    let aspect = 602.0 / 270.0;
+    let active = [
+        Control::Debug,
+        Control::Perspective,
+        Control::Chat,
+        Control::Pause,
+        Control::Settings,
+    ];
+    let rects: Vec<_> = active.iter().map(|c| t.placement(*c).rect(aspect)).collect();
+    let mid_left = rects[0][0] + rects[0][2] / 2.0;
+    let mid_right = rects[4][0] + rects[4][2] / 2.0;
+    assert!(
+        ((mid_left + mid_right) - 1.0).abs() < 1e-4,
+        "left={mid_left} right={mid_right}"
+    );
+    let center_mid = rects[2][0] + rects[2][2] / 2.0;
+    assert!((center_mid - 0.5).abs() < 1e-4, "center_mid={center_mid}");
+    for pair in rects.windows(2) {
+        let gap_px = (pair[1][0] - (pair[0][0] + pair[0][2])) * 602.0;
+        assert!((gap_px - 1.0).abs() < 1e-3, "gap_px={gap_px}");
+    }
 }

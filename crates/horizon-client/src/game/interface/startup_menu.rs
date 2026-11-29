@@ -54,6 +54,11 @@ pub(super) struct StartupMenu {
     /// Browse mods' worker (`mod_browser`).
     mod_jobs: super::mod_browser::Jobs,
     perf: horizon_client::telemetry::Session,
+    /// Meridian: true while dispatching a synthetic `MouseWheel` from a finger drag.
+    touch_scrolling: bool,
+    /// Meridian: single-finger tap/drag/scroll state for the startup title & options screens.
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    touch_finger: horizon_client_render::touch::MenuFinger,
 }
 
 /// `QuickPlay.joinMultiplayerWorld`: an address the server list lacks is saved
@@ -1096,6 +1101,125 @@ impl Loading {
         self.menu.key_synthetic = was;
     }
 
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub(super) fn menu_touch(
+        &mut self,
+        event_loop: &dyn EventLoopCtl,
+        touch: winit::event::Touch,
+    ) {
+        use horizon_client_render::touch::{DRAG_SLOP, MenuButton, MenuEvent, on_scrollbar};
+        use horizon_client_render::widgets::last_scroll_areas;
+        use winit::dpi::PhysicalPosition;
+        use winit::event::{DeviceId, ElementState, MouseButton, MouseScrollDelta, TouchPhase};
+
+        let size = self.menu_size();
+        let scale = f64::from(HudBatch::new(size, self.settings.gui_scale_inputs()).scale);
+        let device_id = touch.device_id;
+        let started = touch.phase == TouchPhase::Started;
+        let ended = matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled);
+        if self.gui.is_none() || self.menu.pending.is_some() {
+            if ended {
+                self.menu.touch_finger.reset();
+            }
+            return;
+        }
+        let now = Instant::now();
+        let events = if started {
+            if self.menu.touch_finger.busy() {
+                return;
+            }
+            let _ = self.menu_event(
+                event_loop,
+                WindowEvent::CursorMoved {
+                    device_id,
+                    position: touch.location,
+                },
+            );
+            let gui = (
+                (touch.location.x / scale) as f32,
+                (touch.location.y / scale) as f32,
+            );
+            let slop = f64::from(DRAG_SLOP) * f64::from(size[1].max(1));
+            let may_scroll =
+                self.menu.win.is_none() && !on_scrollbar(&last_scroll_areas(), gui);
+            self.menu.touch_finger.down_plain(
+                touch.id,
+                [touch.location.x, touch.location.y],
+                slop,
+                may_scroll,
+            )
+        } else if !self.menu.touch_finger.owns(touch.id) {
+            return;
+        } else if touch.phase == TouchPhase::Cancelled {
+            self.menu.touch_finger.cancel(touch.id)
+        } else if ended {
+            self.menu
+                .touch_finger
+                .up(touch.id, [touch.location.x, touch.location.y], now)
+        } else {
+            self.menu
+                .touch_finger
+                .moved(touch.id, [touch.location.x, touch.location.y], now)
+        };
+        for event in events {
+            let mapped = match event {
+                MenuEvent::Move([x, y]) => Some(WindowEvent::CursorMoved {
+                    device_id,
+                    position: PhysicalPosition::new(x, y),
+                }),
+                MenuEvent::Press(btn) => Some(WindowEvent::MouseInput {
+                    device_id,
+                    state: ElementState::Pressed,
+                    button: match btn {
+                        MenuButton::Left => MouseButton::Left,
+                        MenuButton::Right => MouseButton::Right,
+                    },
+                }),
+                MenuEvent::Release(btn) => Some(WindowEvent::MouseInput {
+                    device_id,
+                    state: ElementState::Released,
+                    button: match btn {
+                        MenuButton::Left => MouseButton::Left,
+                        MenuButton::Right => MouseButton::Right,
+                    },
+                }),
+                MenuEvent::Wheel(dy) => {
+                    self.menu.touch_scrolling = true;
+                    let res = self.menu_event(
+                        event_loop,
+                        WindowEvent::MouseWheel {
+                            device_id: DeviceId::dummy(),
+                            delta: MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+                                0.0,
+                                (dy / scale) * 30.0 / 18.0,
+                            )),
+                            phase: TouchPhase::Moved,
+                        },
+                    );
+                    self.menu.touch_scrolling = false;
+                    if let Err(error) = res {
+                        log::warn!("Horizon: touch scroll on loading menu: {error}");
+                    }
+                    None
+                }
+            };
+            if let Some(window_event) = mapped
+                && let Err(error) = self.menu_event(event_loop, window_event)
+            {
+                log::warn!("Horizon: touch on loading menu: {error}");
+            }
+        }
+        if ended {
+            let _ = self.menu_event(
+                event_loop,
+                WindowEvent::CursorMoved {
+                    device_id,
+                    position: PhysicalPosition::new(-1.0e6, -1.0e6),
+                },
+            );
+        }
+    }
+
     pub(super) fn menu_event(
         &mut self,
         event_loop: &dyn EventLoopCtl,
@@ -1289,24 +1413,41 @@ impl Loading {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => (p.y / 30.0) as f32,
                 };
-                let amount = if self.settings.discrete_scroll {
-                    horizon_client::mouse::java_signum(f64::from(raw)) as f32
-                } else {
+                let amount = if self.menu.touch_scrolling {
                     raw
-                } * self.settings.mouse_wheel_sensitivity;
+                } else {
+                    (if self.settings.discrete_scroll {
+                        horizon_client::mouse::java_signum(f64::from(raw)) as f32
+                    } else {
+                        raw
+                    }) * self.settings.mouse_wheel_sensitivity
+                };
                 let size = self.menu_size();
                 let batch = HudBatch::new(size, self.settings.gui_scale_inputs());
                 if self.menu.options_open {
-                    let events = self.menu.options.wheel(
-                        &mut self.settings,
-                        (batch.width, batch.height),
-                        self.menu.cursor,
-                        [size[0] as i32, size[1] as i32],
-                        amount,
-                    );
-                    self.menu_option_events(events);
+                    if self.menu.touch_scrolling {
+                        self.menu.options.scroll_at(
+                            &self.settings,
+                            (batch.width, batch.height),
+                            self.menu.cursor,
+                            amount,
+                        );
+                    } else {
+                        let events = self.menu.options.wheel(
+                            &mut self.settings,
+                            (batch.width, batch.height),
+                            self.menu.cursor,
+                            [size[0] as i32, size[1] as i32],
+                            amount,
+                        );
+                        self.menu_option_events(events);
+                    }
                 } else if let Some(title) = &mut self.menu.title {
-                    title.scroll_worlds(amount, self.menu.cursor, (batch.width, batch.height));
+                    if self.menu.touch_scrolling {
+                        title.step_scroll(amount, self.menu.cursor, (batch.width, batch.height));
+                    } else {
+                        title.scroll_worlds(amount, self.menu.cursor, (batch.width, batch.height));
+                    }
                 }
             }
             WindowEvent::KeyboardInput { event, .. }

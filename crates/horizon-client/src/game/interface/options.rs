@@ -136,6 +136,7 @@ impl Game<'_> {
         ui.minecart_improvements = minecart_improvements;
         ui.languages = lang::available(&[&self.pack.source]);
         self.refresh_pack_lists();
+        self.refresh_bedrock_hud_settings();
     }
     /// While the resource pack screen is open, `resourcepacks/` is looked at once a second
     /// and the list found again when its packs changed (`PackSelectionScreen.tick`'s
@@ -335,7 +336,7 @@ impl Game<'_> {
             .shortcut(&self.gui.atlas, shortcut, &mut self.clipboard)
     }
     pub(super) fn options_scroll(&mut self, amount: f32) -> Result<()> {
-        if self.pad_stick_scroll() {
+        if self.pad_stick_scroll() || self.is_touch_scrolling() {
             let size = self.gui_size();
             self.ui
                 .options
@@ -398,6 +399,7 @@ impl Game<'_> {
                     self.apply_settings();
                     self.switch_mods();
                     self.sync_native_switches();
+                    self.sync_bedrock_hud_settings();
                     self.sync_pregen_option();
                     self.sync_agent_control();
                     self.ui.options.agent_status = self.agent_status_lines();

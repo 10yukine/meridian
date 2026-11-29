@@ -1236,7 +1236,7 @@ impl Game<'_> {
         self.chat_key_code(key, event.text.as_deref());
     }
     /// A key (and the text it typed) while the chat screen is open.
-    pub(super) fn chat_key_code(&mut self, key: KeyCode, typed_text: Option<&str>) {
+    pub(in crate::game) fn chat_key_code(&mut self, key: KeyCode, typed_text: Option<&str>) {
         // The live modifiers, not `self.keys`: every ModifiersChanged runs
         // sync_toggle, which drops ShiftLeft and ControlLeft from `self.keys`
         // while a screen is open.
@@ -1417,10 +1417,15 @@ impl Game<'_> {
         {
             return;
         }
-        // ChatScreen.mouseScrolled: `hasShiftDown`, either Shift key.
-        let shift = self.has_shift_down();
-        let amount = amount.clamp(-1.0, 1.0) * if shift { 1.0 } else { 7.0 };
-        self.ui.chat.scroll_by(amount as i32, true);
+        // ChatScreen.mouseScrolled: `hasShiftDown`, either Shift key; touch scroll already sends
+        // whole lines accumulated from pixel movement.
+        let lines = if self.is_touch_scrolling() {
+            amount.round() as i32
+        } else {
+            let shift = self.has_shift_down();
+            (amount.clamp(-1.0, 1.0) * if shift { 1.0 } else { 7.0 }) as i32
+        };
+        self.ui.chat.scroll_by(lines, true);
     }
     pub(super) fn chat_click(&mut self) {
         let cursor = self.cursor;
@@ -1703,7 +1708,20 @@ impl Game<'_> {
         // corner, and the chat is drawn shifted by as much (`Gui.renderChat`'s translate).
         let (width, height) = (batch.width as i32, batch.height as i32);
         let mut top = None;
-        self.native_customize_chat_panel(width, height, focused, &mut top);
+        let mut left = None;
+        let mut max_width = None;
+        let mut bottom_margin = None;
+        let mut input_rect = None;
+        self.native_customize_chat_panel(mod_api::__private::CustomizeChatPanelCall {
+            gui_width: width,
+            gui_height: height,
+            focused,
+            top: &mut top,
+            left: &mut left,
+            max_width: &mut max_width,
+            bottom_margin: &mut bottom_margin,
+            input_rect: &mut input_rect,
+        });
         // Android translates the whole HUD over the keyboard. Compensate the
         // top anchor before that translation and leave the input margin intact.
         #[cfg(target_os = "android")]
@@ -1711,7 +1729,19 @@ impl Game<'_> {
             let lift = (self.keyboard_lift() as f32 / batch.scale).ceil() as i32;
             y.saturating_add(lift)
         });
-        self.ui.chat.set_panel_top(top, height, now, focused);
+        self.ui.chat.set_panel_layout(
+            Some(&self.gui.atlas.font),
+            top,
+            left,
+            max_width,
+            bottom_margin,
+            height,
+            now,
+            focused,
+        );
+        if focused && let Some(screen) = self.ui.chat_screen.as_mut() {
+            screen.set_input_rect(input_rect);
+        }
         let (home_x, home_y) = (0, height - 40);
         let (mut x, mut y) = (home_x, home_y);
         self.native_customize_chat_overlay(width, height, focused, &mut x, &mut y);

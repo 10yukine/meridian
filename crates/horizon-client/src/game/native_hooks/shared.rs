@@ -2180,6 +2180,34 @@ impl Game<'_> {
         let charts = self.debug_charts.corners(!self.has_singleplayer_server());
         !debug_takes(corner, self.debug, charts)
     }
+    /// Display safe-area insets `[left, top, right, bottom]` in scaled GUI pixels.
+    #[allow(dead_code)]
+    pub(in crate::game) fn safe_insets(&self) -> [f32; 4] {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            let size = self
+                .renderer
+                .as_ref()
+                .map_or([1280, 720], |r| [r.config.width, r.config.height]);
+            let scale = horizon_client::hud::HudBatch::new(size, self.settings.gui_scale_inputs())
+                .scale
+                .max(1.0);
+            #[cfg(target_os = "android")]
+            let raw = horizon_client_render::android_runtime::safe_insets();
+            #[cfg(target_os = "ios")]
+            let raw = [0u32; 4];
+            [
+                (raw[0] as f32 / scale).max(14.0),
+                (raw[1] as f32 / scale).max(4.0),
+                (raw[2] as f32 / scale).max(18.0),
+                raw[3] as f32 / scale,
+            ]
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            [0.0; 4]
+        }
+    }
     /// A mod's own screen closes (Escape, or `mod_screen_close`).
     pub(super) fn close_mod_screen(&mut self) {
         if self.screen == Screen::Mod {

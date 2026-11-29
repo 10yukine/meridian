@@ -230,6 +230,11 @@ impl Loading {
         if self.window.as_ref().is_none_or(|w| w.id() != id) {
             return;
         }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        if let WindowEvent::Touch(touch) = event {
+            self.menu_touch(event_loop, touch);
+            return;
+        }
         follow_keymap(&mut event);
         if let Err(error) = self.menu_event(event_loop, event) {
             self.error = Some(error);

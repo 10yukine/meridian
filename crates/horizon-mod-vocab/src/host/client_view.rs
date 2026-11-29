@@ -24,6 +24,11 @@ pub trait ClientViewClientHost {
     #[access(ClientSetup)]
     fn native_corner_shown(&self, corner: Corner) -> bool;
     /// Side: client.
+    /// Display safe-area insets `[left, top, right, bottom]` in scaled GUI pixels
+    /// (zero on desktop; on phones covers display cutouts, rounded corners and gesture bars).
+    #[access(ClientSetup)]
+    fn safe_insets(&self) -> [f32; 4];
+    /// Side: client.
     /// Select HUD and hand visibility, including after vanilla F1 input handling.
     /// Other first-person hand restrictions and render cancellation still apply.
     #[access(ClientSetup)]

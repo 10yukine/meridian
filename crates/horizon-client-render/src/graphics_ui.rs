@@ -123,6 +123,8 @@ pub enum H {
     ShaderPacks,
     GraphicsApi,
     TranslucentBatching,
+    ShowCoordinates,
+    ShowPaperDoll,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -264,6 +266,16 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                             Opt::FovEffects,
                             None,
                             "How much speed, sprinting and status effects change the field of view.",
+                        ),
+                        h(
+                            H::ShowCoordinates,
+                            None,
+                            "Show your current position in the top-left corner.",
+                        ),
+                        h(
+                            H::ShowPaperDoll,
+                            None,
+                            "Shows your character in the top-left corner while moving or using items.",
                         ),
                     ],
                 ),
@@ -1022,6 +1034,8 @@ impl H {
                     Overlay::Graph => "FPS and Graph",
                 },
             ),
+            H::ShowCoordinates => labelled("Show Coordinates", on_off(s.bedrock_hud_coordinates)),
+            H::ShowPaperDoll => labelled("Show Paper Doll", on_off(s.bedrock_hud_paper_doll)),
         }
     }
     fn set_slider(self, s: &mut Settings, v: f32) {
@@ -1166,6 +1180,8 @@ impl H {
                     back,
                 )
             }
+            H::ShowCoordinates => s.bedrock_hud_coordinates = !s.bedrock_hud_coordinates,
+            H::ShowPaperDoll => s.bedrock_hud_paper_doll = !s.bedrock_hud_paper_doll,
             _ => {}
         }
     }
@@ -1291,6 +1307,8 @@ impl Item {
             Item::Horizon(H::TranslucentBatching) => {
                 g.translucent_batching && crate::graphics::translucent_batching_offered()
             }
+            Item::Horizon(H::ShowCoordinates) => s.bedrock_hud_coordinates,
+            Item::Horizon(H::ShowPaperDoll) => s.bedrock_hud_paper_doll,
             Item::Vanilla(Opt::Vsync) => s.vsync,
             Item::Extra(e) => return e.switch(&s.extras),
             Item::Vanilla(Opt::Fullscreen) => s.fullscreen,
@@ -1371,6 +1389,8 @@ impl Item {
                         | H::ShadowCache
                         | H::GraphicsApi
                         | H::TranslucentBatching
+                        | H::ShowCoordinates
+                        | H::ShowPaperDoll
                 )
                 | Item::Vanilla(
                     Opt::GuiScale
@@ -1417,6 +1437,7 @@ impl Item {
 fn shown(item: Item, s: &Settings) -> bool {
     match item {
         Item::Horizon(H::Upscaling) => s.horizon.taa,
+        Item::Horizon(H::ShowCoordinates | H::ShowPaperDoll) => s.bedrock_hud_available,
         Item::Extra(crate::extras::Item::Fullbright) => !s.fullbright_held,
         _ => true,
     }
@@ -1502,7 +1523,11 @@ fn read(s: &Settings) -> impl std::fmt::Debug + '_ {
         &s.language,
         s.force_unicode,
     );
-    (&s.horizon, &s.extras, distances, frames, picture, window)
+    (&s.horizon, &s.extras, distances, frames, picture, window, (
+        s.bedrock_hud_available,
+        s.bedrock_hud_coordinates,
+        s.bedrock_hud_paper_doll,
+    ))
 }
 
 /// Horizon's graphics screen on the settings shell (`settings_shell`): its pages and rows from
@@ -1613,6 +1638,8 @@ impl Screen for GraphicsScreen {
         s.extras.fullbright = b.extras.fullbright;
         s.extras.dynamic_lights = b.extras.dynamic_lights;
         s.extras.hide_block_particles = b.extras.hide_block_particles;
+        s.bedrock_hud_coordinates = b.bedrock_hud_coordinates;
+        s.bedrock_hud_paper_doll = b.bedrock_hud_paper_doll;
         s.attack_indicator = b.attack_indicator;
         s.autosave_indicator = b.autosave_indicator;
         s.clouds = b.clouds.clone();
@@ -1750,11 +1777,17 @@ mod tests {
             );
             ui.listed(s, SIZE)
         };
-        // Upscaling shows only with TAA, off by default.
+        // Upscaling shows only with TAA, off by default; Bedrock HUD rows only when active.
         let on = |page| -> Vec<(Page, Item)> {
             items()
                 .into_iter()
-                .filter(|(p, i)| *p == page && *i != Item::Horizon(H::Upscaling))
+                .filter(|(p, i)| {
+                    *p == page
+                        && !matches!(
+                            i,
+                            Item::Horizon(H::Upscaling | H::ShowCoordinates | H::ShowPaperDoll)
+                        )
+                })
                 .collect()
         };
         assert_eq!(settings(&mut ui, &s), on(Page::General));
@@ -3140,6 +3173,47 @@ mod tests {
                 "{code}"
             );
         }
+    }
+
+    #[test]
+    fn bedrock_hud_toggles_hide_when_unavailable_and_flip_without_touching_preset() {
+        let mut s = Settings::default();
+        s.horizon.preset = Preset::Balanced;
+        let coords = Item::Horizon(H::ShowCoordinates);
+        let doll = Item::Horizon(H::ShowPaperDoll);
+        assert!(!shown(coords, &s));
+        assert!(!shown(doll, &s));
+
+        s.bedrock_hud_available = true;
+        assert!(shown(coords, &s));
+        assert!(shown(doll, &s));
+        assert_eq!(coords.switch(&s), Some(true));
+        assert_eq!(doll.switch(&s), Some(false));
+
+        let mut ui = ui();
+        let coords_rect = row(&mut ui, &s, coords);
+        assert_eq!(
+            press(&mut ui, &mut s, (coords_rect[0] + 4.0, coords_rect[1] + 4.0)),
+            [CLICK, CHANGED]
+        );
+        assert!(!s.bedrock_hud_coordinates);
+        assert_eq!(s.horizon.preset, Preset::Balanced);
+
+        let doll_rect = row(&mut ui, &s, doll);
+        assert_eq!(
+            press(&mut ui, &mut s, (doll_rect[0] + 4.0, doll_rect[1] + 4.0)),
+            [CLICK, CHANGED]
+        );
+        assert!(s.bedrock_hud_paper_doll);
+        assert_eq!(s.horizon.preset, Preset::Balanced);
+
+        let undo = Columns::of(SIZE.0, SIZE.1).button(1);
+        assert_eq!(
+            press(&mut ui, &mut s, (undo[0] + 2.0, undo[1] + 2.0)),
+            [CLICK, CHANGED]
+        );
+        assert!(s.bedrock_hud_coordinates);
+        assert!(!s.bedrock_hud_paper_doll);
     }
 }
 

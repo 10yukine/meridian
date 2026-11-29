@@ -562,7 +562,9 @@ impl Store {
                     e.mods.iter().any(|choice| choice.shown.info.id == *mod_id)
                         || e.installed_mods.contains_key(mod_id)
                 });
-                !in_registry && !state.removing.contains(&(id.to_owned(), stem.clone()))
+                !launch::is_hidden_builtin_mod(mod_id)
+                    && !in_registry
+                    && !state.removing.contains(&(id.to_owned(), stem.clone()))
             })
             .map(|(_, m)| m.clone())
             .collect()
@@ -1283,14 +1285,22 @@ capabilities = [\"registries\"]
     #[test]
     fn builtin_mod_seeds_into_vanilla_and_profiles_on_by_default_and_respects_off_switch() {
         let root = scratch();
-        let hmod = |version: &str| {
+        let hmod = |id: &str, name: &str, version: &str| {
             let manifest = format!(
-                "id = \"logical_zoom\"\nname = \"Logical Zoom\"\nversion = \"{version}\"\napi = \"0.2\"\ncapabilities = [\"registries\"]\n"
+                "id = \"{id}\"\nname = \"{name}\"\nversion = \"{version}\"\napi = \"0.2\"\ncapabilities = [\"registries\"]\n"
             );
             horizon_mod_package::Package::write_files(&manifest, &[]).unwrap()
         };
         let builtin_file = root.join(launch::BUILTIN_MODS_DIR).join("logical_zoom.hmod");
-        sources::write_file(&builtin_file, &hmod("0.1.0")).unwrap();
+        sources::write_file(&builtin_file, &hmod("logical_zoom", "Logical Zoom", "0.1.0")).unwrap();
+        let hidden_file = root
+            .join(launch::BUILTIN_MODS_DIR)
+            .join("meridian_bedrock_hud.hmod");
+        sources::write_file(
+            &hidden_file,
+            &hmod("meridian_bedrock_hud", "Meridian Bedrock HUD", "0.1.0"),
+        )
+        .unwrap();
 
         let store = Store::new(root.clone());
         let vanilla_mods = store.mods(VANILLA);
@@ -1298,6 +1308,7 @@ capabilities = [\"registries\"]
         assert_eq!(vanilla_mods[0].info.id, "logical_zoom");
         assert!(vanilla_mods[0].builtin && !vanilla_mods[0].local && vanilla_mods[0].enabled);
         assert!(ModList::load(&root).enabled.contains("logical_zoom"));
+        assert!(ModList::load(&root).enabled.contains("meridian_bedrock_hud"));
 
         // Turning a built-in mod OFF writes mod.logical_zoom:false and stays off across re-seeding.
         store.enable(VANILLA, "logical_zoom", false).unwrap();
@@ -1306,7 +1317,7 @@ capabilities = [\"registries\"]
         assert!(store.remove_mod(VANILLA, "logical_zoom").is_err());
 
         // Updating the built-in .hmod refreshes the profile's copy without flipping the OFF switch.
-        sources::write_file(&builtin_file, &hmod("0.2.0")).unwrap();
+        sources::write_file(&builtin_file, &hmod("logical_zoom", "Logical Zoom", "0.2.0")).unwrap();
         let store = Store::new(root.clone());
         let vanilla_mods = store.mods(VANILLA);
         assert_eq!(vanilla_mods[0].info.version, "0.2.0");

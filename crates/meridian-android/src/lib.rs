@@ -43,6 +43,9 @@ const WASM_STD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/horizon-wasm-s
 const BUILTIN_LOGICAL_ZOOM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/logical_zoom.hmod"));
 /// Precompiled original Horizon exporter classes (`build.rs`); empty when skipped in dev builds.
 const PRECOMPILED_EXPORTERS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/exporters.zip"));
+/// Built-in hidden Bedrock HUD mod package, built with this library (`build.rs`); empty when none was supplied.
+const BUILTIN_BEDROCK_HUD: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/meridian_bedrock_hud.hmod"));
 
 fn carry_file(path: &Path, bytes: &[u8]) -> Option<std::path::PathBuf> {
     if bytes.is_empty() {
@@ -81,6 +84,12 @@ fn carry_builtin_mods(home: &Path) {
     carry_file(
         &home.join(launch::BUILTIN_MODS_DIR).join("logical_zoom.hmod"),
         BUILTIN_LOGICAL_ZOOM,
+    );
+    carry_file(
+        &home
+            .join(launch::BUILTIN_MODS_DIR)
+            .join("meridian_bedrock_hud.hmod"),
+        BUILTIN_BEDROCK_HUD,
     );
 }
 

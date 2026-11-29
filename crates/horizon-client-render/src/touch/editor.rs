@@ -340,7 +340,12 @@ enum Item {
 #[derive(Clone, Copy)]
 enum Gesture {
     Button(Action),
-    Move(Item, [f32; 2]),
+    Move {
+        item: Item,
+        offset: [f32; 2],
+        start: [f32; 2],
+        moved: bool,
+    },
 }
 
 pub(super) struct Editor {
@@ -674,31 +679,61 @@ impl TouchControls {
                 {
                     let [x, y] = world_point(point);
                     let offset = [x - place.center[0], y - place.center[1]];
-                    editor.finger = Some((id, Gesture::Move(item, offset)));
+                    editor.finger = Some((
+                        id,
+                        Gesture::Move {
+                            item,
+                            offset,
+                            start: point,
+                            moved: false,
+                        },
+                    ));
                 }
             }
         } else if let Some((owner, gesture)) = editor.finger
             && owner == id
         {
             match gesture {
-                Gesture::Move(item, [dx, dy]) if phase != TouchPhase::Cancelled => {
-                    let [x, y] = world_point(point);
-                    let size = self.item_saved(item).map_or(0.0, |p| p.size);
-                    let p = self.fit(Placement {
-                        center: [x - dx, y - dy],
-                        size,
-                        opacity: 1.0,
-                    });
-                    let left_handed = self.settings.left_handed;
-                    if let Some(place) = self.item_saved(item) {
-                        place.center = p.center;
-                        if left_handed {
-                            place.center[0] = 1.0 - place.center[0];
-                        }
+                Gesture::Move {
+                    item,
+                    offset: [dx, dy],
+                    start,
+                    mut moved,
+                } if phase != TouchPhase::Cancelled => {
+                    if !moved
+                        && phase == TouchPhase::Moved
+                        && (point[0] - start[0]).hypot(point[1] - start[1]) > 0.004
+                    {
+                        moved = true;
+                        editor.finger = Some((
+                            id,
+                            Gesture::Move {
+                                item,
+                                offset: [dx, dy],
+                                start,
+                                moved,
+                            },
+                        ));
                     }
-                    // Meridian: moved, the inventory leaves the hotbar for its own place.
-                    if item == Item::Control(Control::Inventory) {
-                        self.settings.inventory_on_hotbar = false;
+                    if moved {
+                        let [x, y] = world_point(point);
+                        let size = self.item_saved(item).map_or(0.0, |p| p.size);
+                        let p = self.fit(Placement {
+                            center: [x - dx, y - dy],
+                            size,
+                            opacity: 1.0,
+                        });
+                        let left_handed = self.settings.left_handed;
+                        if let Some(place) = self.item_saved(item) {
+                            place.center = p.center;
+                            if left_handed {
+                                place.center[0] = 1.0 - place.center[0];
+                            }
+                        }
+                        // Meridian: moved, the inventory leaves the hotbar for its own place.
+                        if item == Item::Control(Control::Inventory) {
+                            self.settings.inventory_on_hotbar = false;
+                        }
                     }
                 }
                 Gesture::Button(action)

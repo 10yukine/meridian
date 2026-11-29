@@ -8,6 +8,10 @@ fn main() {
     write_env_file("MERIDIAN_WASM_STD", &out_dir.join("horizon-wasm-std.wasm"));
     write_env_file("MERIDIAN_BUILTIN_LOGICAL_ZOOM", &out_dir.join("logical_zoom.hmod"));
     write_env_file("MERIDIAN_EXPORTERS_ZIP", &out_dir.join("exporters.zip"));
+    write_env_file(
+        "MERIDIAN_BUILTIN_BEDROCK_HUD",
+        &out_dir.join("meridian_bedrock_hud.hmod"),
+    );
 }
 
 fn write_env_file(var: &str, out: &std::path::Path) {

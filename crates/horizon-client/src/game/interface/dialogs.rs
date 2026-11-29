@@ -980,7 +980,7 @@ impl Game<'_> {
             return;
         };
         let cursor = self.cursor;
-        let stick_scroll = self.pad_stick_scroll();
+        let stick_scroll = self.pad_stick_scroll() || self.is_touch_scrolling();
         // A focus step past the body's edge scrolls the body, not a box it's leaving.
         let step_scroll = self.pad_step_scroll();
         if let Some(open) = self.dialogs.open.as_mut() {

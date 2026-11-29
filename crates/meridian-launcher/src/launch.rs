@@ -11,6 +11,12 @@ const SESSION: &str = "launch-session.json";
 const LAST_PLAYED: &str = "last-played.txt";
 /// Built-in `.hmod` packages carried in the app and seeded into every profile (`<root>/builtin-mods`).
 pub const BUILTIN_MODS_DIR: &str = "builtin-mods";
+/// Built-in mod IDs kept always enabled and hidden from user-facing Mods lists.
+pub const HIDDEN_BUILTIN_MODS: &[&str] = &["meridian_bedrock_hud"];
+
+pub fn is_hidden_builtin_mod(id: &str) -> bool {
+    HIDDEN_BUILTIN_MODS.contains(&id)
+}
 
 pub(crate) fn valid_mod_id(id: &str) -> bool {
     (1..=64).contains(&id.len())
@@ -72,7 +78,13 @@ pub fn seed_builtin_mods(root: &Path, profile_home: &Path) {
             );
             continue;
         }
-        if !list.enabled.contains(&manifest.id) && !list.disabled.contains(&manifest.id) {
+        if is_hidden_builtin_mod(&manifest.id) {
+            if !list.enabled.contains(&manifest.id) || list.disabled.contains(&manifest.id) {
+                list.enabled.insert(manifest.id.clone());
+                list.disabled.remove(&manifest.id);
+                list_changed = true;
+            }
+        } else if !list.enabled.contains(&manifest.id) && !list.disabled.contains(&manifest.id) {
             list.enabled.insert(manifest.id);
             list_changed = true;
         }
@@ -620,5 +632,41 @@ mod tests {
         assert!(!closed_unexpectedly(&root));
         assert!(!root.join(RUNNING).exists());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hidden_builtin_mod_stays_seeded_updated_and_enabled() {
+        let root = scratch();
+        let profile = root.join("profiles/pack");
+        fs::create_dir_all(&profile).unwrap();
+        let make_hmod = |ver: &str| {
+            let manifest = format!(
+                "id = \"meridian_bedrock_hud\"\nname = \"Meridian Bedrock HUD\"\nversion = \"{ver}\"\napi = \"0.2\"\ncapabilities = [\"registries\"]\n"
+            );
+            horizon_mod_package::Package::write_files(&manifest, &[]).unwrap()
+        };
+        let builtin = root.join(BUILTIN_MODS_DIR).join("meridian_bedrock_hud.hmod");
+        crate::sources::write_file(&builtin, &make_hmod("0.1.0")).unwrap();
+        // Even if explicitly marked disabled in horizon-mods.txt, seeding forces it back on.
+        fs::write(
+            profile.join(horizon_mod_package::mod_list::FILE),
+            "mod.meridian_bedrock_hud:false\n",
+        )
+        .unwrap();
+
+        seed_builtin_mods(&root, &profile);
+        let target = profile
+            .join(horizon_mod_package::mod_list::DIR)
+            .join("meridian_bedrock_hud.hmod");
+        assert!(target.is_file());
+        let list = horizon_mod_package::mod_list::ModList::load(&profile);
+        assert!(list.enabled.contains("meridian_bedrock_hud"));
+        assert!(!list.disabled.contains("meridian_bedrock_hud"));
+
+        let updated = make_hmod("0.2.0");
+        crate::sources::write_file(&builtin, &updated).unwrap();
+        seed_builtin_mods(&root, &profile);
+        assert_eq!(fs::read(&target).unwrap(), updated);
+        let _ = fs::remove_dir_all(root);
     }
 }

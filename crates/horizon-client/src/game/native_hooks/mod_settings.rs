@@ -57,6 +57,46 @@ impl Game<'_> {
             _ => None,
         }
     }
+    /// Syncs Video Settings' Bedrock HUD toggles from `meridian_bedrock_hud`'s stored settings.
+    pub(in crate::game) fn refresh_bedrock_hud_settings(&mut self) {
+        const ID: &str = "meridian_bedrock_hud";
+        let available = mod_api::__private::setting(ID, "coordinates").is_some();
+        self.settings.bedrock_hud_available = available;
+        if !available {
+            return;
+        }
+        let dir = self.native_data_dir(ID);
+        if let Some(mod_api::SettingValue::Toggle(on)) = read_typed(&dir, ID, "coordinates") {
+            self.settings.bedrock_hud_coordinates = on;
+        }
+        if let Some(mod_api::SettingValue::Toggle(on)) = read_typed(&dir, ID, "paper_doll") {
+            self.settings.bedrock_hud_paper_doll = on;
+        }
+    }
+    /// Persists changes to Video Settings' Bedrock HUD toggles into `meridian_bedrock_hud`'s data dir.
+    pub(in crate::game) fn sync_bedrock_hud_settings(&mut self) {
+        const ID: &str = "meridian_bedrock_hud";
+        if !self.settings.bedrock_hud_available {
+            return;
+        }
+        let dir = self.native_data_dir(ID);
+        for (key, value) in [
+            ("coordinates", self.settings.bedrock_hud_coordinates),
+            ("paper_doll", self.settings.bedrock_hud_paper_doll),
+        ] {
+            let current = match read_typed(&dir, ID, key) {
+                Some(mod_api::SettingValue::Toggle(on)) => Some(on),
+                _ => None,
+            };
+            if current == Some(value) {
+                continue;
+            }
+            let text = if value { "true" } else { "false" };
+            if self.store_setting(ID, key, text) {
+                self.native_setting_changed(ID, key);
+            }
+        }
+    }
 }
 
 // All raw file access goes through the registered owner/key boundary.
@@ -79,7 +119,11 @@ pub(super) fn store(dir: &Path, owner: &str, key: &str, value: &str) -> bool {
     }
     true
 }
-fn read_typed(dir: &Path, owner: &str, key: &str) -> Option<mod_api::SettingValue> {
+pub(in crate::game) fn read_typed(
+    dir: &Path,
+    owner: &str,
+    key: &str,
+) -> Option<mod_api::SettingValue> {
     let at = (dir.to_path_buf(), key.to_owned());
     if let Some(value) = READ.lock().ok()?.get(&at) {
         return Some(*value);

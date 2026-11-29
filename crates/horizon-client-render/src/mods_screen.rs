@@ -279,6 +279,9 @@ impl ModsScreen {
             }
         }
         for (index, installed) in mods.installed.iter().enumerate() {
+            if installed.id == "meridian_bedrock_hud" {
+                continue;
+            }
             let info = mods.info.get(&installed.id);
             let key = format!("mod/{index}/icon");
             let png = info
@@ -1661,5 +1664,19 @@ mod tests {
         };
         let (frame, list) = (background_at(px - 2).unwrap(), background_at(lx).unwrap());
         assert!(frame < list, "frame at {frame}, list at {list}");
+    }
+
+    #[test]
+    fn hidden_bedrock_hud_mod_is_omitted_preserving_other_mod_indices() {
+        let mut list = mods(&[
+            installed("meridian_bedrock_hud", "Meridian Bedrock HUD", None),
+            installed("logical_zoom", "Logical Zoom", None),
+        ]);
+        list.enabled.insert("meridian_bedrock_hud".into());
+        list.enabled.insert("logical_zoom".into());
+        let screen = ModsScreen::new(427, 240, false, &list);
+        let ids: Vec<&str> = screen.entries.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["minecraft", "horizon", "logical_zoom"]);
+        assert_eq!(screen.entries[2].index, Some(1));
     }
 }
