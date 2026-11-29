@@ -316,13 +316,14 @@ impl Real {
         let status = self.capes.clone();
         let (uuid, secrets, generation) = {
             let mut state = identity.lock().unwrap();
-            state.cape_generation = state.cape_generation.wrapping_add(1);
-            match &state.session {
+            let (uuid, secrets) = match &state.session {
                 Some(Session::Microsoft(profile, secrets)) => {
-                    (profile.uuid.clone(), secrets.clone(), state.cape_generation)
+                    (profile.uuid.clone(), secrets.clone())
                 }
                 _ => return,
-            }
+            };
+            state.cape_generation = state.cape_generation.wrapping_add(1);
+            (uuid, secrets, state.cape_generation)
         };
         *status.lock().unwrap() = (generation, CapeState::Loading);
         let status_worker = status.clone();
@@ -839,6 +840,20 @@ impl Backend for Real {
     }
 
     fn load_capes(&mut self) {
+        let retry_restore = {
+            let identity = self.identity.lock().unwrap();
+            identity.session.is_none()
+                && matches!(identity.sign_in, SignIn::Failed(_))
+                && identity
+                    .shelf
+                    .active
+                    .and_then(|i| identity.shelf.entries.get(i))
+                    .is_some_and(|entry| matches!(entry, Remembered::Microsoft { .. }))
+        };
+        if retry_restore {
+            self.restore_active();
+            return;
+        }
         if matches!(self.capes(), CapeState::Loading) {
             return;
         }
@@ -847,6 +862,16 @@ impl Backend for Real {
 
     fn capes(&self) -> CapeState {
         let identity = self.identity.lock().unwrap();
+        if identity.session.is_none()
+            && identity
+                .shelf
+                .active
+                .and_then(|i| identity.shelf.entries.get(i))
+                .is_some_and(|entry| matches!(entry, Remembered::Microsoft { .. }))
+            && let SignIn::Failed(reason) = &identity.sign_in
+        {
+            return CapeState::Failed(reason.clone());
+        }
         let state = self.capes.lock().unwrap();
         if state.0 != identity.cape_generation
             || !matches!(identity.session, Some(Session::Microsoft(..)))
@@ -1631,6 +1656,51 @@ fn prepare(
 #[cfg(test)]
 mod account_tests {
     use super::*;
+
+    #[test]
+    fn capes_wait_for_restore_and_show_its_account_scoped_failure() {
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "meridian-cape-restore-{}",
+            u64::from_ne_bytes(nonce)
+        ));
+        fs::create_dir(&root).unwrap();
+        let mut backend = Real::with_store(root.clone(), None);
+        {
+            let mut identity = backend.identity.lock().unwrap();
+            identity.shelf.entries.push(Remembered::Microsoft {
+                refresh_token: "fixture".into(),
+                profile: Some(account::Account {
+                    uuid: "069a79f444e94726a5befca90e38aaf5".into(),
+                    name: "Owner".into(),
+                    skin: None,
+                    cape: None,
+                }),
+            });
+            identity.shelf.active = Some(0);
+            identity.sign_in = SignIn::Starting;
+            identity.cape_generation = 7;
+        }
+        backend.load_capes();
+        assert_eq!(backend.capes(), CapeState::Idle);
+        assert_eq!(backend.identity.lock().unwrap().cape_generation, 7);
+        {
+            let mut identity = backend.identity.lock().unwrap();
+            identity.sign_in = SignIn::Failed("Restore failed.".into());
+        }
+        assert_eq!(backend.capes(), CapeState::Failed("Restore failed.".into()));
+        {
+            let mut identity = backend.identity.lock().unwrap();
+            identity.shelf.entries.push(Remembered::Offline {
+                name: "Steve".into(),
+            });
+            identity.shelf.active = Some(1);
+        }
+        assert_eq!(backend.capes(), CapeState::Idle);
+        drop(backend);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn selected_account_survives_relaunch_until_sign_out() {

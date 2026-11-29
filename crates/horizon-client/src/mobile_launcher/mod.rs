@@ -672,7 +672,14 @@ impl MobileLauncher {
             changed = true;
         }
         if self.route == Route::Skins {
-            let capes = self.backend.capes();
+            let mut capes = self.backend.capes();
+            // The remembered account can finish restoring after Skins first opens.
+            if capes == CapeState::Idle
+                && matches!(self.backend.sign_in(), SignIn::Done(Account::Microsoft { .. }))
+            {
+                self.backend.load_capes();
+                capes = self.backend.capes();
+            }
             if self.last_capes != capes {
                 self.last_capes = capes;
                 changed = true;
