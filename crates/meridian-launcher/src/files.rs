@@ -185,6 +185,12 @@ pub fn import_world(
     };
     let saves_dir = profile_home.join("saves");
     fs::create_dir_all(&saves_dir).map_err(|e| format!("Could not create saves folder: {e}"))?;
+    // Staging folders an interrupted import left behind (imports run one at a time).
+    for stale in fs::read_dir(&saves_dir).into_iter().flatten().flatten() {
+        if stale.file_name().to_string_lossy().starts_with(".import-") {
+            let _ = fs::remove_dir_all(stale.path());
+        }
+    }
     let target = unique_child(&saves_dir, &slugify(base_name, "world"), "");
     let folder_name = target
         .file_name()
@@ -397,6 +403,33 @@ fn zip_dir_recursive(
     Ok(())
 }
 
+/// World exports kept before a new one is written (the last may still be on its way to a share).
+const KEEP_WORLD_EXPORTS: usize = 1;
+
+/// Deletes half-written exports and all but the newest `keep` world ZIPs: a world can be
+/// gigabytes, and every export used to stay forever.
+fn prune_world_exports(dir: &Path, keep: usize) {
+    let mut zips = Vec::new();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("meridian-world-") {
+            continue;
+        }
+        if name.ends_with(".zip.part") {
+            let _ = fs::remove_file(entry.path());
+        } else if name.ends_with(".zip")
+            && let Some(modified) = entry.metadata().ok().and_then(|m| m.modified().ok())
+        {
+            zips.push((modified, entry.path()));
+        }
+    }
+    zips.sort();
+    let excess = zips.len().saturating_sub(keep);
+    for (_, path) in zips.into_iter().take(excess) {
+        let _ = fs::remove_file(path);
+    }
+}
+
 /// Zips `<profile_home>/saves/<world_folder>` atomically to
 /// `<root>/exports/meridian-world-<slug>-<unix_secs>.zip`.
 pub fn export_world(
@@ -428,6 +461,7 @@ pub fn export_world(
     let exports_dir = root.join("exports");
     fs::create_dir_all(&exports_dir)
         .map_err(|e| format!("Could not create exports folder: {e}"))?;
+    prune_world_exports(&exports_dir, KEEP_WORLD_EXPORTS);
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -710,6 +744,38 @@ mod tests {
         make_zip(&no_level, &[("readme.txt", b"hello")]);
         assert!(import_world(&no_level, &root, "Empty").is_err());
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn old_world_exports_and_stale_import_staging_are_pruned() {
+        let root = scratch();
+        let exports = root.join("exports");
+        fs::create_dir_all(&exports).unwrap();
+        let base = SystemTime::now();
+        for (i, name) in ["meridian-world-a-1.zip", "meridian-world-a-2.zip", "meridian-world-a-3.zip"]
+            .iter()
+            .enumerate()
+        {
+            let file = File::create(exports.join(name)).unwrap();
+            file.set_modified(base + std::time::Duration::from_secs(i as u64)).unwrap();
+        }
+        fs::write(exports.join("meridian-world-a-4.zip.part"), b"half").unwrap();
+        fs::write(exports.join("other.txt"), b"mine").unwrap();
+        prune_world_exports(&exports, 1);
+        let mut left: Vec<_> = fs::read_dir(&exports)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["meridian-world-a-3.zip", "other.txt"]);
+
+        let profile = root.join("profile");
+        fs::create_dir_all(profile.join("saves/.import-0123/region")).unwrap();
+        let zip = root.join("w.zip");
+        make_zip(&zip, &[("level.dat", b"x")]);
+        import_world(&zip, &profile, "W.zip").unwrap();
+        assert!(!profile.join("saves/.import-0123").exists());
         fs::remove_dir_all(root).unwrap();
     }
 

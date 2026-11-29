@@ -106,11 +106,15 @@ pub(crate) fn ime_height() -> u32 {
 
 /// `MeridianActivity.safeInsets`: the display cutout's insets (left, top, right, bottom), pixels.
 pub(crate) fn safe_insets() -> [u32; 4] {
+    // Asked every event-loop pass on a thread that stays attached: the array goes with a local
+    // frame of its own.
     with_activity(|env, activity| {
-        let array = env.call_method(activity, "safeInsets", "()[I", &[])?.l()?;
-        let mut insets = [0; 4];
-        env.get_int_array_region(&jni::objects::JIntArray::from(array), 0, &mut insets)?;
-        Ok(insets)
+        env.with_local_frame(4, |env| {
+            let array = env.call_method(activity, "safeInsets", "()[I", &[])?.l()?;
+            let mut insets = [0; 4];
+            env.get_int_array_region(&jni::objects::JIntArray::from(array), 0, &mut insets)?;
+            Ok(insets)
+        })
     })
     .map_or([0; 4], |insets| insets.map(|pixels| pixels.max(0) as u32))
 }
@@ -118,11 +122,14 @@ pub(crate) fn safe_insets() -> [u32; 4] {
 /// `MeridianActivity.exitReasons`: why the app's earlier processes ended, for a diagnostic report.
 pub(crate) fn exit_reasons() -> String {
     with_activity(|env, activity| {
-        let text = env.call_method(activity, "exitReasons", "()Ljava/lang/String;", &[])?.l()?;
-        if text.is_null() {
-            return Ok(String::new());
-        }
-        Ok(env.get_string(&JString::from(text))?.into())
+        env.with_local_frame(4, |env| {
+            let text =
+                env.call_method(activity, "exitReasons", "()Ljava/lang/String;", &[])?.l()?;
+            if text.is_null() {
+                return Ok(String::new());
+            }
+            Ok(String::from(env.get_string(&JString::from(text))?))
+        })
     })
     .unwrap_or_default()
 }

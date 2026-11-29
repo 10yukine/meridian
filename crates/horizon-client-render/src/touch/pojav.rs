@@ -322,15 +322,19 @@ fn eval_dynamic(expr: &str, width_px: f32, height_px: f32) -> Option<f32> {
     let mut parser = ExprParser {
         bytes: expanded.as_bytes(),
         pos: 0,
+        depth: 0,
     };
     let val = parser.parse_expr()?;
     parser.skip_ws();
     (parser.pos == parser.bytes.len() && val.is_finite()).then_some(val)
 }
 
+const MAX_EXPR_DEPTH: u32 = 32;
+
 struct ExprParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: u32,
 }
 
 impl ExprParser<'_> {
@@ -371,7 +375,19 @@ impl ExprParser<'_> {
         Some(lhs)
     }
 
+    /// Every recursion (`(`, `dp(`, unary `-`) passes through here, so this is where a hostile
+    /// layout's nesting is cut off before it can overflow the stack.
     fn parse_unary(&mut self) -> Option<f32> {
+        if self.depth >= MAX_EXPR_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let value = self.parse_unary_inner();
+        self.depth -= 1;
+        value
+    }
+
+    fn parse_unary_inner(&mut self) -> Option<f32> {
         match self.peek() {
             Some(b'-') => {
                 self.pos += 1;
@@ -457,6 +473,15 @@ mod tests {
         assert_eq!(eval_dynamic("-5 + (2 * 3)", 100.0, 100.0), Some(1.0));
         assert_eq!(eval_dynamic("10 / 0", 100.0, 100.0), None);
         assert_eq!(eval_dynamic("${unknown}", 100.0, 100.0), None);
+    }
+
+    #[test]
+    fn hostile_nesting_is_refused_instead_of_overflowing_the_stack() {
+        let deep = |open: &str, close: &str| format!("{}1{}", open.repeat(1_000_000), close.repeat(1_000_000));
+        assert_eq!(eval_dynamic(&deep("(", ")"), 100.0, 100.0), None);
+        assert_eq!(eval_dynamic(&deep("dp(", ")"), 100.0, 100.0), None);
+        assert_eq!(eval_dynamic(&format!("{}1", "-".repeat(1_000_000)), 100.0, 100.0), None);
+        assert_eq!(eval_dynamic("((((1))))", 100.0, 100.0), Some(1.0));
     }
 
     #[test]

@@ -84,13 +84,17 @@ impl Shelf {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(error) => return Err(error),
         };
-        let mut shelf = match serde_json::from_reader(file).map_err(io::Error::other)? {
+        let stored = serde_json::from_reader(file)
+            .map_err(io::Error::other)
+            .inspect_err(|_| set_aside(path))?;
+        let mut shelf = match stored {
             Stored::Shelf(shelf) if shelf.active.is_none_or(|i| i < shelf.entries.len()) => shelf,
             Stored::Legacy(entry) => Self {
                 entries: vec![entry],
                 active: Some(0),
             },
             _ => {
+                set_aside(path);
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "Invalid active account",
@@ -141,6 +145,12 @@ impl Shelf {
     }
 }
 
+/// An unreadable account file is renamed (keeping its 0600 mode) so the next sign-in's save
+/// doesn't overwrite the other saved accounts in it.
+fn set_aside(path: &Path) {
+    let _ = fs::rename(path, path.with_extension("json.bad"));
+}
+
 pub(super) fn remove(path: &Path) -> io::Result<()> {
     remove_if_present(&path.with_extension("tmp"))?;
     remove_if_present(path)
@@ -176,6 +186,22 @@ mod tests {
             }
         );
         remove(&path).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_account_file_is_set_aside_not_left_to_be_overwritten() {
+        let mut nonce = [0; 8];
+        getrandom::fill(&mut nonce).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "meridian-bad-account-{:016x}.json",
+            u64::from_ne_bytes(nonce)
+        ));
+        fs::write(&path, b"{ not json").unwrap();
+        assert!(Shelf::load(&path).is_err());
+        assert!(!path.exists());
+        let bad = path.with_extension("json.bad");
+        assert_eq!(fs::read(&bad).unwrap(), b"{ not json");
+        fs::remove_file(&bad).unwrap();
     }
 
     #[test]

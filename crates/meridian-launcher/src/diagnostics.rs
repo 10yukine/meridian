@@ -34,6 +34,9 @@ const PRIVATE: &[&str] = &[
     "client_secret",
     "client secret",
     "xbl3.0",
+    "token",
+    "session id",
+    "eyj",
     "chat message",
     "connecting to",
     "joining server",
@@ -90,7 +93,7 @@ fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-/// `text` with each of `names` (case-sensitive, whole word) replaced by `with`.
+/// `text` with each of `names` (whole word, ASCII case ignored) replaced by `with`.
 fn replace_names(text: &str, names: &[String], with: &str) -> String {
     let mut names: Vec<&String> = names.iter().filter(|n| !n.is_empty()).collect();
     names.sort_by_key(|n| std::cmp::Reverse(n.len()));
@@ -98,7 +101,9 @@ fn replace_names(text: &str, names: &[String], with: &str) -> String {
     for name in names {
         let mut out = String::with_capacity(text.len());
         let mut last = 0;
-        for (at, _) in text.match_indices(name.as_str()) {
+        // ASCII lowercasing keeps every byte offset, so matches index `text` directly.
+        let (lower, needle) = (text.to_ascii_lowercase(), name.to_ascii_lowercase());
+        for (at, _) in lower.match_indices(needle.as_str()) {
             let end = at + name.len();
             if at < last
                 || text[..at].chars().next_back().is_some_and(is_word)
@@ -350,6 +355,18 @@ mod tests {
              peer <server> closed, <server> down, <server> ok\n\
              v6 <server> gone\n\
              wrote [redacted] ok"
+        );
+    }
+
+    #[test]
+    fn redaction_drops_token_and_jwt_lines_and_ignores_name_case() {
+        let (players, profiles) = names();
+        let hide = Hide { players: &players, profiles: &profiles };
+        let log = "auth token ok\nsession id 12\nx eyJhbGciOi y\nSTEVE_77 and steve_77 left";
+        assert_eq!(
+            redact(log, &hide),
+            "[private log line removed]\n[private log line removed]\n[private log line removed]\n\
+             <player> and <player> left"
         );
     }
 

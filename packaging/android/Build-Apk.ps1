@@ -265,6 +265,8 @@ try {
         $manifest = Join-Path $work 'AndroidManifest.xml'
         $xml.Save($manifest)
         if ((Get-Content -LiteralPath $manifest -Raw) -match '\.dev\b') { throw 'The release manifest still names the .dev package.' }
+        $finalManifest = Get-Content -LiteralPath $manifest -Raw
+        if ($finalManifest -match 'debuggable\s*=\s*"true"' -or $finalManifest -notmatch 'debuggable\s*=\s*"false"') { throw 'The release manifest is still debuggable.' }
     }
     $resources = Join-Path $work 'res.zip'
     & $aapt2 compile --dir (Join-Path $PSScriptRoot 'res') -o $resources

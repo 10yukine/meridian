@@ -966,7 +966,7 @@ fn apply_overrides(path: &Path, home: &Path, downloads: &Path) -> Result<(), Str
         let target = parent.join(relative.file_name().ok_or("Missing override filename.")?);
         if !target.exists() {
             let data = fs::read(&written).map_err(|e| e.to_string())?;
-            sources::write_file(&target, &data)?;
+            sources::write_file_unsynced(&target, &data)?;
         }
     }
     Ok(())

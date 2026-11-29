@@ -56,10 +56,15 @@ fn load_from_disk(dir: &Path) -> Option<[Option<SkinSlot>; SKIN_SLOTS]> {
     if !meta_path.is_file() {
         return None;
     }
-    let meta: Meta = fs::read(&meta_path)
+    let Some(meta) = fs::read(&meta_path)
         .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
+        .and_then(|bytes| serde_json::from_slice::<Meta>(&bytes).ok())
+    else {
+        // An unreadable list isn't "all slots empty": saving over it would orphan the
+        // slot PNGs. Set it aside and start from the seed.
+        let _ = fs::rename(&meta_path, dir.join(format!("{META}.bad")));
+        return None;
+    };
     Some(std::array::from_fn(|i| {
         let slim = meta.slots.get(i).copied().flatten()?;
         let (png, skin) = read_skin_file(&dir.join(format!("slot-{i}.png")))?;
@@ -219,6 +224,18 @@ mod tests {
             .write_image_data(&rgba)
             .unwrap();
         png
+    }
+
+    #[test]
+    fn an_unparseable_slot_list_is_set_aside_not_read_as_all_empty() {
+        let dir = std::env::temp_dir().join(format!("meridian-skin-meta-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(META), b"{ broken").unwrap();
+        assert!(load_from_disk(&dir).is_none());
+        assert!(!dir.join(META).exists());
+        assert_eq!(fs::read(dir.join("slots.json.bad")).unwrap(), b"{ broken");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

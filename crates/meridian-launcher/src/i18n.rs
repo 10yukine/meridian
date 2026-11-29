@@ -1009,9 +1009,14 @@ fn write_options_lang(path: &Path, prev_code: Option<&str>, game_code: &str) -> 
             joined.push('\n');
             joined
         }
-        Err(_) => format!("version:{OPTIONS_DATA_VERSION}\n{lang_line}\n"),
+        // Only a missing file starts fresh: an unreadable one (not UTF-8, say) is left alone
+        // rather than rebuilt from the language line, which would drop every other option.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            format!("version:{OPTIONS_DATA_VERSION}\n{lang_line}\n")
+        }
+        Err(e) => return Err(e),
     };
-    fs::write(path, out)
+    crate::sources::write_file(path, out.as_bytes()).map_err(io::Error::other)
 }
 
 type Table = HashMap<String, &'static str>;

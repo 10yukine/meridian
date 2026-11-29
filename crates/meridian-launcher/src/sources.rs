@@ -81,15 +81,33 @@ pub(crate) fn fetch_checked(fetch: Fetch, url: &str, sha1: &str) -> Result<Vec<u
     }
 }
 
-/// Writes a file whole: a partial one never takes its place.
+/// Writes a file whole: a partial one never takes its place, and a power cut after the rename
+/// can't leave it empty (the data is synced before the rename).
 pub(crate) fn write_file(path: &Path, data: &[u8]) -> Result<(), String> {
+    write_whole(path, data, true)
+}
+
+/// As `write_file` without the sync, for many small files whose loss a re-run repairs
+/// (a modpack's override files).
+pub(crate) fn write_file_unsynced(path: &Path, data: &[u8]) -> Result<(), String> {
+    write_whole(path, data, false)
+}
+
+fn write_whole(path: &Path, data: &[u8], sync: bool) -> Result<(), String> {
     let error = |e: std::io::Error| format!("{}: {e}", path.display());
     fs::create_dir_all(path.parent().unwrap()).map_err(error)?;
     let partial = path.with_file_name(format!(
         "{}.partial",
         path.file_name().unwrap().to_string_lossy()
     ));
-    fs::write(&partial, data)
-        .and_then(|_| fs::rename(&partial, path))
-        .map_err(error)
+    (|| {
+        let mut file = fs::File::create(&partial)?;
+        std::io::Write::write_all(&mut file, data)?;
+        if sync {
+            file.sync_all()?;
+        }
+        drop(file);
+        fs::rename(&partial, path)
+    })()
+    .map_err(error)
 }

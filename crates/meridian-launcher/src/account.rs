@@ -107,6 +107,7 @@ fn builder() -> ureq::AgentBuilder {
     ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(20))
         .timeout_connect(Duration::from_secs(10))
+        .redirects(0)
         .resolver(Interleaved(System))
         .user_agent(&format!("horizon-launcher/{}", env!("CARGO_PKG_VERSION")))
 }
@@ -245,9 +246,11 @@ fn oauth_error(v: &Value) -> String {
     }
 }
 
-/// One poll of the token endpoint while the player signs in.
+/// One poll of the token endpoint while the player signs in. A request that never got an answer
+/// (the phone's network blinked while they were in the browser) counts as "not yet": the code's
+/// expiry still ends the wait. Any answer from Microsoft, an error one included, is final.
 pub fn poll(ep: &Endpoints, client_id: &str, code: &DeviceCode) -> Result<Poll, String> {
-    let (status, v) = send(
+    let Ok((status, v)) = send(
         request_to("POST", &format!("{}/token", ep.microsoft)),
         Some(Body::Form(vec![
             ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
@@ -255,7 +258,9 @@ pub fn poll(ep: &Endpoints, client_id: &str, code: &DeviceCode) -> Result<Poll, 
             ("device_code", &code.device_code),
         ])),
         "Microsoft",
-    )?;
+    ) else {
+        return Ok(Poll::Pending);
+    };
     match v.get("error").and_then(Value::as_str) {
         Some("authorization_pending") => return Ok(Poll::Pending),
         Some("slow_down") => return Ok(Poll::SlowDown),
@@ -641,6 +646,52 @@ mod tests {
         let tokens = refresh(&ep, "fixture-id", "fixture-old").unwrap();
         assert_eq!(tokens.access, "fixture-access");
         assert_eq!(tokens.refresh, "fixture-new");
+        fixture.join().unwrap();
+    }
+
+    #[test]
+    fn a_dropped_poll_request_does_not_end_the_sign_in() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ep = Endpoints {
+            microsoft: format!("http://{}", listener.local_addr().unwrap()),
+            ..Endpoints::live()
+        };
+        let fixture = std::thread::spawn(move || {
+            drop(listener.accept().unwrap().0);
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((key, value)) = line.split_once(':')
+                    && key.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            let body = r#"{"access_token":"a","refresh_token":"r"}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let code = DeviceCode {
+            user_code: String::new(),
+            verification_uri: String::new(),
+            interval: 0,
+            expires_at: now() + 60,
+            device_code: "fixture".into(),
+        };
+        let tokens = wait_for_sign_in(&ep, "fixture-id", &code, &|| false).unwrap();
+        assert_eq!(tokens.access, "a");
         fixture.join().unwrap();
     }
 }

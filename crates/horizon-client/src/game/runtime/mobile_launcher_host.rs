@@ -105,6 +105,9 @@ struct Host {
     game_files: GameFiles,
     mod_compile: Option<std::thread::JoinHandle<()>>,
     mod_warmed_profile: Option<String>,
+    /// The Play press already restarted the compile once after a finished one: a mod that can't
+    /// compile (or a cache that can't be written) must not hold Play on "Compiling mods…" forever.
+    play_compile_retried: bool,
     diagnostics_export:
         Option<std::thread::JoinHandle<std::result::Result<std::path::PathBuf, String>>>,
     pending_import: Option<PendingImport>,
@@ -175,6 +178,7 @@ pub fn run(root: &std::path::Path) -> Result<bool> {
         game_files: GameFiles::Pending,
         mod_compile: None,
         mod_warmed_profile: None,
+        play_compile_retried: false,
         diagnostics_export: None,
         pending_import: None,
         pending_open_probe: None,
@@ -293,6 +297,7 @@ impl Host {
                     return;
                 }
                 self.screen.start_play_appearance_sync();
+                self.play_compile_retried = false;
                 let profile_dir = horizon_client::launcher_backend::profile_dir(
                     &self.root,
                     &self.screen.backend().selected_profile(),
@@ -311,6 +316,7 @@ impl Host {
                         .spawn(move || android_runtime::precompile_mods(&compile_dir))
                     {
                         Ok(job) => {
+                            self.play_compile_retried = true;
                             self.mod_compile = Some(job);
                             self.screen.set_compiling_mods(true);
                             self.screen.note(horizon_client::launcher_backend::i18n::tr(
@@ -326,7 +332,12 @@ impl Host {
                     matches!(&self.game_files, GameFiles::Writing(job) if !job.is_finished());
                 let appearance_pending =
                     !matches!(self.screen.play_appearance_sync(), AppearanceSync::Idle);
-                if self.mod_compile.is_some() || writing_files || appearance_pending {
+                if self.mod_compile.is_some()
+                    || writing_files
+                    || appearance_pending
+                    || self.diagnostics_export.is_some()
+                    || self.file_transfer.is_some()
+                {
                     self.play_requested_at.get_or_insert_with(Instant::now);
                     if self.mod_compile.is_none() && !appearance_pending {
                         self.screen.note(horizon_client::launcher_backend::i18n::tr(
@@ -1085,7 +1096,9 @@ impl ApplicationHandler for Host {
             if let Some(job) = self.mod_compile.take() {
                 let _ = job.join();
             }
-            if self.play_requested_at.is_some() {
+            // One restart at most: a mod that fails to compile never gets a `.cwasm`, so
+            // `mods_need_compile` stays true; the game compiles or refuses it itself.
+            if self.play_requested_at.is_some() && !self.play_compile_retried {
                 let selected = self.screen.backend().selected_profile();
                 let dir = profile_dir(&self.root, &selected);
                 launch::seed_builtin_mods(&self.root, &dir);
@@ -1094,6 +1107,7 @@ impl ApplicationHandler for Host {
                         .name("Meridian mod compile".into())
                         .spawn(move || android_runtime::precompile_mods(&dir))
                 {
+                    self.play_compile_retried = true;
                     self.mod_compile = Some(job);
                     self.screen.set_compiling_mods(true);
                     self.dirty = true;
@@ -1117,6 +1131,8 @@ impl ApplicationHandler for Host {
         };
         if appearance_ready
             && self.mod_compile.is_none()
+            && self.diagnostics_export.is_none()
+            && self.file_transfer.is_none()
             && self.play_requested_at.is_some_and(|at| {
                 matches!(self.game_files, GameFiles::Done)
                     || now.saturating_duration_since(at) >= MAX_FILE_WAIT
