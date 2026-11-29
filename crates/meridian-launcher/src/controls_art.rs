@@ -6,15 +6,16 @@
 //! them (`gui/bedrock/...` sprites); without them the controls keep Meridian's own look. Adapted
 //! from Starling's `crates/horizon-client/src/android_control_assets.rs` and its
 //! `packaging/android/bedrock-controls.json` at 5432370d5736.
+use crate::downloads::{self, Artifact, Checksum};
 use sha2::{Digest, Sha256};
 use std::{
-    fs,
-    io::{self, Read},
+    fs, io,
     path::{Component, Path},
-    time::Duration,
+    sync::{Mutex, atomic::AtomicBool},
 };
 
 const MANIFEST: &str = include_str!("../assets/bedrock-controls.json");
+static CACHE_WRITE: Mutex<()> = Mutex::new(());
 /// Larger than any control texture: a file claiming more is not one of them.
 const MAX_FILE: u64 = 1 << 20;
 
@@ -38,16 +39,11 @@ fn folder(resources: &Path) -> std::path::PathBuf {
     resources.join("assets/minecraft/textures/gui/bedrock")
 }
 
-/// Downloads what is missing or doesn't check out; the number of files fetched.
+/// Downloads what is missing or doesn't check out in parallel; the number of files fetched.
 pub fn fetch(resources: &Path) -> Result<usize, String> {
     let manifest = manifest()?;
     let target = folder(resources);
-    let agent = ureq::AgentBuilder::new()
-        .redirects(0)
-        .timeout_connect(Duration::from_secs(20))
-        .timeout_read(Duration::from_secs(30))
-        .build();
-    let mut fetched = 0;
+    let mut artifacts = Vec::new();
     for entry in &manifest.files {
         if verified(&target, entry) {
             continue;
@@ -64,24 +60,21 @@ pub fn fetch(resources: &Path) -> Result<usize, String> {
             "https://raw.githubusercontent.com/Mojang/bedrock-samples/{}/{source}",
             manifest.revision
         );
-        let mut bytes = Vec::new();
-        agent
-            .get(&url)
-            .call()
-            .map_err(|e| format!("{}: {e}", entry.path))?
-            .into_reader()
-            .take(entry.size + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("{}: {e}", entry.path))?;
-        if !checks_out(entry, &bytes) {
-            return Err(format!("{} did not match its checksum.", entry.path));
-        }
-        let file = target.join(&entry.path);
-        fs::create_dir_all(file.parent().ok_or("A control texture has no folder.")?)
-            .map_err(|e| e.to_string())?;
-        fs::write(&file, &bytes).map_err(|e| e.to_string())?;
-        fetched += 1;
+        artifacts.push(Artifact {
+            url,
+            path: target.join(&entry.path),
+            checksum: Checksum::Sha256(entry.sha256.clone()),
+            size: Some(entry.size),
+            allow_redirects: false,
+        });
     }
+    let fetched = if artifacts.is_empty() {
+        0
+    } else {
+        let downloader = downloads::shared()?;
+        let cancel = AtomicBool::new(false);
+        downloads::run(downloader.batch(&artifacts, 16, &cancel, true, None, None))?
+    };
     drop_stale_data_file(resources, &manifest, fetched).map_err(|e| e.to_string())?;
     Ok(fetched)
 }
@@ -90,14 +83,28 @@ pub fn fetch(resources: &Path) -> Result<usize, String> {
 /// Call on a background thread. Returns false when a usable file is already on disk.
 pub fn write_prepared_cache(resources: &Path) -> io::Result<bool> {
     use horizon_core::prepared_files;
+    let _guard = CACHE_WRITE.lock().unwrap_or_else(|e| e.into_inner());
     // The launcher atlas may still hold an open copy even after fetch unlinks a stale cache.
     if resources.join(prepared_files::FILE_NAME).is_file()
         && prepared_files::open(resources).is_some()
     {
         return Ok(false);
     }
-    prepared_files::write(resources)?;
+    prepared_files::write_with_readers(resources, 4)?;
     Ok(true)
+}
+
+pub(crate) fn rebuild_prepared_cache(resources: &Path) -> io::Result<()> {
+    use horizon_core::prepared_files;
+    let _guard = CACHE_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(error) = prepared_files::write_with_readers(resources, 4) {
+        eprintln!("Meridian: music and languages: cache rebuild failed: {error}");
+        match fs::remove_file(resources.join(prepared_files::FILE_NAME)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// The game reads `assets` from the prepared folder's `horizon-data.bin` when it has one, and
@@ -105,6 +112,7 @@ pub fn write_prepared_cache(resources: &Path) -> io::Result<bool> {
 /// Remove it when it lacks this artwork (or holds older bytes), so the writer includes it.
 fn drop_stale_data_file(resources: &Path, manifest: &Manifest, fetched: usize) -> io::Result<()> {
     use horizon_core::prepared_files;
+    let _guard = CACHE_WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(held) = prepared_files::files_under(&folder(resources)) else {
         return Ok(());
     };
@@ -189,6 +197,19 @@ mod tests {
                 .unwrap(),
             b"new art"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn concurrent_cache_rebuild_and_write_leave_a_valid_cache() {
+        let root = prepared(&[]);
+        std::thread::scope(|scope| {
+            let rebuild = scope.spawn(|| rebuild_prepared_cache(&root));
+            let write = scope.spawn(|| write_prepared_cache(&root));
+            rebuild.join().unwrap().unwrap();
+            write.join().unwrap().unwrap();
+        });
+        assert!(horizon_core::prepared_files::open(&root.join("assets/..")).is_some());
         fs::remove_dir_all(root).unwrap();
     }
 

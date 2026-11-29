@@ -7,6 +7,7 @@ fn main() {
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
     write_env_file("MERIDIAN_WASM_STD", &out_dir.join("horizon-wasm-std.wasm"));
     write_env_file("MERIDIAN_BUILTIN_LOGICAL_ZOOM", &out_dir.join("logical_zoom.hmod"));
+    write_env_file("MERIDIAN_EXPORTERS_ZIP", &out_dir.join("exporters.zip"));
 }
 
 fn write_env_file(var: &str, out: &std::path::Path) {

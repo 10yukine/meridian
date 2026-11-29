@@ -298,6 +298,12 @@ impl Assets {
         })
     }
 
+    /// Marks destination paths that the caller already downloaded and SHA-1 checked directly
+    /// into the prepared folder, so `copy_all` skips reading and copying them again.
+    pub(crate) fn mark_verified(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        self.verified.extend(paths);
+    }
+
     /// Preserve indexed replacements instead of overwriting them with JAR placeholders.
     pub(crate) fn imported(&mut self, name: &str) -> Result<bool, String> {
         let Some(name) = name.strip_prefix("assets/") else {
@@ -381,16 +387,17 @@ fn copy_indexed(
         let relative = artifacts::safe_relative(name)
             .ok_or_else(|| format!("Unsafe asset name {name:?} in the asset index"))?;
         let source = object_path(&assets.store, hash)?;
-        if later_asset(name) && !source.is_file() {
+        let destination = assets.target.join("assets").join(relative);
+        let preverified = assets.verified.contains(&destination);
+        if !preverified && later_asset(name) && !source.is_file() {
             return Ok(None);
         }
-        let destination = assets.target.join("assets").join(relative);
         let import = crate::files::Import::stage(
             &source,
             &destination,
             hash,
             "sha1",
-            assets.verified.contains(&destination),
+            preverified,
         )
         .map_err(|error| {
             if !source.is_file() {

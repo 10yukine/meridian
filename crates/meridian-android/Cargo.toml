@@ -21,6 +21,7 @@ horizon-guest-stack = { path = "../horizon-guest-stack" }
 horizon-mod-wasm = { path = "../horizon-mod-wasm" }
 jni = "0.21"
 winit = { version = "0.30.13", features = ["android-native-activity"] }
+zip = { version = "9.1.3", default-features = false, features = ["deflate"] }
 
 [lints]
 workspace = true

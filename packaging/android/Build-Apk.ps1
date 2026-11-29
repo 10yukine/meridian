@@ -74,6 +74,7 @@ if (!$LibraryPath) {
     $previousRelease = $env:MERIDIAN_RELEASE
     $previousWasmStd = $env:MERIDIAN_WASM_STD
     $previousLogicalZoom = $env:MERIDIAN_BUILTIN_LOGICAL_ZOOM
+    $previousExportersZip = $env:MERIDIAN_EXPORTERS_ZIP
     Push-Location -LiteralPath $root
     try {
         $env:ANDROID_NDK_HOME = $ndk
@@ -110,6 +111,55 @@ if (!$LibraryPath) {
         Copy-Item -LiteralPath (Join-Path $logicalZoomDir 'target/horizon-mod/logical_zoom.hmod') -Destination $logicalZoom -Force
         $env:MERIDIAN_BUILTIN_LOGICAL_ZOOM = $logicalZoom
 
+        $exportersZip = Join-Path $cargoOutput 'exporters.zip'
+        if (Test-Path -LiteralPath $exportersZip -PathType Leaf) {
+            Remove-Item -LiteralPath $exportersZip -Force
+        }
+        try {
+            cargo build --locked -p horizon-prepare --target-dir $cargoOutput
+            $prepareExe = Join-Path $cargoOutput 'debug/horizon-prepare.exe'
+            $compileOut = & $prepareExe compile-exporters --root $root
+            $exportersDir = ($compileOut | Select-Object -Last 1).Trim()
+            $exportersManifest = Join-Path $exportersDir 'manifest.json'
+            if (!(Test-Path -LiteralPath $exportersManifest -PathType Leaf)) {
+                throw "Missing exporters manifest: $exportersManifest"
+            }
+            $manifestJson = Get-Content -LiteralPath $exportersManifest -Raw | ConvertFrom-Json -AsHashtable
+            $classes = $manifestJson['classes']
+            if (!$classes -or $classes.Count -eq 0) {
+                throw "Empty exporter bundle at $exportersDir"
+            }
+            $archive = [IO.Compression.ZipFile]::Open($exportersZip, [IO.Compression.ZipArchiveMode]::Create)
+            try {
+                [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                    $archive, $exportersManifest, 'manifest.json',
+                    [IO.Compression.CompressionLevel]::Optimal
+                ) | Out-Null
+                foreach ($name in $classes.Keys) {
+                    if ($name.Contains('..') -or $name.Contains('\') -or
+                        ((!$name.StartsWith('server/dev/horizonlab/parity/') -and !$name.StartsWith('client/dev/horizonlab/parity/')) -or !$name.EndsWith('.class'))) {
+                        throw "Non-Horizon class in exporter bundle: $name"
+                    }
+                    $classPath = Join-Path $exportersDir $name
+                    [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                        $archive, $classPath, $name,
+                        [IO.Compression.CompressionLevel]::Optimal
+                    ) | Out-Null
+                }
+            } finally {
+                $archive.Dispose()
+            }
+            $env:MERIDIAN_EXPORTERS_ZIP = $exportersZip
+        } catch {
+            if (Test-Path -LiteralPath $exportersZip -PathType Leaf) {
+                Remove-Item -LiteralPath $exportersZip -Force
+            }
+            if ($Release) {
+                throw
+            }
+            Write-Warning "Precompiled exporters skipped: $($_.Exception.Message)"
+        }
+
         cargo ndk -t arm64-v8a -P 26 build --locked -p meridian-android --profile $Profile --target-dir $cargoOutput
     } finally {
         $env:ANDROID_NDK_HOME = $previousNdk
@@ -117,6 +167,7 @@ if (!$LibraryPath) {
         $env:MERIDIAN_RELEASE = $previousRelease
         $env:MERIDIAN_WASM_STD = $previousWasmStd
         $env:MERIDIAN_BUILTIN_LOGICAL_ZOOM = $previousLogicalZoom
+        $env:MERIDIAN_EXPORTERS_ZIP = $previousExportersZip
         Pop-Location
     }
     $LibraryPath = Join-Path $cargoOutput "aarch64-linux-android/$Profile/libmeridian.so"

@@ -111,6 +111,7 @@ struct Host {
     play_requested_at: Option<Instant>,
     started: Instant,
     shown: bool,
+    runtime_warmed: bool,
     error: Option<Box<dyn std::error::Error>>,
 }
 
@@ -175,6 +176,7 @@ pub fn run(root: &std::path::Path) -> Result<bool> {
         play_requested_at: None,
         started,
         shown: false,
+        runtime_warmed: false,
         error: None,
     };
     super::event_loop::new_event_loop()?.run_app(&mut host)?;
@@ -445,6 +447,7 @@ impl Host {
     fn warm_mods_in_background(&mut self) {
         if !self.shown
             || self.mod_compile.is_some()
+            || self.screen.backend().runtime_busy()
             || matches!(
                 self.screen.backend().setup(),
                 Setup::Running(p) if p.stage == Stage::Prepare
@@ -969,6 +972,10 @@ impl ApplicationHandler for Host {
         self.poll_file_transfer();
         self.pad_input(event_loop, seconds);
         self.prepare_game_files();
+        if self.shown && !self.runtime_warmed {
+            self.runtime_warmed = true;
+            self.screen.backend().warm_runtime();
+        }
         self.warm_mods_in_background();
         if matches!(&self.game_files, GameFiles::Writing(job) if job.is_finished()) {
             self.game_files = GameFiles::Done;

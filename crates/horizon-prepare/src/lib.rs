@@ -640,7 +640,7 @@ pub fn prepare_for_launcher(
     log: Log,
     progress: Progress,
     jdk: Option<java::Jdk>,
-    finish_assets: impl FnOnce() -> Result<(), String> + Send,
+    finish_assets: impl FnOnce() -> Result<std::collections::HashSet<PathBuf>, String> + Send,
 ) -> Result<PathBuf, String> {
     prepare_impl(
         options,
@@ -654,7 +654,7 @@ pub fn prepare_for_launcher(
 enum Mode<'a> {
     Prepare,
     Compile,
-    Launcher(pool::Lane<'a, ()>),
+    Launcher(pool::Lane<'a, std::collections::HashSet<PathBuf>>),
 }
 
 fn prepare_impl(
@@ -695,6 +695,7 @@ fn prepare_impl(
             &options.inputs,
             options.server_jar.as_deref(),
             false,
+            options.server_jar.is_none(),
             log,
         )?,
         None => {
@@ -729,9 +730,14 @@ fn prepare_impl(
     };
     let manifest_path = resources.join("horizon-resources.json");
     let oracle = root.join(PARITY).join("VanillaHeightmapOracle.java");
-    let jar_hashes = pool::map(&[&found.jars["client"], &found.jars["server"]], |jar| {
-        digest(jar, "sha256")
-    })?;
+    let jar_hashes = if found.jars["client"] == found.jars["server"] {
+        let hash = digest(&found.jars["client"], "sha256")?;
+        vec![hash.clone(), hash]
+    } else {
+        pool::map(&[&found.jars["client"], &found.jars["server"]], |jar| {
+            digest(jar, "sha256")
+        })?
+    };
     let origin = Value::Object(vec![
         ("minecraft".into(), Value::Str(lock.version.clone())),
         ("client_sha256".into(), Value::Str(jar_hashes[0].clone())),
@@ -847,7 +853,7 @@ fn steps(
     lock: &artifacts::Lock,
     oracle: &Path,
     minecraft: Option<&Path>,
-    finish_assets: Option<pool::Lane<'_, ()>>,
+    finish_assets: Option<pool::Lane<'_, std::collections::HashSet<PathBuf>>>,
 ) -> Result<(), String> {
     let root = &run.resources;
     let repo = &run.root;
@@ -857,7 +863,7 @@ fn steps(
     run.stage();
     let block_tags = "data/minecraft/tags/block/";
     let tags = json_resources(&mut open_zip(&run.server)?, block_tags)?;
-    if tags != json_resources(&mut open_zip(&run.client)?, block_tags)? {
+    if run.server != run.client && tags != json_resources(&mut open_zip(&run.client)?, block_tags)? {
         return Err("Reference block tags disagree".into());
     }
     write_json(&root.join("block-tags.json"), &tags)?;
@@ -1033,14 +1039,18 @@ fn steps(
             let export = run.local.join("horizon-client-health");
             mkdir(&export)?;
             let mut server = open_zip(&run.server)?;
-            let mut client = open_zip(&run.client)?;
+            let mut client = (run.server != run.client)
+                .then(|| open_zip(&run.client))
+                .transpose()?;
             for (file, prefix) in [
                 ("types.json", "data/minecraft/damage_type/"),
                 ("tags.json", "data/minecraft/tags/damage_type/"),
             ] {
                 let resources = json_resources(&mut server, prefix)?;
-                if resources != json_resources(&mut client, prefix)? {
-                    return Err("Reference damage resources disagree".into());
+                if let Some(client) = &mut client {
+                    if resources != json_resources(client, prefix)? {
+                        return Err("Reference damage resources disagree".into());
+                    }
                 }
                 write_json(&export.join(file), &resources)?;
             }
@@ -1324,8 +1334,10 @@ fn steps(
         worldgen_bundles(run)?;
         if let Some(finish) = finish_assets {
             (run.log)("Waiting for game asset downloads");
-            finish()?;
-            indexed?.copy_all(run.log)?;
+            let verified = finish()?;
+            let mut indexed = indexed?;
+            indexed.mark_verified(verified);
+            indexed.copy_all(run.log)?;
         }
         Ok(vec![
             (
@@ -1586,7 +1598,10 @@ fn worldgen_bundles(run: &Run) -> Result<(), String> {
     mkdir(&out)?;
     // Structure templates: gzip NBT files under structure/<namespace>/<path>.nbt.
     let prefix = "data/minecraft/structure/";
-    let (server, client) = (open_zip(&run.server)?, open_zip(&run.client)?);
+    let server = open_zip(&run.server)?;
+    let client = (run.server != run.client)
+        .then(|| open_zip(&run.client))
+        .transpose()?;
     // zip_names gives each name once.
     let templates: Vec<String> = zip_names(&server)?
         .into_iter()
@@ -1600,9 +1615,11 @@ fn worldgen_bundles(run: &Run) -> Result<(), String> {
     pool::map(&WORLDGEN_BUNDLES, |(name, path)| {
         let prefix = format!("data/minecraft/{path}/");
         let resources = json_resources(&mut server.clone(), &prefix)?;
-        if resources.as_object().is_none_or(<[_]>::is_empty)
-            || resources != json_resources(&mut client.clone(), &prefix)?
-        {
+        let mismatch = match &client {
+            Some(client) => resources != json_resources(&mut client.clone(), &prefix)?,
+            None => false,
+        };
+        if resources.as_object().is_none_or(<[_]>::is_empty) || mismatch {
             return Err(format!("Reference worldgen resources disagree: {path}"));
         }
         write_text(

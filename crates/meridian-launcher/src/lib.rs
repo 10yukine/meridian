@@ -288,6 +288,13 @@ pub trait Backend: Send {
         Ok(None)
     }
     fn setup(&self) -> Setup;
+    /// Starts warming the platform runtime (for example, Android OpenJDK) in the background
+    /// before Install is tapped.
+    fn warm_runtime(&self) {}
+    /// Whether background runtime unpacking is currently occupying the CPU.
+    fn runtime_busy(&self) -> bool {
+        false
+    }
     /// Starts setup, or retries it after a failure.
     fn start_setup(&mut self);
     fn cancel_setup(&mut self);
@@ -515,6 +522,7 @@ mod tests {
 mod account;
 pub mod controls_art;
 pub mod diagnostics;
+mod downloads;
 mod ely;
 pub mod files;
 pub mod game_settings;

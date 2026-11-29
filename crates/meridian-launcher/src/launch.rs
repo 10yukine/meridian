@@ -117,12 +117,29 @@ pub fn resources_dir(root: &Path) -> PathBuf {
 }
 
 /// Removes what only preparing used and the next preparation rebuilds without a download: the
-/// data generator's output (its reports sit beside the resources) and, for every Minecraft
-/// version, the preparer's copies of the jars and libraries (imported again from the download
-/// cache). About 340 MB for 26.3. Worlds, accounts, settings and the prepared resources stay.
+/// data generator's output (its reports sit beside the resources), leftover per-exporter scratch
+/// folders/worker logs, and, for every Minecraft version, the preparer's copies of the jars and
+/// libraries (imported again from the download cache). Worlds, accounts, settings and the
+/// prepared resources stay.
 pub fn drop_prepare_scratch(root: &Path) {
     let local = root.join(".local");
-    let mut scratch = vec![local.join("datagen")];
+    let mut scratch = vec![
+        local.join("datagen"),
+        local.join("block-behaviours"),
+        local.join("command-registries"),
+        local.join("creative-inventory"),
+        local.join("datafix-tables"),
+        local.join("entity-models"),
+        local.join("entity-types"),
+        local.join("gameplay-facts"),
+        local.join("horizon-client-block-behavior"),
+        local.join("horizon-client-collision"),
+        local.join("horizon-client-health"),
+        local.join("horizon-client-motion"),
+        local.join("horizon-client-render"),
+        local.join("horizon-client-structures"),
+        local.join("mob-data"),
+    ];
     // What a [`free_install_cache`] cut short (the app closed) left to delete.
     scratch.extend(install_cache(root).map(|dir| dir.with_extension(FREEING)));
     if let Ok(versions) = fs::read_dir(local.join("minecraft")) {
@@ -135,6 +152,16 @@ pub fn drop_prepare_scratch(root: &Path) {
             && e.kind() != io::ErrorKind::NotFound
         {
             eprintln!("Meridian: {} not removed: {e}", dir.display());
+        }
+    }
+    for log_name in [
+        "client-worker.log",
+        "server-worker.log",
+        "server-blocks-worker.log",
+    ] {
+        let log_path = local.join(log_name);
+        if let Err(e) = remove(&log_path) {
+            eprintln!("Meridian: {} not removed: {e}", log_path.display());
         }
     }
 }
@@ -484,6 +511,9 @@ mod tests {
         };
         let gone = [
             ".local/datagen/out/reports/items.json",
+            ".local/horizon-client-block-behavior/stamp.json",
+            ".local/gameplay-facts/classes/Placeholder.class",
+            ".local/server-worker.log",
             ".local/minecraft/26.3/jars/client.jar",
             ".local/minecraft/26.3/libraries/a/b.jar",
             ".local/minecraft/26.4/jars/server.jar",

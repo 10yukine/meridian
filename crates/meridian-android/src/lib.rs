@@ -40,6 +40,8 @@ static MAIN_STACK_AT_LOAD: extern "C" fn() = {
 const WASM_STD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/horizon-wasm-std.wasm"));
 /// Built-in Logical Zoom mod package, built with this library (`build.rs`); empty when none was supplied.
 const BUILTIN_LOGICAL_ZOOM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/logical_zoom.hmod"));
+/// Precompiled original Horizon exporter classes (`build.rs`); empty when skipped in dev builds.
+const PRECOMPILED_EXPORTERS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/exporters.zip"));
 
 fn carry_file(path: &Path, bytes: &[u8]) -> Option<std::path::PathBuf> {
     if bytes.is_empty() {
@@ -79,6 +81,110 @@ fn carry_builtin_mods(home: &Path) {
         &home.join(launch::BUILTIN_MODS_DIR).join("logical_zoom.hmod"),
         BUILTIN_LOGICAL_ZOOM,
     );
+}
+
+/// Unpacks bundled precompiled Horizon exporters into `<home>/exporters` when missing or stale,
+/// so first install skips compiling `.java` files with `javac` on the phone.
+fn carry_exporters(home: &Path) {
+    if PRECOMPILED_EXPORTERS.is_empty() {
+        return;
+    }
+    let mut archive = match zip::ZipArchive::new(std::io::Cursor::new(PRECOMPILED_EXPORTERS)) {
+        Ok(archive) => archive,
+        Err(error) => {
+            eprintln!("Meridian: precompiled exporters archive invalid: {error}");
+            return;
+        }
+    };
+    let manifest_bytes = {
+        let mut entry = match archive.by_name("manifest.json") {
+            Ok(entry) => entry,
+            Err(error) => {
+                eprintln!("Meridian: precompiled exporters lack manifest.json: {error}");
+                return;
+            }
+        };
+        let mut bytes = Vec::new();
+        if let Err(error) = std::io::Read::read_to_end(&mut entry, &mut bytes) {
+            eprintln!("Meridian: cannot read precompiled exporter manifest: {error}");
+            return;
+        }
+        bytes
+    };
+    let dest = home.join("exporters");
+    if std::fs::read(dest.join("manifest.json")).is_ok_and(|current| current == manifest_bytes)
+        && dest.join("server").is_dir()
+    {
+        return;
+    }
+    let staging = home.join("exporters.part");
+    if staging.exists() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    for index in 0..archive.len() {
+        let mut entry = match archive.by_index(index) {
+            Ok(entry) => entry,
+            Err(error) => {
+                eprintln!("Meridian: cannot read exporter entry {index}: {error}");
+                let _ = std::fs::remove_dir_all(&staging);
+                return;
+            }
+        };
+        let name = match entry.name() {
+            Ok(name) => name.into_owned(),
+            Err(error) => {
+                eprintln!("Meridian: invalid exporter entry name {index}: {error}");
+                let _ = std::fs::remove_dir_all(&staging);
+                return;
+            }
+        };
+        if entry.is_dir() {
+            continue;
+        }
+        let valid_name = !name.contains("..")
+            && !name.contains('\\')
+            && (name == "manifest.json"
+                || ((name.starts_with("server/dev/horizonlab/parity/")
+                    || name.starts_with("client/dev/horizonlab/parity/"))
+                    && name.ends_with(".class")));
+        if !valid_name {
+            eprintln!("Meridian: refused unexpected exporter entry {name:?}");
+            let _ = std::fs::remove_dir_all(&staging);
+            return;
+        }
+        let target = staging.join(&name);
+        if let Some(parent) = target.parent()
+            && let Err(error) = std::fs::create_dir_all(parent)
+        {
+            eprintln!("Meridian: cannot create {}: {error}", parent.display());
+            let _ = std::fs::remove_dir_all(&staging);
+            return;
+        }
+        let mut out = match std::fs::File::create(&target) {
+            Ok(file) => file,
+            Err(error) => {
+                eprintln!("Meridian: cannot create {}: {error}", target.display());
+                let _ = std::fs::remove_dir_all(&staging);
+                return;
+            }
+        };
+        if let Err(error) = std::io::copy(&mut entry, &mut out) {
+            eprintln!("Meridian: cannot unpack {}: {error}", target.display());
+            let _ = std::fs::remove_dir_all(&staging);
+            return;
+        }
+    }
+    if dest.exists()
+        && let Err(error) = std::fs::remove_dir_all(&dest)
+    {
+        eprintln!("Meridian: cannot replace old {}: {error}", dest.display());
+        let _ = std::fs::remove_dir_all(&staging);
+        return;
+    }
+    if let Err(error) = std::fs::rename(&staging, &dest) {
+        eprintln!("Meridian: cannot publish {}: {error}", dest.display());
+        let _ = std::fs::remove_dir_all(&staging);
+    }
 }
 
 /// The game runs in this process: an exit before it returns is a crash (the crash handler and the
@@ -156,6 +262,7 @@ fn android_main(app: AndroidApp) {
         horizon_mod_wasm::precompile_installed,
     );
     carry_builtin_mods(&home);
+    carry_exporters(&home);
     // The launcher and the game each run in a process of their own (winit makes one event loop
     // per process); `launch.json` says which this one is (docs/launcher-spec.md, "Hand-off").
     let launch = launch::take(&home);

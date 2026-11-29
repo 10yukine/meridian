@@ -12,6 +12,34 @@ use std::collections::BTreeMap;
 const INDEX: &str = "https://horizon-rust.github.io/horizon-mods/index.json";
 const GAME: &str = "26.3";
 
+fn fetch(
+    agent: &ureq::Agent,
+    url: &str,
+    max_bytes: u64,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(u64),
+) -> Result<Vec<u8>, String> {
+    cancelled(cancel)?;
+    if !url.starts_with("https://") {
+        return Err("Setup requires HTTPS downloads.".into());
+    }
+    let mut reader = agent.get(url).call().map_err(|e| e.to_string())?.into_reader();
+    let mut data = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        cancelled(cancel)?;
+        let got = reader.read(&mut chunk).map_err(|e| e.to_string())?;
+        if got == 0 {
+            return Ok(data);
+        }
+        if data.len() as u64 + got as u64 > max_bytes {
+            return Err("Download exceeds the size limit.".into());
+        }
+        data.extend_from_slice(&chunk[..got]);
+        progress(got as u64);
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Entry {
     id: String,

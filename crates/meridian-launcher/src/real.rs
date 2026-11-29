@@ -19,8 +19,6 @@ mod skin_slots;
 
 const LOCK: &str = include_str!("../../../research-lock.json");
 const EXPORTER_SOURCES: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/exporters.rs"));
-const MAX_DOWNLOAD: u64 = 256 * 1024 * 1024;
-const DOWNLOAD_JOBS: usize = 16;
 /// [`Real::reclaimable`] while the install cache is being measured.
 const MEASURING: u64 = u64::MAX;
 /// A [`fetch_later`] is running: one at a time, and the install cache stays until it's done.
@@ -122,6 +120,8 @@ pub struct Real {
     heads: heads::Cache,
     skin_slots: skin_slots::Store,
     profiles: profiles::Store,
+    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+    java_warm: Arc<android::JavaWarm>,
     /// [`crate::RELEASE`], kept here so tests can be a release build.
     release: bool,
 }
@@ -168,6 +168,8 @@ impl Real {
             heads: heads::Cache::default(),
             skin_slots: skin_slots::Store::default(),
             profiles,
+            #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+            java_warm: Arc::new(android::JavaWarm::new()),
             release: crate::RELEASE,
         };
         if !lang_ready {
@@ -290,6 +292,8 @@ impl Drop for Real {
         self.cancel_sign_in();
         self.cancel_setup();
         self.later_cancel.store(true, Relaxed);
+        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+        self.java_warm.cancel();
     }
 }
 
@@ -517,6 +521,24 @@ impl Backend for Real {
         self.profiles.remove_mod(profile, id)
     }
 
+    fn warm_runtime(&self) {
+        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+        if !self.base_ready.load(Relaxed) {
+            self.java_warm.start_if_needed(self.root.clone());
+        }
+    }
+
+    fn runtime_busy(&self) -> bool {
+        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+        {
+            self.java_warm.is_unpacking()
+        }
+        #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+        {
+            false
+        }
+    }
+
     fn install_profile(&mut self, id: &str) {
         if matches!(self.setup(), Setup::Running(_))
             || (id == VANILLA && self.base_ready.load(Relaxed))
@@ -551,13 +573,21 @@ impl Backend for Real {
         let base_ready = self.base_ready.clone();
         let reclaimable = self.reclaimable.clone();
         let later_cancel = self.later_cancel.clone();
+        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+        let java_warm = self.java_warm.clone();
         stage(&setup, Stage::Check, None);
         let worker = std::thread::Builder::new()
             .name("launcher-setup".into())
             .spawn(move || {
                 let result: Result<(), String> = (|| {
                     if !base_ready.load(Relaxed) {
-                        prepare(&root, &setup, &cancel)?;
+                        prepare(
+                            &root,
+                            &setup,
+                            &cancel,
+                            #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+                            &java_warm,
+                        )?;
                         base_ready.store(true, Relaxed);
                         spawn_later(root.clone(), later_cancel);
                         // Installing filled the cache again.
@@ -600,6 +630,8 @@ impl Backend for Real {
 
     fn cancel_setup(&mut self) {
         self.setup_cancel.store(true, Relaxed);
+        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+        self.java_warm.cancel();
     }
 
     fn reclaimable(&self) -> Option<u64> {
@@ -1017,38 +1049,6 @@ fn cancelled(cancel: &AtomicBool) -> Result<(), String> {
     }
 }
 
-fn fetch(
-    agent: &ureq::Agent,
-    url: &str,
-    max_bytes: u64,
-    cancel: &AtomicBool,
-    mut progress: impl FnMut(u64),
-) -> Result<Vec<u8>, String> {
-    cancelled(cancel)?;
-    if !url.starts_with("https://") {
-        return Err("Setup requires HTTPS downloads.".into());
-    }
-    let mut reader = agent
-        .get(url)
-        .call()
-        .map_err(|e| e.to_string())?
-        .into_reader();
-    let mut data = Vec::new();
-    let mut chunk = [0u8; 64 * 1024];
-    loop {
-        cancelled(cancel)?;
-        let got = reader.read(&mut chunk).map_err(|e| e.to_string())?;
-        if got == 0 {
-            return Ok(data);
-        }
-        if data.len() as u64 + got as u64 > max_bytes {
-            return Err("Download exceeds the size limit.".into());
-        }
-        data.extend_from_slice(&chunk[..got]);
-        progress(got as u64);
-    }
-}
-
 /// [`fetch_later`] on a thread of its own, once the game is ready.
 fn spawn_later(root: PathBuf, cancel: Arc<AtomicBool>) {
     let _ = std::thread::Builder::new()
@@ -1079,29 +1079,15 @@ fn fetch_later(root: &Path, cancel: &AtomicBool) -> Result<(), String> {
     }
     let game = root.join(".local/launcher-downloads");
     let assets = mojang::later_assets(&pins.version, &game)?;
-    // Fewer at once than the first install: this runs while the player browses the launcher.
-    let agent = ureq::AgentBuilder::new()
-        .max_idle_connections_per_host(LATER_JOBS)
-        .timeout_read(Duration::from_secs(20))
-        .timeout_connect(Duration::from_secs(10))
-        .build();
-    let download = |url: &str| fetch(&agent, url, MAX_DOWNLOAD, cancel, |_| {});
-    assets.download(LATER_JOBS, &download, cancel, &|_| {})?;
+    assets.download_later(LATER_JOBS, cancel)?;
     cancelled(cancel)?;
     let log = |line: &str| eprintln!("Meridian: music and languages: {line}");
     horizon_prepare::sounds(root, Some(&game), &log)?;
     horizon_prepare::languages(root, Some(&game), &log)?;
     drop_asset_objects(&game);
-    // The game's data file lists only what was there when it was written: the languages added
-    // since read as missing (its language list showed English alone). Without the file the next
-    // start reads the folder, and a new one is written with them.
-    let data = resources.join(horizon_core::prepared_files::FILE_NAME);
-    match fs::remove_file(&data) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            return Err(format!("{}: {e}", data.display()));
-        }
-        _ => {}
-    }
+    // Rebuild `horizon-data.bin` atomically with all newly imported languages instead of deleting it
+    // and forcing the next game launch to scan thousands of loose files.
+    controls_art::rebuild_prepared_cache(&resources).map_err(|e| e.to_string())?;
     sources::write_file(&done, b"")
 }
 
@@ -1117,14 +1103,16 @@ fn drop_asset_objects(game: &Path) {
     }
 }
 
-const LATER_JOBS: usize = 4;
+const LATER_JOBS: usize = 8;
 
-fn prepare(root: &Path, state: &Mutex<Setup>, cancel: &AtomicBool) -> Result<(), String> {
+fn prepare(
+    root: &Path,
+    state: &Arc<Mutex<Setup>>,
+    cancel: &Arc<AtomicBool>,
+    #[cfg(all(target_os = "android", target_arch = "aarch64"))] java_warm: &Arc<android::JavaWarm>,
+) -> Result<(), String> {
     let lock: serde_json::Value = serde_json::from_str(LOCK).map_err(|e| e.to_string())?;
     let pins = sources::Pins::read(&lock).ok_or("Missing Minecraft version pins.")?;
-    let server_sha1 = lock["minecraft"]["server_sha1"]
-        .as_str()
-        .ok_or("Missing server checksum.")?;
     let resources = horizon_prepare::resources_dir(root, &pins.version, None);
     fs::create_dir_all(root).map_err(|e| e.to_string())?;
     sources::write_file(&root.join("research-lock.json"), LOCK.as_bytes())?;
@@ -1137,20 +1125,18 @@ fn prepare(root: &Path, state: &Mutex<Setup>, cancel: &AtomicBool) -> Result<(),
         Stage::Download,
         Some("Downloading Minecraft files".into()),
     );
-    let agent = ureq::AgentBuilder::new()
-        .max_idle_connections_per_host(DOWNLOAD_JOBS)
-        .timeout_read(Duration::from_secs(20))
-        .timeout_connect(Duration::from_secs(10))
-        .build();
-    let meter = || {
-        let started = Instant::now();
-        move |bytes| {
-            if let Setup::Running(progress) = &mut *state.lock().unwrap() {
+    let started = Instant::now();
+    let on_bytes: downloads::ProgressFn = {
+        let state = Arc::clone(state);
+        Arc::new(move |bytes| {
+            if let Setup::Running(progress) = &mut *state.lock().unwrap()
+                && progress.stage == Stage::Download
+            {
                 progress.done += bytes;
                 progress.bytes_per_second =
                     (progress.done as f64 / started.elapsed().as_secs_f64().max(0.1)) as u64;
             }
-        }
+        })
     };
     let game = root.join(".local/launcher-downloads");
     let os = if cfg!(windows) {
@@ -1160,10 +1146,12 @@ fn prepare(root: &Path, state: &Mutex<Setup>, cancel: &AtomicBool) -> Result<(),
     } else {
         "linux"
     };
-    let report = meter();
-    let download = |url: &str| fetch(&agent, url, MAX_DOWNLOAD, cancel, report);
-    // Android's Java downloads beside the game files: alone, its one file used half the link
-    // (A14: 2.3 MB/s, against 3.4 MB/s for the game files). The bar counts both.
+    let note_log = |note: String| {
+        if let Setup::Running(progress) = &mut *state.lock().unwrap() {
+            progress.note = Some(note);
+        }
+    };
+    let plan = mojang::plan_game(&pins, &game, &resources, os, cancel, &note_log)?;
     #[cfg(all(target_os = "android", target_arch = "aarch64"))]
     let java_bytes = if android::installed(root) {
         0
@@ -1172,99 +1160,108 @@ fn prepare(root: &Path, state: &Mutex<Setup>, cancel: &AtomicBool) -> Result<(),
     };
     #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
     let java_bytes = 0;
-    let (jdk, assets) = std::thread::scope(|scope| {
-        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
-        let java = scope.spawn(|| android::install(root, &agent, cancel, report));
-        #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
-        let _ = scope;
-        let assets = mojang::download_game(
-            &pins,
-            &game,
-            os,
-            server_sha1,
-            DOWNLOAD_JOBS,
-            &download,
-            cancel,
-            &|note| {
-                if let Setup::Running(progress) = &mut *state.lock().unwrap() {
-                    progress.note = Some(note);
-                }
-            },
-            &|total| sized(state, java_bytes + total),
-        );
-        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
-        let jdk = Some(
-            java.join()
-                .map_err(|_| "The Java download stopped unexpectedly".to_owned())??,
-        );
-        #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
-        let jdk = None;
-        Ok::<_, String>((jdk, assets?))
-    })?;
-    cancelled(cancel)?;
-    stage(
-        state,
-        Stage::Verify,
-        Some("Checking downloaded files".into()),
-    );
-    let server = game
-        .join("versions")
-        .join(&pins.version)
-        .join(format!("{}-server.jar", pins.version));
-    if sources::sha1_file(&server).as_deref() != Some(server_sha1) {
-        return Err("Minecraft server checksum mismatch.".into());
+    sized(state, java_bytes + plan.pending_bytes);
+
+    let asset_pacer = Arc::new(downloads::Pacer::new(8, 32));
+    let asset_abort = AtomicBool::new(false);
+    struct AbortOnDrop<'a>(&'a AtomicBool, bool);
+    impl Drop for AbortOnDrop<'_> {
+        fn drop(&mut self) {
+            if self.1 {
+                self.0.store(true, Relaxed);
+            }
+        }
     }
 
-    stage(
-        state,
-        Stage::Prepare,
-        Some("Preparing game resources".into()),
-    );
-    for (relative, contents) in EXPORTER_SOURCES {
-        let path = root.join(relative);
-        if fs::read(&path).as_deref().ok() != Some(*contents) {
-            sources::write_file(&path, contents)?;
-        }
-    }
-    let options = horizon_prepare::Options {
-        root: root.to_owned(),
-        import: true,
-        minecraft_dir: Some(game.clone()),
-        server_jar: Some(server),
-        java_home: None,
-        inputs: Default::default(),
-        output: None,
-    };
-    let log = |line: &str| {
-        eprintln!("Meridian: prepare: {line}");
-        if let Setup::Running(progress) = &mut *state.lock().unwrap() {
-            progress.note = Some(line.into());
-        }
-    };
-    let progress = |fraction: f32| {
-        if let Setup::Running(progress) = &mut *state.lock().unwrap() {
-            progress.total = 100;
-            progress.done = (fraction * 100.0) as u64;
-        }
-    };
-    let made = std::thread::scope(|scope| {
-        let worker = scope.spawn(|| {
-            // The main progress counter now belongs to preparation, so asset bytes don't
-            // advance it. Each downloaded object is still verified and kept on cancellation.
-            let fetch_asset = |url: &str| fetch(&agent, url, MAX_DOWNLOAD, cancel, |_| {});
-            assets.download(DOWNLOAD_JOBS, &fetch_asset, cancel, &|_| {})
+    let made = std::thread::scope(|scope| -> Result<PathBuf, String> {
+        let mut abort_guard = AbortOnDrop(&asset_abort, true);
+        let asset_worker = scope.spawn(|| {
+            plan.assets
+                .download_paced(asset_pacer.clone(), cancel, &asset_abort)
         });
+
+        let jdk = std::thread::scope(|dl_scope| {
+            #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+            let java = dl_scope.spawn(|| java_warm.ensure_jdk(root, cancel, Arc::clone(&on_bytes)));
+            #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+            let _ = dl_scope;
+            mojang::download_game_files(&plan, cancel, Arc::clone(&on_bytes), &note_log)?;
+            #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+            let jdk = Some(
+                java.join()
+                    .map_err(|_| "The Java download stopped unexpectedly".to_owned())??,
+            );
+            #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+            let jdk = None;
+            Ok::<_, String>(jdk)
+        })?;
+        cancelled(cancel)?;
+        // JARs + JRE finished: unleash full HTTP/2 parallelism for remaining `now` assets.
+        asset_pacer.ramp();
+
+        stage(
+            state,
+            Stage::Verify,
+            Some("Checking downloaded files".into()),
+        );
+        let client_jar = game
+            .join("versions")
+            .join(&pins.version)
+            .join(format!("{}.jar", pins.version));
+        if !client_jar.is_file() {
+            return Err("Minecraft client jar is missing.".into());
+        }
+
+        stage(
+            state,
+            Stage::Prepare,
+            Some("Preparing game resources".into()),
+        );
+        for (relative, contents) in EXPORTER_SOURCES {
+            let path = root.join(relative);
+            if fs::read(&path).as_deref().ok() != Some(*contents) {
+                sources::write_file(&path, contents)?;
+            }
+        }
+        let options = horizon_prepare::Options {
+            root: root.to_owned(),
+            import: true,
+            minecraft_dir: Some(game.clone()),
+            server_jar: None,
+            java_home: None,
+            inputs: Default::default(),
+            output: None,
+        };
+        let log = |line: &str| {
+            eprintln!("Meridian: prepare: {line}");
+            if let Setup::Running(progress) = &mut *state.lock().unwrap() {
+                progress.note = Some(line.into());
+            }
+        };
+        let progress = |fraction: f32| {
+            if let Setup::Running(progress) = &mut *state.lock().unwrap() {
+                progress.total = 100;
+                progress.done = (fraction * 100.0) as u64;
+            }
+        };
+        // Disarm early abort only as we move ownership into `finish_assets` (`prepare_for_launcher`
+        // joins `asset_worker` unconditionally before returning).
+        abort_guard.1 = false;
         horizon_prepare::prepare_for_launcher(&options, &log, &progress, jdk, move || {
-            worker
+            let verified = asset_worker
                 .join()
                 .map_err(|_| "The asset download stopped unexpectedly".to_owned())??;
-            cancelled(cancel)
+            cancelled(cancel)?;
+            Ok(verified)
         })
     })?;
     cancelled(cancel)?;
     let missing = horizon_prepare::check(root, &made)?;
     if missing.is_empty() {
         drop_asset_objects(&game);
+        if let Err(error) = controls_art::fetch(&made) {
+            eprintln!("Meridian: control artwork: {error}");
+        }
         Ok(())
     } else {
         Err(missing.join("; "))

@@ -1,69 +1,74 @@
-//! Adapted from launcher/src/mojang.rs for first-run resource preparation: the version JSON, the client
-//! jar, this system's libraries and the assets (the sounds), each checked against its sha1,
-//! in the official launcher's layout in the launcher's data folder. sources.rs then finds them
-//! there like any launcher's. Nothing of Mojang's is part of Horizon.
+//! Adapted from launcher/src/mojang.rs for first-run resource preparation: fetches the pinned
+//! version JSON, asset index, client jar, this system's libraries, and assets in parallel,
+//! writing verified sounds directly into the prepared folder to avoid double-copying on flash.
+//! Nothing of Mojang's is part of Horizon.
 //!
-//! Each file is checked against the size and sha1 Mojang lists, and written whole. A download
-//! stopped half way (cancelled, no network) keeps the files it finished: the next one fetches
-//! only the rest.
+//! Each file is checked against the size and SHA-1 Mojang lists, and written atomically via
+//! `.part` files + rename. A stopped or cancelled run keeps finished files on disk.
 
-use crate::sources::{Fetch, Pins, fetch_manifest, sha1_file, sha1_hex, write_file};
+use crate::downloads::{self, Artifact, Checksum, Pacer, ProgressFn};
+use crate::sources::{Pins, fetch_manifest, sha1_file, write_file};
 use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
-const CANCELLED: &str = "Download cancelled. Retry to continue.";
 const OBJECTS: &str = "https://resources.download.minecraft.net";
+const MAX_JSON_DOWNLOAD: u64 = 16 * 1024 * 1024;
+const GAME_DOWNLOAD_JOBS: usize = 16;
 
-#[derive(Clone)]
-struct File {
-    url: String,
-    sha1: String,
-    size: Option<u64>,
-    path: PathBuf,
+fn is_sound(name: &str) -> bool {
+    name == "minecraft/sounds.json" || name.starts_with("minecraft/sounds/")
 }
 
-/// Downloads and checks the jars, libraries and asset index. The resulting asset transfer can
-/// run while the preparer works on the already verified game files.
-pub(crate) fn download_game(
+pub(crate) struct GamePlan {
+    pub(crate) game: Vec<Artifact>,
+    pub(crate) pending_bytes: u64,
+    pub(crate) assets: Assets,
+}
+
+/// Planned `now` or `later` asset downloads.
+/// For first install (`resources = Some(...)`), sounds download directly into
+/// `.local/horizon-client/<version>/assets/` while the ~15 placeholder-replacing assets
+/// (panorama, unifont, built-in packs, `pack.mcmeta`) go into `assets/objects/` for
+/// `extract_client_resources` / `sounds::copy_all`.
+pub(crate) struct Assets {
+    pub(crate) downloads: Vec<Artifact>,
+    pub(crate) aliases: Vec<(PathBuf, PathBuf)>,
+    pub(crate) direct_verified: Vec<PathBuf>,
+}
+
+/// Fetches the version JSON and asset index immediately, plans `client.jar`, allowed
+/// non-desktop-native libraries, and `now` assets (`server.jar` is omitted via `server_from_client`).
+pub(crate) fn plan_game(
     pins: &Pins,
     dir: &Path,
+    resources: &Path,
     os: &str,
-    server_sha1: &str,
-    jobs: usize,
-    fetch: Fetch,
     cancel: &AtomicBool,
     log: &dyn Fn(String),
-    sized: &dyn Fn(u64),
-) -> Result<Assets, String> {
+) -> Result<GamePlan, String> {
+    let downloader = downloads::shared()?;
+    let fetch_json = |url: &str| downloads::run(downloader.metadata(url, MAX_JSON_DOWNLOAD, cancel));
     let v = &pins.version;
     let versions = dir.join("versions").join(v);
-    let manifest = versions.join(format!("{v}.json"));
-    fetch_manifest(pins, &manifest, fetch, log)?;
-    let manifest = read_json(&manifest)?;
+    let manifest_path = versions.join(format!("{v}.json"));
+    fetch_manifest(pins, &manifest_path, &fetch_json, log)?;
+    let manifest = read_json(&manifest_path)?;
     let client = &manifest["downloads"]["client"];
-    // A version Horizon doesn't pin takes its client's sha1 from its version file, itself
-    // checked against the sha1 Mojang's version list gives (`Pins::for_version`).
     let client_sha1 = match pins.client_sha1.as_str() {
         "" => text(client, "sha1")?,
         pinned => pinned.to_string(),
     };
-    let mut game = vec![File {
+    let mut game = vec![Artifact {
         url: text(client, "url")?,
-        sha1: client_sha1,
+        checksum: Checksum::Sha1(client_sha1),
         size: client["size"].as_u64(),
         path: versions.join(format!("{v}.jar")),
+        allow_redirects: true,
     }];
-    let server = &manifest["downloads"]["server"];
-    game.push(File {
-        url: text(server, "url")?,
-        sha1: server_sha1.to_owned(),
-        size: server["size"].as_u64(),
-        path: versions.join(format!("{v}-server.jar")),
-    });
     let libraries = manifest["libraries"]
         .as_array()
         .ok_or("The version file has no libraries")?;
@@ -83,51 +88,88 @@ pub(crate) fn download_game(
             .flatten()
             .filter(|a| !a.is_null())
         {
-            game.push(File {
+            game.push(Artifact {
                 url: text(artifact, "url")?,
-                sha1: text(artifact, "sha1")?,
+                checksum: Checksum::Sha1(text(artifact, "sha1")?),
                 size: artifact["size"].as_u64(),
                 path: dir
                     .join("libraries")
                     .join(relative(&text(artifact, "path")?)?),
+                allow_redirects: true,
             });
         }
     }
-    let libraries = game.len() - 2;
+    let libraries = game.len() - 1;
     // The logging setup the game is started with (`logging.client.argument`): for 1.7 to 1.18,
     // Mojang's fixed one is what keeps Log4Shell out.
     let logging = &manifest["logging"]["client"]["file"];
     if !logging.is_null() {
-        game.push(File {
+        game.push(Artifact {
             url: text(logging, "url")?,
-            sha1: text(logging, "sha1")?,
+            checksum: Checksum::Sha1(text(logging, "sha1")?),
             size: logging["size"].as_u64(),
             path: dir
                 .join("assets/log_configs")
                 .join(relative(&text(logging, "id")?)?),
+            allow_redirects: true,
         });
     }
     let index = &manifest["assetIndex"];
-    let index = File {
+    let index_artifact = Artifact {
         url: text(index, "url")?,
-        sha1: text(index, "sha1")?,
+        checksum: Checksum::Sha1(text(index, "sha1")?),
         size: index["size"].as_u64(),
         path: dir
             .join("assets/indexes")
             .join(relative(&format!("{}.json", text(index, "id")?))?),
+        allow_redirects: true,
     };
+    let index_pending = if is_pending(&index_artifact) {
+        index_artifact.size.unwrap_or(0)
+    } else {
+        0
+    };
+    downloads::run(downloader.download_one(&index_artifact, cancel, None))?;
+    let assets = build_assets(&read_json(&index_artifact.path)?, dir, Some(resources), false)?;
     log(format!(
         "Downloading Minecraft {v} from Mojang: the game and {libraries} libraries"
     ));
-    sized(pending(&mut game) + pending(&mut vec![index.clone()]));
-    // The JARs are buffered for verification. Keep the larger transfers at their old limit.
-    fetch_all(&game, jobs.min(8), fetch, cancel, log)?;
-    fetch_all(std::slice::from_ref(&index), 1, fetch, cancel, log)?;
-    Ok(Assets(objects(&read_json(&index.path)?, dir, false)?))
+    let pending_bytes = pending(&mut game) + index_pending;
+    Ok(GamePlan {
+        game,
+        pending_bytes,
+        assets,
+    })
+}
+
+pub(crate) fn download_game_files(
+    plan: &GamePlan,
+    cancel: &AtomicBool,
+    on_bytes: ProgressFn,
+    log: &dyn Fn(String),
+) -> Result<(), String> {
+    if plan.game.is_empty() {
+        return Ok(());
+    }
+    let downloader = downloads::shared()?;
+    downloads::run(downloader.batch(
+        &plan.game,
+        GAME_DOWNLOAD_JOBS,
+        cancel,
+        true,
+        Some(on_bytes),
+        None,
+    ))?;
+    log(format!(
+        "Downloaded {} of {} Minecraft files",
+        plan.game.len(),
+        plan.game.len()
+    ));
+    Ok(())
 }
 
 /// The assets the game starts without ([`horizon_prepare::later_asset`]) still to download, from
-/// the version file and asset index [`download_game`] kept.
+/// the version file and asset index [`plan_game`] kept.
 pub(crate) fn later_assets(version: &str, dir: &Path) -> Result<Assets, String> {
     let manifest = read_json(
         &dir.join("versions")
@@ -138,36 +180,39 @@ pub(crate) fn later_assets(version: &str, dir: &Path) -> Result<Assets, String> 
     let index = dir
         .join("assets/indexes")
         .join(relative(&format!("{id}.json"))?);
-    let mut files = objects(&read_json(&index)?, dir, true)?;
-    pending(&mut files);
-    Ok(Assets(files))
+    let mut assets = build_assets(&read_json(&index)?, dir, None, true)?;
+    pending(&mut assets.downloads);
+    Ok(assets)
 }
-
-pub(crate) struct Assets(Vec<File>);
 
 impl Assets {
-    pub(crate) fn download(
+    pub(crate) fn download_paced(
         &self,
-        jobs: usize,
-        fetch: Fetch,
+        pacer: Arc<Pacer>,
         cancel: &AtomicBool,
-        log: &dyn Fn(String),
-    ) -> Result<(), String> {
-        log(format!("Downloading game assets ({} files)", self.0.len()));
-        // Retry transit failures, while keeping every object that succeeds for the next run.
-        let retrying = |url: &str| {
-            let mut got = fetch(url);
-            for _ in 0..2 {
-                if got.is_ok() {
-                    break;
-                }
-                got = fetch(url);
+        abort: &AtomicBool,
+    ) -> Result<HashSet<PathBuf>, String> {
+        let downloader = downloads::shared()?;
+        downloads::run(downloader.batch_paced(&self.downloads, pacer, cancel, abort, None))?;
+        for (src, dst) in &self.aliases {
+            if src == dst {
+                continue;
             }
-            got
-        };
-        fetch_each(&self.0, jobs, &retrying, cancel, log, false)
+            let bytes = fs::read(src).map_err(|e| format!("{}: {e}", src.display()))?;
+            if !fs::read(dst).is_ok_and(|existing| existing == bytes) {
+                write_file(dst, &bytes)?;
+            }
+        }
+        Ok(self.direct_verified.iter().cloned().collect())
+    }
+
+    pub(crate) fn download_later(&self, jobs: usize, cancel: &AtomicBool) -> Result<(), String> {
+        let downloader = downloads::shared()?;
+        downloads::run(downloader.batch(&self.downloads, jobs, cancel, false, None, None))
+            .map(|_| ())
     }
 }
+
 fn read_json(path: &Path) -> Result<Value, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
@@ -215,154 +260,121 @@ pub(crate) fn native_classifier(library: &Value, os: &str) -> Option<String> {
         .map(|key| key.replace("${arch}", arch))
 }
 
-/// The objects preparation uses, once per hash even if several names refer to it: those the game
-/// starts with, or (`later`) those it can do without at first.
-fn objects(index: &Value, dir: &Path, later: bool) -> Result<Vec<File>, String> {
+/// Builds the `now` (`later == false`) or `later` (`later == true`) asset transfer plan.
+/// When `resources` is provided (`later == false`), sounds are written directly into
+/// `<resources>/assets/<name>` to eliminate writing and deleting 4,870 duplicate object files.
+fn build_assets(
+    index: &Value,
+    dir: &Path,
+    resources: Option<&Path>,
+    later: bool,
+) -> Result<Assets, String> {
     let objects = index["objects"]
         .as_object()
         .ok_or("The asset index has no objects")?;
-    let mut wanted = std::collections::BTreeMap::new();
+    let mut object_store: BTreeMap<String, Option<u64>> = BTreeMap::new();
+    let mut sound_primary: HashMap<String, PathBuf> = HashMap::new();
+    let mut downloads = Vec::new();
+    let mut aliases = Vec::new();
+    let mut direct_verified = Vec::new();
     for (name, object) in objects {
-        if horizon_prepare::includes_index_asset(name)
-            && horizon_prepare::later_asset(name) == later
+        if !horizon_prepare::includes_index_asset(name)
+            || horizon_prepare::later_asset(name) != later
         {
-            let hash = text(object, "hash")?;
-            wanted
-                .entry(hash)
-                .or_insert_with(|| object["size"].as_u64());
+            continue;
+        }
+        let hash = text(object, "hash")?;
+        if hash.len() != 40 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("Bad asset hash {hash:?} in the asset index"));
+        }
+        let size = object["size"].as_u64();
+        if let Some(resources_dir) = resources.filter(|_| !later && is_sound(name)) {
+            let rel = relative(name)?;
+            let dest = resources_dir.join("assets").join(rel);
+            direct_verified.push(dest.clone());
+            if let Some(primary) = sound_primary.get(&hash) {
+                aliases.push((primary.clone(), dest));
+            } else {
+                sound_primary.insert(hash.clone(), dest.clone());
+                let object_rel = format!("{}/{hash}", &hash[..2]);
+                downloads.push(Artifact {
+                    url: format!("{OBJECTS}/{object_rel}"),
+                    checksum: Checksum::Sha1(hash),
+                    size,
+                    path: dest,
+                    allow_redirects: true,
+                });
+            }
+        } else {
+            object_store.entry(hash).or_insert(size);
         }
     }
-    wanted
-        .into_iter()
-        .map(|(hash, size)| {
-            if hash.len() != 40 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(format!("Bad asset hash {hash:?} in the asset index"));
-            }
-            let path = format!("{}/{hash}", &hash[..2]);
-            Ok(File {
-                url: format!("{OBJECTS}/{path}"),
-                sha1: hash.to_string(),
-                size,
-                path: dir.join("assets/objects").join(path),
-            })
-        })
-        .collect()
+    for (hash, size) in object_store {
+        let path = format!("{}/{hash}", &hash[..2]);
+        downloads.push(Artifact {
+            url: format!("{OBJECTS}/{path}"),
+            checksum: Checksum::Sha1(hash),
+            size,
+            path: dir.join("assets/objects").join(path),
+            allow_redirects: true,
+        });
+    }
+    Ok(Assets {
+        downloads,
+        aliases,
+        direct_verified,
+    })
+}
+
+fn is_pending(artifact: &Artifact) -> bool {
+    match &artifact.checksum {
+        Checksum::Sha1(expected) => sha1_file(&artifact.path).as_ref() != Some(expected),
+        Checksum::Sha256(_) => true,
+    }
 }
 
 /// Keeps the files still to fetch (missing or not the listed sha1) and returns their size: the
 /// download's total, so its progress is right on a first run and on a resumed one alike.
-fn pending(files: &mut Vec<File>) -> u64 {
-    files.retain(|f| sha1_file(&f.path).as_ref() != Some(&f.sha1));
+fn pending(files: &mut Vec<Artifact>) -> u64 {
+    files.retain(is_pending);
     files.iter().filter_map(|f| f.size).sum()
-}
-
-/// One file from Mojang, refused unless it has the size and sha1 Mojang lists.
-fn fetch_file(fetch: Fetch, file: &File) -> Result<Vec<u8>, String> {
-    let body = fetch(&file.url)?;
-    if let Some(size) = file.size.filter(|&size| size != body.len() as u64) {
-        return Err(format!(
-            "is {} bytes, not the {size} Mojang lists",
-            body.len()
-        ));
-    }
-    match sha1_hex(&body) {
-        actual if actual == file.sha1 => Ok(body),
-        actual => Err(format!("is not the one Horizon pins (sha1 {actual})")),
-    }
-}
-
-/// Downloads the files not already there, `jobs` at a time, with a line every second; stops at
-/// the first error, or between files once `cancel` is set.
-fn fetch_all(
-    files: &[File],
-    jobs: usize,
-    fetch: Fetch,
-    cancel: &AtomicBool,
-    log: &dyn Fn(String),
-) -> Result<(), String> {
-    fetch_each(files, jobs, fetch, cancel, log, true)
-}
-
-/// `fetch_all`, which with `stop_on_error` false goes on past a file that fails and reports how
-/// many did, with the first one's error, once the rest are done.
-fn fetch_each(
-    files: &[File],
-    jobs: usize,
-    fetch: Fetch,
-    cancel: &AtomicBool,
-    log: &dyn Fn(String),
-    stop_on_error: bool,
-) -> Result<(), String> {
-    let errors = AtomicUsize::new(0);
-    let next = AtomicUsize::new(0);
-    let done = AtomicUsize::new(0);
-    let failed = Mutex::new(None);
-
-    std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..jobs.clamp(1, files.len().max(1)))
-            .map(|_| {
-                scope.spawn(|| {
-                    while let Some(file) = files.get(next.fetch_add(1, Relaxed)) {
-                        if stop_on_error && failed.lock().unwrap().is_some() {
-                            break;
-                        }
-                        if cancel.load(Relaxed) {
-                            failed.lock().unwrap().get_or_insert(CANCELLED.to_string());
-                            break;
-                        }
-                        if sha1_file(&file.path).as_ref() != Some(&file.sha1) {
-                            let got = fetch_file(fetch, file)
-                                .map_err(|e| format!("{} {e}", file.url))
-                                .and_then(|body| write_file(&file.path, &body));
-                            if let Err(e) = got {
-                                errors.fetch_add(1, Relaxed);
-                                failed.lock().unwrap().get_or_insert(e);
-                                continue;
-                            }
-                        }
-                        done.fetch_add(1, Relaxed);
-                    }
-                })
-            })
-            .collect();
-        let mut waited = 0;
-        while !workers.iter().all(|w| w.is_finished()) {
-            std::thread::sleep(Duration::from_millis(100));
-            waited += 1;
-            if waited % 10 == 0 {
-                log(format!(
-                    "{} of {} files ready",
-                    done.load(Relaxed),
-                    files.len()
-                ));
-            }
-        }
-    });
-
-    match failed.into_inner().unwrap() {
-        Some(e) if !stop_on_error && e != CANCELLED => Err(format!(
-            "{} of {} files failed, the first: {e}",
-            errors.load(Relaxed),
-            files.len()
-        )),
-        Some(e) => Err(e),
-        None => Ok(()),
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sources::sha1_hex;
+
+    #[test]
+    fn sound_alias_repairs_equal_length_corruption() {
+        let dir = std::env::temp_dir().join(format!("meridian-alias-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("source.ogg");
+        let dst = dir.join("alias.ogg");
+        fs::write(&src, b"good").unwrap();
+        fs::write(&dst, b"evil").unwrap();
+        let assets = Assets {
+            downloads: Vec::new(),
+            aliases: vec![(src, dst.clone())],
+            direct_verified: vec![dst.clone()],
+        };
+        let cancel = AtomicBool::new(false);
+        let verified = assets.download_paced(Arc::new(Pacer::new(1, 1)), &cancel, &cancel).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"good");
+        assert!(verified.contains(&dst));
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn the_download_total_counts_only_what_is_still_missing() {
         let dir = std::env::temp_dir().join(format!("meridian-pending-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let file = |name: &str, body: &[u8], size| File {
+        let file = |name: &str, body: &[u8], size| Artifact {
             url: String::new(),
-            sha1: sha1_hex(body),
+            checksum: Checksum::Sha1(sha1_hex(body)),
             size: Some(size),
             path: dir.join(name),
+            allow_redirects: false,
         };
         fs::write(dir.join("kept.jar"), b"intact").unwrap();
         fs::write(dir.join("broken.jar"), b"half").unwrap();
@@ -392,14 +404,21 @@ mod tests {
                 "minecraft/sounds/music/game/calm1.ogg": {"hash": music, "size": 14}
             }
         });
-        let files = objects(&index, Path::new("cache"), false).unwrap();
-        assert_eq!(files.len(), 2);
-        assert_eq!(files[0].sha1, sound);
-        assert_eq!(files[0].size, Some(11));
-        assert_eq!(files[1].sha1, font);
+        let direct = build_assets(&index, Path::new("cache"), Some(Path::new("res")), false).unwrap();
+        assert_eq!(direct.downloads.len(), 2);
+        assert_eq!(direct.aliases.len(), 1);
+        assert_eq!(direct.direct_verified.len(), 2);
+        assert_eq!(
+            direct.downloads[0].path,
+            Path::new("res/assets/minecraft/sounds/example.ogg")
+        );
+        assert_eq!(
+            direct.downloads[1].path,
+            PathBuf::from("cache/assets/objects").join(&font[..2]).join(&font)
+        );
         // Music waits for after the first start.
-        let later = objects(&index, Path::new("cache"), true).unwrap();
-        assert_eq!(later.len(), 1);
-        assert_eq!(later[0].sha1, music);
+        let later = build_assets(&index, Path::new("cache"), None, true).unwrap();
+        assert_eq!(later.downloads.len(), 1);
+        assert_eq!(later.downloads[0].checksum, Checksum::Sha1(music));
     }
 }
