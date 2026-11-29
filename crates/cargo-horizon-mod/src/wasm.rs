@@ -157,6 +157,8 @@ fn cargo_command(
             "--config",
             &format!("profile.{PROFILE}.inherits=\"release\""),
         ])
+        // LTO can remove std exports that other members need to link at runtime.
+        .args(["--config", &format!("profile.{PROFILE}.lto=false")])
         .args(["--config", &format!("profile.{PROFILE}.panic=\"abort\"")])
         .args(["--config", &format!("profile.{PROFILE}.codegen-units=1")])
         .args([
