@@ -76,13 +76,17 @@ impl JavaWarm {
         let spawned = std::thread::Builder::new()
             .name("launcher-java-warm".into())
             .spawn(move || {
-                let result = install_archive(
-                    &root,
-                    &warm.cancel,
-                    &warm.downloaded,
-                    &warm.unpacking,
-                    &warm.sink,
-                );
+                // A panic must still leave `Failed` and wake the waiters, or Install waits forever.
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    install_archive(
+                        &root,
+                        &warm.cancel,
+                        &warm.downloaded,
+                        &warm.unpacking,
+                        &warm.sink,
+                    )
+                }))
+                .unwrap_or_else(|_| Err("The Java download stopped unexpectedly".into()));
                 let mut state = warm.state.lock().unwrap();
                 *state = match result {
                     Ok(()) => WarmState::Done,
@@ -117,12 +121,14 @@ impl JavaWarm {
         }
 
         // Attach setup's byte counter and credit any bytes the warm worker already fetched.
-        {
-            *self.sink.lock().unwrap() = Some(Arc::clone(&progress));
-            let already = self.downloaded.load(Relaxed);
-            if already > 0 {
-                progress(already);
-            }
+        // The warm worker adds to `downloaded` under the sink lock, so each byte is credited once.
+        let already = {
+            let mut sink = self.sink.lock().unwrap();
+            *sink = Some(Arc::clone(&progress));
+            self.downloaded.load(Relaxed)
+        };
+        if already > 0 {
+            progress(already);
         }
         let wait_result = {
             let mut state = self.state.lock().unwrap();
@@ -152,8 +158,15 @@ impl JavaWarm {
         if let WarmState::Failed(err) = &wait_result {
             eprintln!("Meridian: retrying Java install after warm error: {err}");
         }
-        self.downloaded.store(0, Relaxed);
-        let sink = Arc::new(Mutex::new(Some(progress)));
+        // The retry downloads from zero again: skip the bytes the bar already shows.
+        let owed = AtomicU64::new(self.downloaded.swap(0, Relaxed));
+        let sink = Arc::new(Mutex::new(Some(Arc::new(move |n| {
+            let owed_before = owed.try_update(Relaxed, Relaxed, |o| Some(o.saturating_sub(n)));
+            let skipped = owed_before.unwrap_or(0).min(n);
+            if n > skipped {
+                progress(n - skipped);
+            }
+        }) as ProgressFn)));
         install_archive(root, setup_cancel, &self.downloaded, &self.unpacking, &sink)?;
         open_jdk(root, &native, helper)
     }
@@ -220,8 +233,9 @@ fn install_archive(
         let downloaded = Arc::clone(downloaded);
         let sink = Arc::clone(sink);
         Arc::new(move |n| {
+            let sink = sink.lock().unwrap();
             downloaded.fetch_add(n, Relaxed);
-            if let Some(cb) = sink.lock().unwrap().as_ref() {
+            if let Some(cb) = sink.as_ref() {
                 cb(n);
             }
         })
@@ -258,10 +272,8 @@ fn install_archive(
     tar::Archive::new(reader)
         .unpack(&staging)
         .map_err(|e| format!("Unable to extract the Android Java runtime: {e}"))?;
-    if cancel.load(Relaxed) {
-        let _ = fs::remove_dir_all(&staging);
-        return Err(CANCELLED.into());
-    }
+    // No cancel check here: the unpack can't be interrupted, so a late cancel would only discard a
+    // finished runtime. The caller checks `cancel` after.
     sources::write_file(&staging.join(".archive-sha256"), DIGEST.as_bytes())?;
     fs::rename(staging, &runtime).map_err(|e| e.to_string())?;
     let _ = fs::remove_file(&archive);

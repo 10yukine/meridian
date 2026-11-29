@@ -124,17 +124,13 @@ pub(crate) fn plan_game(
             .join(relative(&format!("{}.json", text(index, "id")?))?),
         allow_redirects: true,
     };
-    let index_pending = if is_pending(&index_artifact) {
-        index_artifact.size.unwrap_or(0)
-    } else {
-        0
-    };
     downloads::run(downloader.download_one(&index_artifact, cancel, None))?;
     let assets = build_assets(&read_json(&index_artifact.path)?, dir, Some(resources), false)?;
     log(format!(
         "Downloading Minecraft {v} from Mojang: the game and {libraries} libraries"
     ));
-    let pending_bytes = pending(&mut game) + index_pending;
+    // The asset index is fetched above without a progress callback, so it is not counted here.
+    let pending_bytes = pending(&mut game);
     Ok(GamePlan {
         game,
         pending_bytes,

@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock, Weak,
-        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
@@ -528,6 +528,9 @@ impl Downloader {
     ) -> Result<bool, String> {
         let start = Instant::now();
         let mut fetched = false;
+        // Retries and the single-stream fallback fetch bytes again: never report more than `size`.
+        let capped = on_bytes.zip(artifact.size).map(|(cb, size)| cap_progress(cb, size));
+        let on_bytes = capped.as_ref().or(on_bytes);
         let operation = async {
             if !artifact.checksum.valid_format() {
                 return Err(Failure::permanent("Invalid expected checksum"));
@@ -871,6 +874,17 @@ fn redirect_target(url: &Url, location: &str) -> Result<Url, Failure> {
     Ok(target)
 }
 
+fn cap_progress(report: &ProgressFn, size: u64) -> ProgressFn {
+    let (report, sent) = (Arc::clone(report), AtomicU64::new(0));
+    Arc::new(move |n| {
+        let before = sent.fetch_add(n, Relaxed);
+        let room = n.min(size.saturating_sub(before));
+        if room > 0 {
+            report(room);
+        }
+    })
+}
+
 fn retry_after(value: &str) -> Duration {
     value
         .trim()
@@ -1103,6 +1117,20 @@ mod tests {
         assert!(err.contains("checksum"), "{err}");
         assert!(!dest.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn progress_never_passes_the_files_size_when_bytes_are_fetched_again() {
+        let total = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&total);
+        let report: ProgressFn = Arc::new(move |n| {
+            counted.fetch_add(n, Relaxed);
+        });
+        let capped = cap_progress(&report, 100);
+        capped(60);
+        capped(60); // a restart fetching the same bytes again
+        capped(60);
+        assert_eq!(total.load(Relaxed), 100);
     }
 
     #[test]

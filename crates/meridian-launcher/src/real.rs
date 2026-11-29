@@ -1172,6 +1172,11 @@ fn prepare(
             }
         }
     }
+    impl AbortOnDrop<'_> {
+        fn disarm(&mut self) {
+            self.1 = false;
+        }
+    }
 
     let made = std::thread::scope(|scope| -> Result<PathBuf, String> {
         let mut abort_guard = AbortOnDrop(&asset_abort, true);
@@ -1180,12 +1185,35 @@ fn prepare(
                 .download_paced(asset_pacer.clone(), cancel, &asset_abort)
         });
 
+        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+        let (java_stop, java_done) = (AtomicBool::new(false), AtomicBool::new(false));
         let jdk = std::thread::scope(|dl_scope| {
+            // The Java worker stops on the user's cancel or on a game-file error; the error must
+            // not set `cancel`, or the player would see "Cancelled" instead of what went wrong.
             #[cfg(all(target_os = "android", target_arch = "aarch64"))]
-            let java = dl_scope.spawn(|| java_warm.ensure_jdk(root, cancel, Arc::clone(&on_bytes)));
+            let java = dl_scope.spawn(|| {
+                let _done = AbortOnDrop(&java_done, true);
+                java_warm.ensure_jdk(root, &java_stop, Arc::clone(&on_bytes))
+            });
+            #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+            dl_scope.spawn(|| {
+                while !java_done.load(Relaxed) {
+                    if cancel.load(Relaxed) {
+                        java_stop.store(true, Relaxed);
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+            });
             #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
             let _ = dl_scope;
-            mojang::download_game_files(&plan, cancel, Arc::clone(&on_bytes), &note_log)?;
+            let game_files =
+                mojang::download_game_files(&plan, cancel, Arc::clone(&on_bytes), &note_log);
+            #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+            if game_files.is_err() {
+                java_stop.store(true, Relaxed);
+            }
+            game_files?;
             #[cfg(all(target_os = "android", target_arch = "aarch64"))]
             let jdk = Some(
                 java.join()
@@ -1244,10 +1272,10 @@ fn prepare(
                 progress.done = (fraction * 100.0) as u64;
             }
         };
-        // Disarm early abort only as we move ownership into `finish_assets` (`prepare_for_launcher`
-        // joins `asset_worker` unconditionally before returning).
-        abort_guard.1 = false;
+        // The guard moves into `finish_assets` and disarms when it starts, the one place that
+        // joins `asset_worker`; if `prepare_for_launcher` fails first, the closure drops it armed.
         horizon_prepare::prepare_for_launcher(&options, &log, &progress, jdk, move || {
+            abort_guard.disarm();
             let verified = asset_worker
                 .join()
                 .map_err(|_| "The asset download stopped unexpectedly".to_owned())??;

@@ -68,14 +68,18 @@ pub fn fetch(resources: &Path) -> Result<usize, String> {
             allow_redirects: false,
         });
     }
-    let fetched = if artifacts.is_empty() {
-        0
+    let outcome = if artifacts.is_empty() {
+        Ok(0)
     } else {
         let downloader = downloads::shared()?;
         let cancel = AtomicBool::new(false);
-        downloads::run(downloader.batch(&artifacts, 16, &cancel, true, None, None))?
+        downloads::run(downloader.batch(&artifacts, 16, &cancel, true, None, None))
     };
-    drop_stale_data_file(resources, &manifest, fetched).map_err(|e| e.to_string())?;
+    // A failed batch may have replaced some files before it stopped, so the data file is stale then too.
+    let dropped =
+        drop_stale_data_file(resources, &manifest, outcome.as_ref().copied().unwrap_or(1));
+    let fetched = outcome?;
+    dropped.map_err(|e| e.to_string())?;
     Ok(fetched)
 }
 
