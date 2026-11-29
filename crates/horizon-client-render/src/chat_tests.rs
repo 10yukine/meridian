@@ -1439,6 +1439,53 @@ fn panel_left_and_max_width_shift_layout_hits_and_wrap() {
     assert_eq!(chat.lines.len(), baseline_lines);
 }
 
+/// A mod's chat numbers are its own to get wrong: extremes never overflow, and an unchanged
+/// rect leaves the box (and a list under it) alone while a changed one moves the list with it.
+#[test]
+fn extreme_mod_layout_values_cannot_overflow_and_the_rect_moves_the_list() {
+    let font = font();
+    let m = Measure(&font);
+    let registries = Registries::default();
+    let c = Commands {
+        dispatcher: crate::command::vanilla::game_dispatcher(),
+        registries: &registries,
+    };
+    let mut screen = ChatScreen::new(&m, &c, "hello", false, 0, 602, 270, full());
+    screen.set_input_rect(Some([i32::MIN, i32::MIN, i32::MAX, i32::MAX]));
+    screen.draw(&m, (0, 0), 0, -805306368);
+    screen.set_input_rect(Some([8, 254, 540, 12]));
+    screen.suggestions = Some(SuggestionList {
+        rect: [10, 200, 50, 24],
+        original: String::new(),
+        list: Vec::new(),
+        offset: 0,
+        current: 0,
+        last_mouse: (0, 0),
+        tab_cycles: false,
+        last_narrated: 0,
+    });
+    screen.set_input_rect(Some([8, 254, 540, 12]));
+    assert_eq!(screen.suggestions.as_ref().unwrap().rect, [10, 200, 50, 24]);
+    screen.set_input_rect(Some([8, 234, 540, 12]));
+    assert_eq!(screen.suggestions.as_ref().unwrap().rect, [10, 180, 50, 24]);
+
+    let mut chat = Chat::default();
+    add(&mut chat, &font, Text::literal("hi"));
+    chat.set_panel_layout(
+        Some(&font),
+        Some(i32::MAX),
+        Some(i32::MAX),
+        Some(i32::MAX),
+        Some(i32::MAX),
+        240,
+        0.0,
+        true,
+    );
+    chat.layout(240, 0.0, true);
+    chat.scroll_by(i32::MAX, true);
+    chat.scroll_by(i32::MAX, true);
+}
+
 #[test]
 fn custom_input_rect_positions_field_suppresses_bottom_strip_and_restores() {
     let font = font();

@@ -59,9 +59,11 @@ impl Game<'_> {
     }
 
     /// Submits the open chat screen's current input through the same Enter path
-    /// the keyboard uses. Returns false if chat is not open or blocked.
+    /// the keyboard uses. Returns false if chat is not open or blocked, or while PvP & HUD's
+    /// chat search is open (Enter then ends the search and sends nothing).
     pub(super) fn submit_chat(&mut self) -> bool {
         if self.screen != super::Screen::Chat
+            || (self.pvp_chat().search && self.pvp.chat_search)
             || self
                 .ui
                 .chat_screen

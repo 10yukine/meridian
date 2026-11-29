@@ -72,6 +72,9 @@ impl Game<'_> {
         if let Some(mod_api::SettingValue::Toggle(on)) = read_typed(&dir, ID, "paper_doll") {
             self.settings.bedrock_hud_paper_doll = on;
         }
+        if let Some(mod_api::SettingValue::Toggle(on)) = read_typed(&dir, ID, "chat_layout") {
+            self.settings.bedrock_hud_chat_layout = on;
+        }
     }
     /// Persists changes to Video Settings' Bedrock HUD toggles into `meridian_bedrock_hud`'s data dir.
     pub(in crate::game) fn sync_bedrock_hud_settings(&mut self) {
@@ -83,6 +86,7 @@ impl Game<'_> {
         for (key, value) in [
             ("coordinates", self.settings.bedrock_hud_coordinates),
             ("paper_doll", self.settings.bedrock_hud_paper_doll),
+            ("chat_layout", self.settings.bedrock_hud_chat_layout),
         ] {
             let current = match read_typed(&dir, ID, key) {
                 Some(mod_api::SettingValue::Toggle(on)) => Some(on),

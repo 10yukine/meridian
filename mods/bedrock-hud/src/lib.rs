@@ -46,6 +46,12 @@ fn chat_mode_enabled(host: &dyn ClientHost) -> bool {
     host.setting_bool(CHAT).unwrap_or(true)
 }
 
+// The engine's own coordinates HUD hides under reduced debug info (option, rule or server flag),
+// so the mod does too; the host reports the effective value.
+fn coordinates_shown(host: &dyn ClientHost) -> bool {
+    host.setting_bool(COORDINATES).unwrap_or(true) && !host.gui_options().reduced_debug_info
+}
+
 fn chat_screen_open(host: &dyn ClientHost) -> bool {
     host.observed_screen_id().is_some_and(|s| s.id == "chat")
 }
@@ -126,7 +132,7 @@ impl Hooks for Mod {
         if !host.playing() {
             return;
         }
-        let coordinates = host.setting_bool(COORDINATES).unwrap_or(true);
+        let coordinates = coordinates_shown(host);
         let doll = host.setting_bool(DOLL).unwrap_or(false);
         let hud = BedrockHudLayout::compute(
             event.gui_width,
@@ -163,7 +169,7 @@ impl Hooks for Mod {
             return;
         }
         let doll_enabled = host.setting_bool(DOLL).unwrap_or(false);
-        let coords_enabled = host.setting_bool(COORDINATES).unwrap_or(true);
+        let coords_enabled = coordinates_shown(host);
         let (doll_rect, position_x, position_y) =
             BedrockHudLayout::top_left(host.safe_insets(), doll_enabled);
         if doll_enabled {

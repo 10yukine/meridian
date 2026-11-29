@@ -1330,5 +1330,7 @@
   "Show Coordinates": "Show Coordinates",
   "Show Paper Doll": "Show Paper Doll",
   "Show your current position in the top-left corner.": "Show your current position in the top-left corner.",
-  "Shows your character in the top-left corner while moving or using items.": "Shows your character in the top-left corner while moving or using items."
+  "Shows your character in the top-left corner while moving or using items.": "Shows your character in the top-left corner while moving or using items.",
+  "Bedrock Chat": "Bedrock Chat",
+  "Uses the Bedrock-style chat screen and moves chat up. Off keeps vanilla chat.": "Uses the Bedrock-style chat screen and moves chat up. Off keeps vanilla chat."
 }

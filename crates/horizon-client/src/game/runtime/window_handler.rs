@@ -563,6 +563,7 @@ impl ApplicationHandler for Game<'_> {
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
             self.pad.touch.clear();
+            self.touch_screen.reset();
             self.touch_gyro_stop();
         }
         horizon_client_render::android_runtime::suspend_frame_hint();

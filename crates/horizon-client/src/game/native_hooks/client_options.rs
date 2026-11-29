@@ -24,7 +24,11 @@ impl Game<'_> {
     }
     /// A snapshot of the current GUI and accessibility preferences.
     pub(in crate::game) fn gui_options(&self) -> ClientGuiOptions {
-        gui_options_snapshot(&self.settings)
+        // The effective value (option, game rule or server flag), as the engine's own HUD reads it.
+        ClientGuiOptions {
+            reduced_debug_info: self.reduced_debug_info(),
+            ..gui_options_snapshot(&self.settings)
+        }
     }
     /// The GUI scale in effect (`Window.getGuiScale`): the scale the window
     /// applies from the GUI Scale option and its size, at least 1; none on a

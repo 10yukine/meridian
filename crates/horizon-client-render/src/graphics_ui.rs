@@ -125,6 +125,7 @@ pub enum H {
     TranslucentBatching,
     ShowCoordinates,
     ShowPaperDoll,
+    BedrockChat,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -276,6 +277,11 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                             H::ShowPaperDoll,
                             None,
                             "Shows your character in the top-left corner while moving or using items.",
+                        ),
+                        h(
+                            H::BedrockChat,
+                            None,
+                            "Uses the Bedrock-style chat screen and moves chat up. Off keeps vanilla chat.",
                         ),
                     ],
                 ),
@@ -1036,6 +1042,7 @@ impl H {
             ),
             H::ShowCoordinates => labelled("Show Coordinates", on_off(s.bedrock_hud_coordinates)),
             H::ShowPaperDoll => labelled("Show Paper Doll", on_off(s.bedrock_hud_paper_doll)),
+            H::BedrockChat => labelled("Bedrock Chat", on_off(s.bedrock_hud_chat_layout)),
         }
     }
     fn set_slider(self, s: &mut Settings, v: f32) {
@@ -1182,6 +1189,7 @@ impl H {
             }
             H::ShowCoordinates => s.bedrock_hud_coordinates = !s.bedrock_hud_coordinates,
             H::ShowPaperDoll => s.bedrock_hud_paper_doll = !s.bedrock_hud_paper_doll,
+            H::BedrockChat => s.bedrock_hud_chat_layout = !s.bedrock_hud_chat_layout,
             _ => {}
         }
     }
@@ -1309,6 +1317,7 @@ impl Item {
             }
             Item::Horizon(H::ShowCoordinates) => s.bedrock_hud_coordinates,
             Item::Horizon(H::ShowPaperDoll) => s.bedrock_hud_paper_doll,
+            Item::Horizon(H::BedrockChat) => s.bedrock_hud_chat_layout,
             Item::Vanilla(Opt::Vsync) => s.vsync,
             Item::Extra(e) => return e.switch(&s.extras),
             Item::Vanilla(Opt::Fullscreen) => s.fullscreen,
@@ -1391,6 +1400,7 @@ impl Item {
                         | H::TranslucentBatching
                         | H::ShowCoordinates
                         | H::ShowPaperDoll
+                        | H::BedrockChat
                 )
                 | Item::Vanilla(
                     Opt::GuiScale
@@ -1437,7 +1447,9 @@ impl Item {
 fn shown(item: Item, s: &Settings) -> bool {
     match item {
         Item::Horizon(H::Upscaling) => s.horizon.taa,
-        Item::Horizon(H::ShowCoordinates | H::ShowPaperDoll) => s.bedrock_hud_available,
+        Item::Horizon(H::ShowCoordinates | H::ShowPaperDoll | H::BedrockChat) => {
+            s.bedrock_hud_available
+        }
         Item::Extra(crate::extras::Item::Fullbright) => !s.fullbright_held,
         _ => true,
     }
@@ -1527,6 +1539,7 @@ fn read(s: &Settings) -> impl std::fmt::Debug + '_ {
         s.bedrock_hud_available,
         s.bedrock_hud_coordinates,
         s.bedrock_hud_paper_doll,
+        s.bedrock_hud_chat_layout,
     ))
 }
 
@@ -1640,6 +1653,7 @@ impl Screen for GraphicsScreen {
         s.extras.hide_block_particles = b.extras.hide_block_particles;
         s.bedrock_hud_coordinates = b.bedrock_hud_coordinates;
         s.bedrock_hud_paper_doll = b.bedrock_hud_paper_doll;
+        s.bedrock_hud_chat_layout = b.bedrock_hud_chat_layout;
         s.attack_indicator = b.attack_indicator;
         s.autosave_indicator = b.autosave_indicator;
         s.clouds = b.clouds.clone();
@@ -1785,7 +1799,12 @@ mod tests {
                     *p == page
                         && !matches!(
                             i,
-                            Item::Horizon(H::Upscaling | H::ShowCoordinates | H::ShowPaperDoll)
+                            Item::Horizon(
+                                H::Upscaling
+                                    | H::ShowCoordinates
+                                    | H::ShowPaperDoll
+                                    | H::BedrockChat
+                            )
                         )
                 })
                 .collect()
@@ -3181,14 +3200,18 @@ mod tests {
         s.horizon.preset = Preset::Balanced;
         let coords = Item::Horizon(H::ShowCoordinates);
         let doll = Item::Horizon(H::ShowPaperDoll);
+        let chat = Item::Horizon(H::BedrockChat);
         assert!(!shown(coords, &s));
         assert!(!shown(doll, &s));
+        assert!(!shown(chat, &s));
 
         s.bedrock_hud_available = true;
         assert!(shown(coords, &s));
         assert!(shown(doll, &s));
+        assert!(shown(chat, &s));
         assert_eq!(coords.switch(&s), Some(true));
         assert_eq!(doll.switch(&s), Some(false));
+        assert_eq!(chat.switch(&s), Some(true));
 
         let mut ui = ui();
         let coords_rect = row(&mut ui, &s, coords);
@@ -3207,6 +3230,13 @@ mod tests {
         assert!(s.bedrock_hud_paper_doll);
         assert_eq!(s.horizon.preset, Preset::Balanced);
 
+        let chat_rect = row(&mut ui, &s, chat);
+        assert_eq!(
+            press(&mut ui, &mut s, (chat_rect[0] + 4.0, chat_rect[1] + 4.0)),
+            [CLICK, CHANGED]
+        );
+        assert!(!s.bedrock_hud_chat_layout);
+
         let undo = Columns::of(SIZE.0, SIZE.1).button(1);
         assert_eq!(
             press(&mut ui, &mut s, (undo[0] + 2.0, undo[1] + 2.0)),
@@ -3214,6 +3244,7 @@ mod tests {
         );
         assert!(s.bedrock_hud_coordinates);
         assert!(!s.bedrock_hud_paper_doll);
+        assert!(s.bedrock_hud_chat_layout);
     }
 }
 

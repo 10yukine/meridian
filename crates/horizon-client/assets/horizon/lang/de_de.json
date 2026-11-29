@@ -1052,5 +1052,7 @@
   "Show Coordinates": "Koordinaten anzeigen",
   "Show Paper Doll": "Papierpuppe anzeigen",
   "Show your current position in the top-left corner.": "Zeigt deine aktuelle Position oben links an.",
-  "Shows your character in the top-left corner while moving or using items.": "Zeigt deinen Charakter oben links beim Bewegen oder Benutzen von Gegenständen."
+  "Shows your character in the top-left corner while moving or using items.": "Zeigt deinen Charakter oben links beim Bewegen oder Benutzen von Gegenständen.",
+  "Bedrock Chat": "Bedrock-Chat",
+  "Uses the Bedrock-style chat screen and moves chat up. Off keeps vanilla chat.": "Verwendet den Chatbildschirm im Bedrock-Stil und verschiebt den Chat nach oben. Aus behält den normalen Chat bei."
 }

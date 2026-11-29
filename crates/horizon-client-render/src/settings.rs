@@ -227,6 +227,8 @@ pub struct Settings {
     pub bedrock_hud_coordinates: bool,
     /// Mirrors `meridian_bedrock_hud`'s `paper_doll` setting while Options is open.
     pub bedrock_hud_paper_doll: bool,
+    /// Mirrors `meridian_bedrock_hud`'s `chat_layout` setting while Options is open.
+    pub bedrock_hud_chat_layout: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -316,6 +318,7 @@ impl Default for Settings {
             bedrock_hud_available: false,
             bedrock_hud_coordinates: true,
             bedrock_hud_paper_doll: false,
+            bedrock_hud_chat_layout: true,
         }
     }
 }
@@ -573,6 +576,7 @@ impl Settings {
             bedrock_hud_available: false,
             bedrock_hud_coordinates: true,
             bedrock_hud_paper_doll: false,
+            bedrock_hud_chat_layout: true,
             auto_jump: f.bool("autoJump"),
             language: f.string("lang"),
             force_unicode: f.bool("forceUnicodeFont"),

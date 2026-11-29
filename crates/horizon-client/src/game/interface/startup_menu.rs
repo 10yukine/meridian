@@ -1161,6 +1161,17 @@ impl Loading {
                 .touch_finger
                 .moved(touch.id, [touch.location.x, touch.location.y], now)
         };
+        // A screen shown over the title (Credits) takes no pointer input, but a tap on it closes
+        // it as Escape does, without the tap reaching the title behind.
+        let events = if self.menu.win.is_some()
+            && events.iter().any(|e| matches!(e, MenuEvent::Press(MenuButton::Left)))
+            && events.iter().any(|e| matches!(e, MenuEvent::Release(MenuButton::Left)))
+        {
+            self.menu.win = None;
+            Vec::new()
+        } else {
+            events
+        };
         for event in events {
             let mapped = match event {
                 MenuEvent::Move([x, y]) => Some(WindowEvent::CursorMoved {
@@ -1301,6 +1312,9 @@ impl Loading {
                 self.menu.modifiers = ModifiersState::empty();
                 self.menu.physical_keys.clear();
                 self.menu.dragging = false;
+                // A finger lifted while unfocused is never seen; don't wait for it.
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                self.menu.touch_finger.reset();
                 if let Some(title) = &mut self.menu.title {
                     title.release();
                     title.release_field();

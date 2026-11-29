@@ -72,6 +72,9 @@ const DELETION_DELAY: u64 = 60;
 /// and how far left of its place it starts (GUI pixels).
 const INTRO_TICKS: f32 = 5.0;
 const INTRO_WIDTH: f32 = 12.0;
+/// The most a mod's chat layout number may be (GUI pixels): far past any screen, and small
+/// enough that the arithmetic on it cannot overflow.
+const MOD_LAYOUT_LIMIT: i32 = 1 << 16;
 
 /// `ChatVisiblity`: the Chat option's three values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -450,8 +453,8 @@ impl Chat {
         focused: bool,
     ) {
         let height = height.max(0);
-        self.panel_left = left.map(|x| x.max(0));
-        let max_width = max_width.map(|w| w.max(20));
+        self.panel_left = left.map(|x| x.clamp(0, MOD_LAYOUT_LIMIT));
+        let max_width = max_width.map(|w| w.clamp(20, MOD_LAYOUT_LIMIT));
         if self.panel_max_width != max_width {
             self.panel_max_width = max_width;
             if let Some(font) = font {
@@ -923,7 +926,7 @@ impl Chat {
             .lines
             .len()
             .saturating_sub(self.lines_per_page(focused)) as i32;
-        let pos = (self.scroll as i32 + dir).min(max);
+        let pos = (self.scroll as i32).saturating_add(dir).min(max);
         if pos <= 0 {
             self.scroll = 0;
             self.new_since_scroll = false;
@@ -1168,7 +1171,15 @@ impl Chat {
             .len()
             .saturating_sub(self.scroll)
             .min(self.lines_per_page(true));
-        let top = chat_bottom - (shown as i32 + row) * entry_height;
+        let mut top = chat_bottom - (shown as i32 + row) * entry_height;
+        // A mod's panel near the screen top leaves no room above the lines: the one prompt line
+        // takes the top row, a second would only land on it.
+        if top < 0 && self.panel.is_some() {
+            if row > 1 {
+                return Vec::new();
+            }
+            top = 0;
+        }
         let mut prompt = prompt;
         // ComponentRenderUtils.clipText.
         let mut width = 0.0;
@@ -1686,13 +1697,25 @@ impl ChatScreen {
     /// Override the focused chat input box bounds (`[x, y, width, height]` in GUI pixels),
     /// or `None` to restore the stock bottom bar.
     pub fn set_input_rect(&mut self, rect: Option<[i32; 4]>) {
+        let rect = rect.map(|[x, y, w, h]| {
+            [
+                x.clamp(0, MOD_LAYOUT_LIMIT),
+                y.clamp(0, MOD_LAYOUT_LIMIT),
+                w.clamp(1, MOD_LAYOUT_LIMIT),
+                h.clamp(1, MOD_LAYOUT_LIMIT),
+            ]
+        });
+        if rect == self.custom_input_rect {
+            return;
+        }
+        let (old_x, old_y) = (self.input.x, self.suggestions_anchor_y());
         self.custom_input_rect = rect;
         match rect {
             Some([x, y, w, h]) => {
-                self.input.x = x.max(0);
-                self.input.y = y.max(0);
-                self.input.width = w.max(1);
-                self.input.height = h.max(1);
+                self.input.x = x;
+                self.input.y = y;
+                self.input.width = w;
+                self.input.height = h;
             }
             None if self.layout == SuggestLayout::CHAT => {
                 self.input.x = 4;
@@ -1702,6 +1725,19 @@ impl ChatScreen {
             }
             None => {}
         }
+        // An open suggestion list moves with the box it hangs from.
+        let (dx, dy) = (self.input.x - old_x, self.suggestions_anchor_y() - old_y);
+        if let Some(l) = &mut self.suggestions {
+            l.rect[0] += dx;
+            l.rect[1] += dy;
+        }
+        if !self.usage.is_empty() {
+            self.usage_position += dx;
+        }
+    }
+    /// The y a bottom-anchored suggestion list hangs from: above the input box.
+    fn suggestions_anchor_y(&self) -> i32 {
+        self.custom_input_rect.map_or(self.height - 12, |r| r[1] - 6)
     }
     pub fn value(&self) -> &str {
         &self.input.value
@@ -1994,7 +2030,7 @@ impl ChatScreen {
             self.input.screen_x(m, 0) + self.input.inner_width() - width,
         );
         let y = if self.layout.anchor_to_bottom {
-            self.custom_input_rect.map_or(self.height - 12, |r| r[1] - 6)
+            self.suggestions_anchor_y()
         } else {
             72
         };

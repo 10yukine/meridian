@@ -8930,6 +8930,9 @@ impl Game<'_> {
         if let WindowEvent::Focused(false) = &event {
             self.update_modifiers(winit::keyboard::ModifiersState::empty());
             self.debug_keys.reset();
+            // A finger lifted while unfocused is never seen; don't wait for it.
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            self.touch_screen.reset();
         }
         // Pack drops on the resource-pack and Create New World screens.
         if let WindowEvent::DroppedFile(path) = &event {
