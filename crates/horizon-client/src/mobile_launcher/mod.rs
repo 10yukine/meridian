@@ -2775,7 +2775,7 @@ impl MobileLauncher {
                 palette::text(),
                 tr("Meridian Launcher"),
             );
-            let ver = concat!("Minecraft 26.3   v", env!("CARGO_PKG_VERSION"));
+            let ver = &format!("Minecraft 26.3   v{}", crate::launcher_backend::VERSION);
             let vw = p.measure(Face::Regular, ui_theme::small(), ver);
             p.text_line(
                 Face::Regular,

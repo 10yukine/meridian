@@ -23,6 +23,11 @@ if ($Release) {
     if ($VersionCode -lt 1 -or [string]::IsNullOrWhiteSpace($VersionName)) {
         throw 'Release builds require -VersionCode (a positive integer) and -VersionName.'
     }
+    $launcherToml = Join-Path $root 'crates/meridian-launcher/Cargo.toml'
+    $crateVersion = [regex]::Match((Get-Content -LiteralPath $launcherToml -Raw), '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
+    if ($VersionName -ne $crateVersion) {
+        throw "-VersionName $VersionName does not match the launcher version $crateVersion; bump version in crates/meridian-launcher/Cargo.toml first."
+    }
     foreach ($name in 'MERIDIAN_RELEASE_KEYSTORE', 'MERIDIAN_RELEASE_KEY_ALIAS',
         'MERIDIAN_RELEASE_STORE_PASS', 'MERIDIAN_RELEASE_KEY_PASS') {
         if ([string]::IsNullOrEmpty([Environment]::GetEnvironmentVariable($name))) {

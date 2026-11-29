@@ -15,6 +15,9 @@ pub enum Account {
     Offline { name: String },
 }
 
+/// Meridian's release version. The Android APK's versionName must match it (Build-Apk.ps1 checks).
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// A release build (`Build-Apk.ps1 -Release` sets `MERIDIAN_RELEASE`). Release builds follow
 /// Minecraft's EULA, as Amethyst does: the game downloads, and offline and Ely.by accounts are
 /// made, only on a phone where a Microsoft account that owns Minecraft: Java Edition signed in.

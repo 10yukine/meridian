@@ -59,7 +59,7 @@ impl Checker {
 }
 
 fn check_channel() -> State {
-    check_url(CHANNEL, env!("CARGO_PKG_VERSION"))
+    check_url(CHANNEL, crate::VERSION)
 }
 
 fn check_url(url: &str, current: &str) -> State {

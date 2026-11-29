@@ -1196,7 +1196,10 @@ impl MobileLauncher {
         if full {
             if let Some(cy) = rows.next(row_h, row_h) {
                 name(ui, cy, row_h, tr("Version"));
-                let version = concat!("Meridian ", env!("CARGO_PKG_VERSION"), " · Minecraft 26.3");
+                let version = &format!(
+                    "Meridian {} · Minecraft 26.3",
+                    crate::launcher_backend::VERSION
+                );
                 value(ui, cy, row_h, Face::Mono, 11.5, version, palette::body());
             }
             if let Some(cy) = rows.next(row_h, row_h) {
@@ -1787,7 +1790,7 @@ impl MobileLauncher {
         let rows_bottom = cta_y - grid_gap_v;
         let row_h = ((rows_bottom - rows_top) / 3.0).floor().max(26.0);
 
-        let version_val = concat!("Meridian ", env!("CARGO_PKG_VERSION"), " · MC 26.3");
+        let version_val = format!("Meridian {} · MC 26.3", crate::launcher_backend::VERSION);
         let (files_val, files_col) = match setup {
             Setup::Ready => (tr("Ready"), col_success),
             Setup::Running(_) => (tr("Installing"), palette::accent_star()),
