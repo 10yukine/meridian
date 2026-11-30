@@ -18,7 +18,7 @@
 </p>
 
 > [!NOTE]
-> **Meridian 0.1.1 is out.** Download `meridian-release-arm64-v8a.apk` from the [latest release](https://github.com/10yukine/meridian/releases/latest). Android is the current focus.
+> **Meridian 0.1.2 is out:** mods are back through Meridian's own [mod catalogue](https://github.com/10yukine/meridian-mods), plus Horizon's final engine updates. Download `meridian-release-arm64-v8a.apk` from the [latest release](https://github.com/10yukine/meridian/releases/latest). Android is the current focus.
 
 <p align="center">
   <img src="docs/media/meridian/gameplay.png" alt="Meridian running on a Galaxy A32, looking up at a jungle cliff with the on-screen joystick and action buttons visible" width="100%"><br>
