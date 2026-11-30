@@ -705,6 +705,7 @@ mod tests {
 }
 mod account;
 pub mod controls_art;
+pub mod desktop_picker;
 pub mod diagnostics;
 mod downloads;
 mod ely;

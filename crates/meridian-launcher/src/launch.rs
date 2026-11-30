@@ -266,6 +266,13 @@ pub fn free_install_cache(root: &Path) -> io::Result<()> {
 
 /// Writes the hand-off for the next process: the session first, then the file that names it.
 pub fn write(root: &Path, launch: &Launch, session: Option<&GameSession>) -> io::Result<()> {
+    write_for_pc(root, launch, session)?;
+    fs::write(root.join(FILE), serde_json::to_vec(launch)?)
+}
+
+/// What a PC hands the game it starts itself: the session, and which profile played last. No
+/// `launch.json`: the launcher stays, so there is no next process to read it.
+pub fn write_for_pc(root: &Path, launch: &Launch, session: Option<&GameSession>) -> io::Result<()> {
     remove(&session_file(root))?;
     if let Some(session) = session {
         let mut options = fs::OpenOptions::new();
@@ -277,8 +284,7 @@ pub fn write(root: &Path, launch: &Launch, session: Option<&GameSession>) -> io:
             session.as_json().as_bytes(),
         )?;
     }
-    fs::write(root.join(LAST_PLAYED), &launch.profile)?;
-    fs::write(root.join(FILE), serde_json::to_vec(launch)?)
+    fs::write(root.join(LAST_PLAYED), &launch.profile)
 }
 
 /// The launch the previous process asked for, deleted before it is read, so one the game can't

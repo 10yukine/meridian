@@ -11,10 +11,19 @@ pub mod executable_link;
 /// The resources and the stack size of the executable `bin` of the package being built; nothing
 /// for other targets than Windows.
 pub fn resources(bin: &str) {
+    resources_of(bin, false);
+}
+
+/// [`resources`] for a package with more than one executable: the resources go to `bin` alone
+/// (`only_this_bin`), so each can have its own icon. Meridian's executable (`meridian`) has the
+/// Meridian icon (`packaging/icons/meridian.ico`), the others Horizon's.
+pub fn resources_of(bin: &str, only_this_bin: bool) {
     let manifest_dir = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
-    let ico = manifest_dir
-        .join("../..")
-        .join("packaging/icons/horizon.ico");
+    let ico = manifest_dir.join("../..").join(if bin == "meridian" {
+        "packaging/icons/meridian.ico"
+    } else {
+        "packaging/icons/horizon.ico"
+    });
     let target_os =
         std::env::var("CARGO_CFG_TARGET_OS").expect("Cargo must provide the build target OS");
     println!("cargo:rerun-if-changed={}", ico.display());
@@ -72,7 +81,11 @@ pub fn resources(bin: &str) {
             // only while compiling the resource; restore the original value immediately after.
             unsafe { std::env::set_var("CARGO_MANIFEST_DIR", &resource_manifest_dir) };
         }
-        let result = resource.compile();
+        let result = if only_this_bin {
+            resource.compile_for(bin)
+        } else {
+            resource.compile()
+        };
         if cfg!(windows) && target_env == "gnu" {
             unsafe { std::env::set_var("CARGO_MANIFEST_DIR", original_manifest_dir) };
         }

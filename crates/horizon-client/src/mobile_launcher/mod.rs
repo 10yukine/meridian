@@ -1118,6 +1118,11 @@ impl MobileLauncher {
         open
     }
 
+    /// Whether the Skins page is open (a PC takes a PNG dropped on the window there).
+    pub fn showing_skins(&self) -> bool {
+        self.route == Route::Skins
+    }
+
     /// Whether the pointer is over something that takes a click (a PC shows a hand there).
     pub fn hovering(&self, ui: &Ui) -> bool {
         self.layout(&mut Canvas::Hit(ui))
@@ -1247,6 +1252,11 @@ impl MobileLauncher {
     /// A line for the player on the screen's status note (the last game closed unexpectedly).
     pub fn note(&mut self, text: impl Into<String>) {
         self.status_note = Some(text.into());
+    }
+
+    /// Takes the status note away (a PC's launcher, once the game it started has ended).
+    pub fn clear_note(&mut self) {
+        self.status_note = None;
     }
 
     /// Marks whether Play is warming the selected profile's wasm mod cache before starting.

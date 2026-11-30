@@ -28,6 +28,11 @@ pub const GAME_IDENTITY: [u8; horizon_mod_package::game_identity::MARK.len()] =
 pub fn main() {
     horizon_guest_stack::prepare_main();
     horizon_mod_host::exit_if_compile_child();
+    play();
+}
+
+/// The game, after the process's own start-up (`prepare_main`, `exit_if_compile_child`).
+fn play() {
     let startup = horizon_client::entry::prepare();
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     std::hint::black_box(&horizon_mod_package::holder::CAPABILITY);
@@ -39,6 +44,24 @@ pub fn main() {
         horizon_mod_host::main_with(Vec::new(), &[], &[], startup);
     }
 }
+
+/// Meridian's executable on a PC: the launcher when started by hand (no arguments, no
+/// `HORIZON_RESOURCES`), the game when the launcher starts it again (Play sets that variable) or
+/// when anything is given on the command line. Everything else about starting is [`main`]'s.
+pub fn meridian_main() {
+    horizon_guest_stack::prepare_main();
+    horizon_mod_host::exit_if_compile_child();
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    horizon_mod_package::holder::enter();
+    #[cfg(windows)]
+    if std::env::args_os().len() <= 1 && std::env::var_os("HORIZON_RESOURCES").is_none() {
+        return desktop_hooks::launcher();
+    }
+    play();
+}
+
+#[cfg(windows)]
+mod desktop_hooks;
 
 /// Establish the executable main thread stack before initialization.
 pub use horizon_guest_stack::prepare_main as prepare_main_stack;

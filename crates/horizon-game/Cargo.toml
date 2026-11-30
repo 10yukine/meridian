@@ -12,6 +12,9 @@ horizon-client = { path = "../horizon-client", default-features = false }
 horizon-mod-package = { path = "../horizon-mod-package", default-features = false, features = ["index"] }
 
 horizon-mod-host = { path = "../horizon-mod-host", default-features = false }
+# The PC launcher's hooks (desktop_hooks.rs): the clipboard and the window's platform parts.
+horizon-client-render = { path = "../horizon-client-render" }
+horizon-client-input = { path = "../horizon-client-input" }
 
 [lints]
 workspace = true
@@ -21,6 +24,11 @@ workspace = true
 [[bin]]
 name = "horizon-client"
 path = "src/main.rs"
+test = false
+
+[[bin]]
+name = "meridian"
+path = "src/bin/meridian.rs"
 test = false
 
 [features]
