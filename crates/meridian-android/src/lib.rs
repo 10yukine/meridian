@@ -4,10 +4,7 @@
 //! them on a PC. android-activity sends stdout and stderr to logcat (tag `RustStdoutStderr`).
 #![cfg(target_os = "android")]
 
-use horizon_client::launcher_backend::{
-    launch::{self, Launch},
-    profile_dir,
-};
+use horizon_client::launcher_backend::launch::{self, Launch};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use winit::platform::android::activity::AndroidApp;
@@ -333,7 +330,8 @@ fn trace_startup(home: &Path, which: &str) {
 /// The game folder and account the launcher chose, as `--game-dir` and `--session-file` give
 /// them on a computer: the profile's folder, the resources every profile shares, the account.
 fn enter(home: &Path, launch: &Launch) -> bool {
-    let dir = profile_dir(home, &launch.profile);
+    let env = launch::game_env(home, launch);
+    let dir = env.dir;
     if let Err(error) = std::fs::create_dir_all(&dir).and_then(|()| std::env::set_current_dir(&dir))
     {
         eprintln!("Meridian: cannot use profile {}: {error}", launch.profile);
@@ -346,26 +344,8 @@ fn enter(home: &Path, launch: &Launch) -> bool {
     launch::seed_builtin_mods(home, &dir);
     // SAFETY: no thread of ours reads the environment yet: the game has not started.
     unsafe {
-        std::env::set_var("HORIZON_RESOURCES", launch::resources_dir(home));
-        if launch.session {
-            std::env::set_var("HORIZON_SESSION_FILE", launch::session_file(home));
-        }
-        if let Some(name) = &launch.name {
-            std::env::set_var("HORIZON_PLAYER_NAME", name);
-            // The skin this offline name chose on the launcher's Skins page, as a desktop
-            // launcher hands one over.
-            if let Some((skin, slim)) = launch::offline_skin(home, name) {
-                std::env::set_var("HORIZON_OFFLINE_SKIN", skin);
-                std::env::set_var(
-                    "HORIZON_OFFLINE_SKIN_MODEL",
-                    if slim { "slim" } else { "classic" },
-                );
-            }
-        }
-        // The game's arguments from Settings: Android starts the app without any.
-        let args = launch::game_args(home);
-        if !args.is_empty() {
-            std::env::set_var("HORIZON_EXTRA_ARGS", args.join("\n"));
+        for (key, value) in env.vars {
+            std::env::set_var(key, value);
         }
         let native_dir = dir.join("native-libs");
         if native_dir.join("native-mods.json").is_file() {

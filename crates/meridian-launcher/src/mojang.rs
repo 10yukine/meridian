@@ -331,7 +331,7 @@ fn is_pending(artifact: &Artifact) -> bool {
 
 /// Keeps the files still to fetch (missing or not the listed sha1) and returns their size: the
 /// download's total, so its progress is right on a first run and on a resumed one alike.
-fn pending(files: &mut Vec<Artifact>) -> u64 {
+pub(crate) fn pending(files: &mut Vec<Artifact>) -> u64 {
     files.retain(is_pending);
     files.iter().filter_map(|f| f.size).sum()
 }

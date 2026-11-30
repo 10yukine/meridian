@@ -8,6 +8,10 @@ use std::{
 pub(super) const SAVE_ERROR: &str = "Could not save your account. Try signing in again.";
 
 pub(super) fn private_account_file(root: &Path) -> Option<PathBuf> {
+    // On Windows the file is sealed to the signed-in user (DPAPI), so any folder will do.
+    if cfg!(windows) {
+        return Some(root.join("launcher-account.bin"));
+    }
     // Only accept Android's internal data directories, including the path resolved through
     // /data/data on the primary user. A game folder on shared storage never receives credentials.
     let root = root.canonicalize().ok()?;
@@ -79,13 +83,13 @@ enum Stored {
 impl Shelf {
     pub(super) fn load(path: &Path) -> io::Result<Self> {
         remove_if_present(&path.with_extension("tmp"))?;
-        let file = match fs::File::open(path) {
-            Ok(file) => file,
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(error) => return Err(error),
         };
-        let stored = serde_json::from_reader(file)
-            .map_err(io::Error::other)
+        let stored = unseal(bytes)
+            .and_then(|json| serde_json::from_slice(&json).map_err(io::Error::other))
             .inspect_err(|_| set_aside(path))?;
         let mut shelf = match stored {
             Stored::Shelf(shelf) if shelf.active.is_none_or(|i| i < shelf.entries.len()) => shelf,
@@ -132,7 +136,7 @@ impl Shelf {
         }
         let result = (|| {
             let mut file = options.open(&temp)?;
-            let bytes = serde_json::to_vec(self).map_err(io::Error::other)?;
+            let bytes = seal(serde_json::to_vec(self).map_err(io::Error::other)?)?;
             file.write_all(&bytes)?;
             file.sync_all()?;
             drop(file);
@@ -143,6 +147,66 @@ impl Shelf {
         }
         result
     }
+}
+
+/// What goes to disk: the JSON as is, except on Windows, where it is sealed with DPAPI (user
+/// scope, so only this Windows user can read it back, on this PC).
+#[cfg(not(windows))]
+fn seal(json: Vec<u8>) -> io::Result<Vec<u8>> {
+    Ok(json)
+}
+
+#[cfg(not(windows))]
+fn unseal(bytes: Vec<u8>) -> io::Result<Vec<u8>> {
+    Ok(bytes)
+}
+
+#[cfg(windows)]
+fn seal(json: Vec<u8>) -> io::Result<Vec<u8>> {
+    use windows_sys::Win32::Security::Cryptography::CryptProtectData;
+    use std::ptr::null;
+    // SAFETY: `input` and `output` are valid blobs for the call (see `dpapi`); the rest are unused.
+    dpapi(&json, |input, output| unsafe {
+        CryptProtectData(input, null(), null(), null(), null(), CRYPTPROTECT_UI_FORBIDDEN, output)
+    })
+}
+
+#[cfg(windows)]
+fn unseal(bytes: Vec<u8>) -> io::Result<Vec<u8>> {
+    use windows_sys::Win32::Security::Cryptography::CryptUnprotectData;
+    use std::ptr::{null, null_mut};
+    // SAFETY: as in `seal`.
+    dpapi(&bytes, |input, output| unsafe {
+        CryptUnprotectData(input, null_mut(), null(), null(), null(), CRYPTPROTECT_UI_FORBIDDEN, output)
+    })
+}
+
+#[cfg(windows)]
+use windows_sys::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN};
+
+/// Runs a DPAPI call on `data` and copies its output out, freeing the system's buffer.
+#[cfg(windows)]
+fn dpapi(
+    data: &[u8],
+    call: impl FnOnce(*const CRYPT_INTEGER_BLOB, *mut CRYPT_INTEGER_BLOB) -> i32,
+) -> io::Result<Vec<u8>> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(data.len()).map_err(io::Error::other)?,
+        pbData: data.as_ptr().cast_mut(),
+    };
+    let mut output = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+    if call(&input, &mut output) == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: on success `pbData` points to `cbData` bytes that the system allocated for us.
+    let bytes =
+        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
+    unsafe { LocalFree(output.pbData.cast()) };
+    Ok(bytes)
 }
 
 /// An unreadable account file is renamed (keeping its 0600 mode) so the next sign-in's save
@@ -167,6 +231,11 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    /// Writes an account file as the platform stores it (sealed on Windows).
+    fn put(path: &Path, json: &[u8]) {
+        fs::write(path, seal(json.to_vec()).unwrap()).unwrap();
+    }
+
     #[test]
     fn loads_previous_single_account_without_exposing_a_session() {
         let mut nonce = [0; 8];
@@ -176,7 +245,7 @@ mod tests {
             u64::from_ne_bytes(nonce)
         );
         let path = std::env::temp_dir().join(name);
-        fs::write(&path, br#"{"provider":"offline","name":"OldPlayer"}"#).unwrap();
+        put(&path, br#"{"provider":"offline","name":"OldPlayer"}"#);
         let shelf = Shelf::load(&path).unwrap();
         assert_eq!(shelf.active, Some(0));
         assert_eq!(
@@ -204,6 +273,36 @@ mod tests {
         fs::remove_file(&bad).unwrap();
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn dpapi_seals_round_trip_and_a_flipped_byte_is_set_aside() {
+        let json = br#"{"entries":[{"provider":"offline","name":"Steve"}],"active":0}"#.to_vec();
+        let sealed = seal(json.clone()).unwrap();
+        assert_ne!(sealed, json);
+        assert_eq!(unseal(sealed.clone()).unwrap(), json);
+
+        let mut nonce = [0; 8];
+        getrandom::fill(&mut nonce).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "meridian-sealed-account-{:016x}.bin",
+            u64::from_ne_bytes(nonce)
+        ));
+        let shelf = Shelf {
+            entries: vec![Remembered::Offline { name: "Steve".into() }],
+            active: Some(0),
+        };
+        shelf.save(&path).unwrap();
+        assert_eq!(Shelf::load(&path).unwrap().entries.len(), 1);
+
+        let mut bad = fs::read(&path).unwrap();
+        let mid = bad.len() / 2;
+        bad[mid] ^= 0xFF;
+        fs::write(&path, &bad).unwrap();
+        assert!(Shelf::load(&path).is_err());
+        assert!(!path.exists());
+        fs::remove_file(path.with_extension("json.bad")).unwrap();
+    }
+
     #[test]
     fn discards_invalid_offline_names_and_preserves_the_selection() {
         let mut nonce = [0; 8];
@@ -212,7 +311,7 @@ mod tests {
             "meridian-invalid-account-{:016x}.json",
             u64::from_ne_bytes(nonce)
         ));
-        fs::write(&path, br#"{"provider":"offline","name":"bad name"}"#).unwrap();
+        put(&path, br#"{"provider":"offline","name":"bad name"}"#);
         let shelf = Shelf::load(&path).unwrap();
         assert!(shelf.entries.is_empty());
         assert_eq!(shelf.active, None);

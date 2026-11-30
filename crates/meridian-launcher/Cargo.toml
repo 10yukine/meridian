@@ -30,3 +30,6 @@ workspace = true
 libc = "0.2"
 xz4rust = { version = "0.2.3", default-features = false, features = ["std", "crc64"] }
 tar = { version = "0.4", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }

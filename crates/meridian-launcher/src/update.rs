@@ -9,6 +9,17 @@ use std::{
 const CHANNEL: &str = "https://api.github.com/repos/10yukine/Meridian/releases/latest";
 const RELEASE_PAGE: &str = "https://github.com/10yukine/Meridian/releases/tag/";
 const APK: &str = "meridian-release-arm64-v8a.apk";
+const WINDOWS_ZIP: &str = "meridian-windows-x64.zip";
+/// The release asset this platform installs (none: it has no release to offer), and whether a
+/// newer release without it is an error. Android's is. On a PC the zip may follow the APK, so
+/// until it does the release reads as up to date.
+const ASSET: (Option<&str>, bool) = if cfg!(target_os = "android") {
+    (Some(APK), true)
+} else if cfg!(windows) {
+    (Some(WINDOWS_ZIP), false)
+} else {
+    (None, false)
+};
 const MAX_REPLY: u64 = 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,7 +99,7 @@ fn check_url(url: &str, current: &str) -> State {
     {
         return State::Unavailable("Could not read the release information.".into());
     }
-    release_state(&body, current)
+    release_state(&body, current, ASSET.0, ASSET.1)
 }
 
 /// Stable three-part versions only: prereleases and unusual tags need an explicit release policy.
@@ -106,7 +117,7 @@ fn version(text: &str) -> Option<[u64; 3]> {
     parts.next().is_none().then_some(out)
 }
 
-fn release_state(body: &[u8], current: &str) -> State {
+fn release_state(body: &[u8], current: &str, asset: Option<&str>, missing_is_error: bool) -> State {
     let invalid =
         || State::Unavailable("Meridian release information is invalid or unsupported.".into());
     let Ok(data) = serde_json::from_slice::<serde_json::Value>(body) else {
@@ -126,17 +137,22 @@ fn release_state(body: &[u8], current: &str) -> State {
     if candidate <= installed {
         return State::UpToDate;
     }
-    let compatible = data
-        .get("assets")
-        .and_then(|v| v.as_array())
-        .is_some_and(|assets| {
-            assets.iter().any(|asset| {
-                asset.get("name").and_then(|v| v.as_str()) == Some(APK)
-                    && asset.get("state").and_then(|v| v.as_str()) == Some("uploaded")
+    let compatible = asset.is_some_and(|name| {
+        data.get("assets")
+            .and_then(|v| v.as_array())
+            .is_some_and(|assets| {
+                assets.iter().any(|asset| {
+                    asset.get("name").and_then(|v| v.as_str()) == Some(name)
+                        && asset.get("state").and_then(|v| v.as_str()) == Some("uploaded")
+                })
             })
-        });
+    });
     if !compatible {
-        return State::Unavailable("The latest release has no compatible Android APK.".into());
+        return if missing_is_error {
+            State::Unavailable("The latest release has no compatible Android APK.".into())
+        } else {
+            State::UpToDate
+        };
     }
     State::Available(Offer {
         version: tag.to_owned(),
@@ -156,26 +172,51 @@ mod tests {
             )
         };
         assert_eq!(
-            release_state(release("v0.1.0", APK).as_bytes(), "0.1.0"),
+            release_state(release("v0.1.0", APK).as_bytes(), "0.1.0", Some(APK), true),
             State::UpToDate
         );
         assert_eq!(
-            release_state(release("v0.2.0", APK).as_bytes(), "0.1.0"),
+            release_state(release("v0.2.0", APK).as_bytes(), "0.1.0", Some(APK), true),
             State::Available(Offer {
                 version: "v0.2.0".into(),
                 url: format!("{RELEASE_PAGE}v0.2.0")
             })
         );
         assert!(matches!(
-            release_state(release("v0.2.0", "other.apk").as_bytes(), "0.1.0"),
+            release_state(release("v0.2.0", "other.apk").as_bytes(), "0.1.0", Some(APK), true),
             State::Unavailable(_)
         ));
         assert!(matches!(
-            release_state(release("v0.2.0-rc1", APK).as_bytes(), "0.1.0"),
+            release_state(release("v0.2.0-rc1", APK).as_bytes(), "0.1.0", Some(APK), true),
             State::Unavailable(_)
         ));
         assert!(matches!(
-            release_state(b"not json", "0.1.0"),
+            release_state(b"not json", "0.1.0", Some(APK), true),
+            State::Unavailable(_)
+        ));
+    }
+
+    #[test]
+    fn a_pc_release_without_its_zip_is_not_an_error() {
+        let release = |asset: &str| {
+            format!(
+                r#"{{"tag_name":"v0.2.0","draft":false,"prerelease":false,"assets":[{{"name":"{asset}","state":"uploaded"}}]}}"#
+            )
+        };
+        let state = |body: &str, asset| release_state(body.as_bytes(), "0.1.0", asset, false);
+        // Only the APK so far: the zip may follow, so this PC is up to date, not unavailable.
+        assert_eq!(state(&release(APK), Some(WINDOWS_ZIP)), State::UpToDate);
+        assert_eq!(state(&release(WINDOWS_ZIP), None), State::UpToDate);
+        assert_eq!(
+            state(&release(WINDOWS_ZIP), Some(WINDOWS_ZIP)),
+            State::Available(Offer {
+                version: "v0.2.0".into(),
+                url: format!("{RELEASE_PAGE}v0.2.0")
+            })
+        );
+        // A bad release is still an error, asset or not.
+        assert!(matches!(
+            state("not json", Some(WINDOWS_ZIP)),
             State::Unavailable(_)
         ));
     }
