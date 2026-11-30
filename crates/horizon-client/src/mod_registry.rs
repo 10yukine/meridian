@@ -17,11 +17,11 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Where the registry publishes its index (the launcher's `INDEX_URL`).
-pub const INDEX_URL: &str = "https://horizon-rust.github.io/horizon-mods/index.json";
+pub const INDEX_URL: &str = "https://10yukine.github.io/meridian-mods/index.json";
 /// The Minecraft version this game is: the registry's `game`.
 pub const GAME: &str = horizon_core::version::VERSION_ID;
 /// The registry's pages on the website, `<SITE>/<id>`.
-pub const SITE: &str = "https://playhorizon.dev/mods";
+pub const SITE: &str = "https://github.com/10yukine/meridian-mods/blob/main/mods";
 /// The last index fetched, beside `options.txt`: the launcher keeps its own copy there too.
 pub const CACHE: &str = "mod-browser/horizon-index.json";
 /// What the launcher's browser installed (`installed::MANIFEST`).
@@ -32,7 +32,7 @@ const DOWNLOADS: &str = "mod-browser/downloads";
 const MAX_INDEX: u64 = 16 << 20;
 /// The game asks the registry by this name.
 const AGENT: &str = concat!(
-    "horizon-rust/horizon/",
+    "meridian/",
     env!("CARGO_PKG_VERSION"),
     " (in-game mod browser)"
 );
@@ -130,7 +130,7 @@ pub fn listings(index: &Index, home: &Path) -> Vec<Listing> {
                 published: v.published.clone(),
                 changelog: v.changelog.clone(),
                 downloads: p.downloads,
-                page: format!("{SITE}/{}", p.id),
+                page: format!("{SITE}/{}.toml", p.id),
                 installed: installed.version_of(home, &p.id),
             })
         })
@@ -240,7 +240,7 @@ pub fn install(
         "number": v.version,
         "file": relative,
         "checksum": format!("SHA-256:{}", v.file.sha256),
-        "page": format!("{SITE}/{}", p.id),
+        "page": format!("{SITE}/{}.toml", p.id),
         "dependency": false,
         "verdict": if verified { "Verified" } else { "Unsigned" },
     }));

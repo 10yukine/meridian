@@ -9,7 +9,7 @@ use horizon_mod_package::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-const INDEX: &str = "https://horizon-rust.github.io/horizon-mods/index.json";
+const INDEX: &str = "https://10yukine.github.io/meridian-mods/index.json";
 const GAME: &str = "26.3";
 
 fn fetch(

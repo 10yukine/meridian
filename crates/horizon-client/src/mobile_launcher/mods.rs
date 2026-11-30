@@ -1,4 +1,4 @@
-//! Mod Manager: profile name tabs, per-mod ON/OFF + Remove controls, and Horizon registry browser.
+//! Mod Manager: profile name tabs, per-mod ON/OFF + Remove controls, and mod catalogue browser.
 
 use super::widgets::{
     Canvas, HitRect, Tone, draw_button, draw_icon_box, draw_icon_check, draw_icon_trash_button,
@@ -544,7 +544,7 @@ impl MobileLauncher {
                     palette::text(),
                     title,
                 );
-                let sub = tr("Add them from Horizon's registry.");
+                let sub = tr("Add them from the mod catalogue.");
                 let sw = p.measure(Face::Regular, ui_theme::small(), sub);
                 p.text_line(
                     Face::Regular,
@@ -691,7 +691,7 @@ impl MobileLauncher {
         let search = self.backend.mod_search();
         if !ultra_pane {
             if let Some(p) = ui.paint() {
-                let title = tr("Horizon Registry");
+                let title = tr("Mod Catalogue");
                 let fit_title = truncate_to_fit(p, Face::SemiBold, 13.5, title, pw);
                 p.text_line(
                     Face::SemiBold,
@@ -733,7 +733,7 @@ impl MobileLauncher {
             pw - search_btn_w - 6.0,
             search_h,
             if self.mod_search_query.is_empty() && !self.mod_search_focused {
-                tr("Search Horizon mods")
+                tr("Search mods")
             } else {
                 ""
             },
@@ -768,7 +768,7 @@ impl MobileLauncher {
                         px,
                         py + 6.0,
                         palette::muted(),
-                        tr("Searching Horizon registry..."),
+                        tr("Searching the catalogue..."),
                     );
                 }
             }
@@ -781,7 +781,7 @@ impl MobileLauncher {
                         px,
                         py + 6.0,
                         col_danger,
-                        tr("Horizon registry unavailable."),
+                        tr("Mod catalogue unavailable."),
                     );
                     let reason = err
                         .split_once(": status ")
