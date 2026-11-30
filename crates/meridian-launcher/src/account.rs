@@ -109,7 +109,7 @@ fn builder() -> ureq::AgentBuilder {
         .timeout_connect(Duration::from_secs(10))
         .redirects(0)
         .resolver(Interleaved(System))
-        .user_agent(&format!("horizon-launcher/{}", env!("CARGO_PKG_VERSION")))
+        .user_agent(&format!("meridian-launcher/{}", env!("CARGO_PKG_VERSION")))
 }
 
 /// A sign-in request with bounded network timeouts.

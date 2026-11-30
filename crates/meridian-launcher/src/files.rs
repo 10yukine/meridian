@@ -568,7 +568,7 @@ pub fn classify_staged_file(
     let lower = display_name.trim().to_ascii_lowercase();
     if lower.ends_with(".mcpack") || lower.ends_with(".mcworld") || lower.ends_with(".mcaddon") {
         return Err(
-            "Bedrock Edition packs (.mcpack/.mcworld/.mcaddon) are not compatible with Horizon/Java Edition."
+            "Bedrock Edition packs (.mcpack/.mcworld/.mcaddon) are not compatible with Java Edition."
                 .into(),
         );
     }
