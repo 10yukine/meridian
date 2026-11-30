@@ -11,6 +11,7 @@
 
 mod auth;
 mod capes;
+mod desktop;
 mod home;
 mod install;
 mod mods;
@@ -389,6 +390,12 @@ pub struct MobileLauncher {
     motion: motion::Motion,
     /// The screen's safe area, from the platform ([`Self::set_safe_insets`]).
     safe: SafeInsets,
+    /// A PC (R1, [`Self::set_desktop`]): a left sidebar and the account at the top right instead
+    /// of the top bar and the dock; Play sits on Home's card.
+    desktop: bool,
+    /// Where Home's card put the profile picker on a PC (x, y, width with Play, height): the
+    /// profile list drops down from it.
+    desk_pill: Cell<Option<(f32, f32, f32, f32)>>,
     page_motion: Cell<(Route, Route, Instant)>,
     rail_motion: Cell<(usize, usize, Instant)>,
     popup_motion: Cell<(bool, bool, Instant)>,
@@ -555,6 +562,8 @@ impl MobileLauncher {
             dots: Cell::new([(0.0, 0, motion::long_ago()); 3]),
             motion: motion::Motion::new(animations),
             safe: SafeInsets::default(),
+            desktop: false,
+            desk_pill: Cell::new(None),
             page_motion: Cell::new((Route::Home, Route::Home, motion::long_ago())),
             rail_motion: Cell::new((0, 0, motion::long_ago())),
             popup_motion: Cell::new((false, false, motion::long_ago())),
@@ -996,6 +1005,33 @@ impl MobileLauncher {
         };
     }
 
+    /// A mouse wheel on a PC, `delta_y` UI pixels (positive: toward earlier rows) with the pointer
+    /// at `at` (dp): over one of Profiles' lists it turns that list's page, one a notch; anywhere
+    /// else it scrolls as a drag does.
+    pub fn wheel(&mut self, at: (f32, f32), delta_y: f32) {
+        if self.route == Route::Mods
+            && !self.profile_popup_open
+            && delta_y != 0.0
+            && let Some((_, split)) = self.mod_lists.get().filter(|&(top, _)| at.1 >= top)
+        {
+            let list = usize::from(at.0 >= split);
+            let last = self.mod_pages.get()[list].saturating_sub(1);
+            let page = if list == 0 {
+                &mut self.mods_list_page
+            } else {
+                &mut self.mod_registry_page
+            };
+            let now = (*page).min(last);
+            *page = if delta_y < 0.0 {
+                (now + 1).min(last)
+            } else {
+                now.saturating_sub(1)
+            };
+            return;
+        }
+        self.scroll(0.0, delta_y);
+    }
+
     /// A drag began at `at` (dp). On Mods and Accounts, one begun on a paged list turns its
     /// pages ([`Self::scroll`]); above Mods' lists it scrolls the profile tabs.
     pub fn drag_from(&mut self, at: (f32, f32)) {
@@ -1039,6 +1075,54 @@ impl MobileLauncher {
     /// The screen's safe area, as the platform reports it.
     pub fn set_safe_insets(&mut self, insets: SafeInsets) {
         self.safe = insets;
+    }
+
+    /// A PC's shell (R1): the pages in a left sidebar with Settings at its bottom, the account at
+    /// the top right, Play beside the profile picker on Home. A phone keeps the top bar and dock.
+    pub fn set_desktop(&mut self, desktop: bool) {
+        self.desktop = desktop;
+    }
+
+    /// Esc on a PC: closes what is open over the page (a question, a pop-up, the profile list,
+    /// the account list, a name being typed, the log's search). Whether anything was.
+    pub fn escape(&mut self) -> bool {
+        let open = self.confirm_free_space
+            || self.confirm_remove_profile.is_some()
+            || self.language_popup_open
+            || self.health_modal_open
+            || self.updates_open
+            || self.cape_modal_open
+            || self.mod_details.is_some()
+            || self.install_modal_open
+            || self.profile_popup_open
+            || self.profile_rename.is_some()
+            || self.log_search_open
+            || self.mod_search_focused
+            || self.route == Route::AccountSwitcher;
+        self.confirm_free_space = false;
+        self.confirm_remove_profile = None;
+        self.language_popup_open = false;
+        self.health_modal_open = false;
+        self.updates_open = false;
+        self.cape_modal_open = false;
+        self.mod_details = None;
+        self.install_modal_open = false;
+        self.profile_popup_open = false;
+        self.profile_rename = None;
+        self.log_search_open = false;
+        self.log_search_focused = false;
+        self.mod_search_focused = false;
+        if self.route == Route::AccountSwitcher {
+            self.route = Route::Home;
+        }
+        open
+    }
+
+    /// Whether the pointer is over something that takes a click (a PC shows a hand there).
+    pub fn hovering(&self, ui: &Ui) -> bool {
+        self.layout(&mut Canvas::Hit(ui))
+            .iter()
+            .any(|h| h.contains(ui.cursor))
     }
 
     fn is_onboarding(&self, accounts: &[Account]) -> bool {
@@ -2309,7 +2393,7 @@ impl MobileLauncher {
                 || self.route == Route::Home && self.log_search_focused
                 || self.route == Route::Mods && self.mod_search_focused
                 || self.route == Route::Settings && self.game_args_focused);
-        let bottom_h = if typing {
+        let bottom_h = if typing || self.desktop {
             0.0
         } else if kb_h {
             46.0
@@ -2364,21 +2448,36 @@ impl MobileLauncher {
             } else {
                 &mut hits
             };
-            self.draw_top_bar(
-                ui,
-                chrome_hits,
-                ui_w,
-                x0,
-                x1,
-                y0,
-                top_h,
-                pad,
-                &setup,
-                col_success,
-                col_danger,
-            );
+            if self.desktop {
+                self.draw_side_bar(ui, chrome_hits, ui_h);
+                self.draw_account_row(
+                    ui,
+                    chrome_hits,
+                    ui_w,
+                    ui_h,
+                    &account,
+                    &setup,
+                    accounts_open,
+                    col_success,
+                    col_danger,
+                );
+            } else {
+                self.draw_top_bar(
+                    ui,
+                    chrome_hits,
+                    ui_w,
+                    x0,
+                    x1,
+                    y0,
+                    top_h,
+                    pad,
+                    &setup,
+                    col_success,
+                    col_danger,
+                );
+            }
         }
-        let (prof_x, prof_w) = if typing {
+        let (prof_x, prof_w) = if typing || self.desktop {
             (0.0, 0.0)
         } else {
             self.draw_bottom_bar(
@@ -2408,10 +2507,19 @@ impl MobileLauncher {
         } else {
             12.0
         };
-        let main_x = x0 + pad;
-        let main_y = y0 + top_h + v_margin;
-        let main_w = (safe_w - pad * 2.0).max(280.0);
-        let main_h = (dock_y - main_y - v_margin).max(0.0);
+        let (main_x, main_y, main_w, main_h) = if self.desktop {
+            desktop::frame(ui_w, ui_h)
+        } else {
+            let main_y = y0 + top_h + v_margin;
+            (
+                x0 + pad,
+                main_y,
+                (safe_w - pad * 2.0).max(280.0),
+                (dock_y - main_y - v_margin).max(0.0),
+            )
+        };
+        // Home's card says where the profile picker is, this frame (a PC only).
+        self.desk_pill.set(None);
 
         let top_hits = if self.profile_popup_open || popup {
             &mut bg_hits
@@ -2583,11 +2691,16 @@ impl MobileLauncher {
             }
             return hits;
         }
-        if self.profile_popup_open || (popup_open > 0.0 && !typing && matches!(ui, Canvas::Draw(_)))
+        // On a PC the list drops down from Home's picker (no dim: a PC's menus don't dim the window).
+        let drop = self.desk_pill.get().filter(|_| self.desktop);
+        if (self.profile_popup_open || (popup_open > 0.0 && !typing && matches!(ui, Canvas::Draw(_))))
+            && (!self.desktop || drop.is_some())
         {
             // The pop-up rises out of the profile pill (0.20 s) and lowers back into it (0.13 s);
             // while closing, it takes no taps and leaves the page's scroll_max alone.
-            if let Some(p) = ui.paint() {
+            if let Some(p) = ui.paint()
+                && drop.is_none()
+            {
                 p.rounded(
                     0.0,
                     0.0,
@@ -2604,15 +2717,20 @@ impl MobileLauncher {
             } else {
                 &mut closing_hits
             };
+            let (top_lim, bottom_lim, list_x, list_w) = match drop {
+                Some((x, y, w, h)) => (y + h, ui_h - 8.0, x, w),
+                None => (y0 + top_h, dock_y, prof_x, prof_w),
+            };
             let start = motion::mark(ui);
             self.draw_profile_popup(
                 ui,
                 popup_hits,
                 ui_w,
-                y0 + top_h,
-                dock_y,
-                prof_x,
-                prof_w,
+                top_lim,
+                bottom_lim,
+                list_x,
+                list_w,
+                drop.is_some(),
                 &setup,
                 &profiles,
                 col_success,
@@ -2621,8 +2739,11 @@ impl MobileLauncher {
             if !self.profile_popup_open {
                 self.scroll_max.set(saved_scroll);
             }
-            let (cx, cy) = (prof_x + prof_w * 0.5, dock_y);
-            let rise = 10.0 * (1.0 - popup_open);
+            let (cx, cy) = (
+                list_x + list_w * 0.5,
+                if drop.is_some() { top_lim } else { dock_y },
+            );
+            let rise = if drop.is_some() { -8.0 } else { 10.0 } * (1.0 - popup_open);
             motion::shape(
                 ui,
                 start,
@@ -2929,92 +3050,9 @@ impl MobileLauncher {
         });
 
         // Right-side compact status pill chip.
-        let (chip_label, dot_col, chip_clickable) =
-            match setup {
-                Setup::Running(prog) => {
-                    let pct = (stage_fraction(prog) * 100.0).round() as u32;
-                    (
-                        trf(
-                            "{stage} {pct}%",
-                            &[("stage", stage_name(prog.stage)), ("pct", &pct.to_string())],
-                        ),
-                        palette::accent_star(),
-                        true,
-                    )
-                }
-                Setup::Failed { error, .. } => (
-                    if error.starts_with("Setup cancelled.")
-                        || error.starts_with("Download cancelled.")
-                    {
-                        tr("Install stopped")
-                    } else {
-                        tr("Setup failed")
-                    }
-                    .to_owned(),
-                    col_danger,
-                    true,
-                ),
-                Setup::Ready => ("MC 26.3".to_owned(), col_success, false),
-                Setup::Needed => ("MC 26.3".to_owned(), palette::muted(), false),
-            };
         let chip_h = (top_h - 16.0).clamp(22.0, 26.0);
         let chip_y = y0 + ((top_h - chip_h) * 0.5).round();
-        let chip_text_w = ui
-            .ro()
-            .measure(Face::Medium, ui_theme::small(), &chip_label);
-        let chip_w = (10.0 + 6.0 + 6.0 + chip_text_w + 10.0).ceil();
-        let chip_x = right - chip_w;
-        let chip_hit = HitRect {
-            id: ButtonId::ViewInstallScreen,
-            x: chip_x,
-            y: chip_y,
-            w: chip_w,
-            h: chip_h,
-        };
-        if let Some(p) = ui.paint() {
-            let hovered = chip_clickable && chip_hit.contains(p.cursor);
-            let fill = if hovered {
-                palette::surface_hover()
-            } else {
-                palette::card_solid()
-            };
-            let bdr = if hovered {
-                palette::accent_star()
-            } else if matches!(setup, Setup::Failed { .. }) {
-                color::with_alpha(col_danger, 0.70)
-            } else if matches!(setup, Setup::Running(_)) {
-                color::with_alpha(palette::accent_star(), 0.55)
-            } else {
-                palette::border_subtle()
-            };
-            let radius = chip_h * 0.5;
-            p.rounded(chip_x, chip_y, chip_w, chip_h, radius, fill);
-            p.border(chip_x, chip_y, chip_w, chip_h, radius, bdr);
-            p.rounded(
-                chip_x + 10.0,
-                chip_y + ((chip_h - 6.0) * 0.5).round(),
-                6.0,
-                6.0,
-                3.0,
-                dot_col,
-            );
-            p.text_line(
-                Face::Medium,
-                ui_theme::small(),
-                chip_h,
-                chip_x + 22.0,
-                chip_y,
-                if chip_clickable {
-                    palette::text()
-                } else {
-                    palette::body()
-                },
-                &chip_label,
-            );
-        }
-        if chip_clickable {
-            hits.push(chip_hit);
-        }
+        let chip_x = draw_setup_chip(ui, hits, right, chip_y, chip_h, setup, col_success, col_danger);
 
         // Centered outer segmented nav capsule.
         let pill_h = (top_h - 10.0).clamp(26.0, 32.0);
@@ -3155,13 +3193,37 @@ impl MobileLauncher {
         let ideal_prof_x = ((x0 + x1 - prof_w) * 0.5).round();
         let prof_x = ideal_prof_x.clamp(mid_left, (mid_right - prof_w).max(mid_left));
 
-        // 1. Bottom-left: Borderless Player Head + Account Switcher
+        self.draw_account_button(ui, hits, pad, by, acct_w, bar_h, account, chevrons.0);
+        let pill_h = (bar_h - if bar_h < 42.0 { 2.0 } else { 6.0 }).clamp(34.0, 44.0);
+        let pill_y = by + ((bar_h - pill_h) * 0.5).round();
+        self.draw_profile_pill(
+            ui, hits, prof_x, pill_y, prof_w, pill_h, setup, profiles, true, chevrons.1, col_success,
+            col_danger,
+        );
+        self.draw_play_action(ui, hits, play_x, by, play_w, bar_h, account, setup, profiles);
+        (prof_x, prof_w)
+    }
+
+    /// The account: its head, name and provider, and a chevron that turns `turn` (0 to 1) as the
+    /// account list opens. The dock's bottom left on a phone, the top right on a PC.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_account_button(
+        &self,
+        ui: &mut Canvas<'_, '_>,
+        hits: &mut Vec<HitRect>,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        account: &Option<Account>,
+        turn: f32,
+    ) {
         let acct_hit = HitRect {
             id: ButtonId::OpenAccountSwitcher,
-            x: pad,
-            y: by,
-            w: acct_w,
-            h: bar_h,
+            x,
+            y,
+            w,
+            h,
         };
         let (acct_name, acct_sub) = match account {
             Some(a) => (account_short(a), account_provider_tag(a)),
@@ -3172,10 +3234,10 @@ impl MobileLauncher {
             let hovered = acct_hit.contains(p.cursor);
             if active || hovered {
                 p.rounded(
-                    pad,
-                    by,
-                    acct_w,
-                    bar_h,
+                    x,
+                    y,
+                    w,
+                    h,
                     10.0,
                     if active {
                         color::with_alpha(palette::accent(), 0.16)
@@ -3185,34 +3247,34 @@ impl MobileLauncher {
                 );
                 if active {
                     p.border(
-                        pad,
-                        by,
-                        acct_w,
-                        bar_h,
+                        x,
+                        y,
+                        w,
+                        h,
                         10.0,
                         color::with_alpha(palette::accent_star(), 0.65),
                     );
                 }
             }
 
-            let head_sz = (bar_h - 8.0).clamp(28.0, 38.0);
-            let head_y = by + ((bar_h - head_sz) * 0.5).round();
+            let head_sz = (h - 8.0).clamp(28.0, 38.0);
+            let head_y = y + ((h - head_sz) * 0.5).round();
             let head = account.as_ref().and_then(|a| self.backend.player_head(a));
-            draw_player_head(p, pad + 6.0, head_y, head_sz, head.as_ref(), acct_name);
+            draw_player_head(p, x + 6.0, head_y, head_sz, head.as_ref(), acct_name);
 
-            let tx = pad + head_sz + 14.0;
-            let max_tw = (acct_w - head_sz - 24.0).max(40.0);
+            let tx = x + head_sz + 14.0;
+            let max_tw = (w - head_sz - 24.0).max(40.0);
             let fit_n = truncate_to_fit(p, Face::SemiBold, 13.5, acct_name, max_tw - 14.0);
             let nw = p.measure(Face::SemiBold, 13.5, &fit_n);
-            let name_y = by
-                + if bar_h < 42.0 {
+            let name_y = y
+                + if h < 42.0 {
                     3.0
-                } else if bar_h < 46.0 {
+                } else if h < 46.0 {
                     5.0
                 } else {
                     7.0
                 };
-            let name_h = if bar_h < 42.0 { 16.0 } else { 18.0 };
+            let name_h = if h < 42.0 { 16.0 } else { 18.0 };
             p.text_line(
                 Face::SemiBold,
                 13.5,
@@ -3235,7 +3297,7 @@ impl MobileLauncher {
                 1.0,
                 acx,
                 acy,
-                std::f32::consts::PI * chevrons.0,
+                std::f32::consts::PI * turn,
             );
 
             let fit_sub = truncate_to_fit(p, Face::Regular, 10.5, acct_sub, max_tw);
@@ -3251,25 +3313,41 @@ impl MobileLauncher {
         }
         hits.push(acct_hit);
 
-        // 2. Bottom-center: Single-line Profile Selector Pill (toggles upward bar-width dropdown)
+    }
+
+    /// The selected profile's pill: its state dot, name, stats (`stats`) and a chevron that turns
+    /// `turn` as the profile list opens. Tapping it opens the list.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_profile_pill(
+        &self,
+        ui: &mut Canvas<'_, '_>,
+        hits: &mut Vec<HitRect>,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        setup: &Setup,
+        profiles: &[Profile],
+        stats: bool,
+        turn: f32,
+        col_success: u32,
+        col_danger: u32,
+    ) {
         let selected_id = self.backend.selected_profile();
         let selected = profiles
             .iter()
             .find(|p| p.id == selected_id)
             .or_else(|| profiles.first());
         let sel_name = selected.map_or(tr("Vanilla"), |p| p.name.as_str());
-        let sel_id = selected.map_or(VANILLA, |p| p.id.as_str());
         let sel_state = selected.map_or(ProfileState::Available, |p| {
             effective_profile_state(p, setup)
         });
-        let pill_h = (bar_h - if bar_h < 42.0 { 2.0 } else { 6.0 }).clamp(34.0, 44.0);
-        let pill_y = by + ((bar_h - pill_h) * 0.5).round();
         let prof_hit = HitRect {
             id: ButtonId::ToggleProfilePicker,
-            x: prof_x,
-            y: pill_y,
-            w: prof_w,
-            h: pill_h,
+            x,
+            y,
+            w,
+            h,
         };
         if let Some(p) = ui.paint() {
             let open = self.profile_popup_open;
@@ -3286,16 +3364,16 @@ impl MobileLauncher {
             } else {
                 palette::border()
             };
-            p.rounded(prof_x, pill_y, prof_w, pill_h, 11.0, fill);
-            p.border(prof_x, pill_y, prof_w, pill_h, 11.0, bdr);
+            p.rounded(x, y, w, h, 11.0, fill);
+            p.border(x, y, w, h, 11.0, bdr);
             let state_dot = match &sel_state {
                 ProfileState::Installed => col_success,
                 ProfileState::Installing(_) | ProfileState::Available => palette::accent_star(),
                 ProfileState::Failed(_) => col_danger,
             };
             p.rounded(
-                prof_x + 14.0,
-                pill_y + ((pill_h - 8.0) * 0.5).round(),
+                x + 14.0,
+                y + ((h - 8.0) * 0.5).round(),
                 8.0,
                 8.0,
                 4.0,
@@ -3311,35 +3389,35 @@ impl MobileLauncher {
                 _ => "...".to_owned(),
             };
 
-            let tx = prof_x + 30.0;
-            let chev_x = prof_x + prof_w - 18.0;
+            let tx = x + 30.0;
+            let chev_x = x + w - 18.0;
             let max_tw = (chev_x - 10.0 - tx).max(60.0);
             let name_fit = truncate_to_fit(p, Face::SemiBold, 13.5, sel_name, max_tw * 0.46);
             let nw = p.measure(Face::SemiBold, 13.5, &name_fit);
             p.text_line(
                 Face::SemiBold,
                 13.5,
-                pill_h,
+                h,
                 tx,
-                pill_y,
+                y,
                 palette::text(),
                 &name_fit,
             );
             let rem_w = max_tw - nw;
-            if rem_w > 46.0 {
+            if stats && rem_w > 46.0 {
                 let sub = format!("   {summary}");
                 let fit_s = truncate_to_fit(p, Face::Regular, ui_theme::small(), &sub, rem_w);
                 p.text_line(
                     Face::Regular,
                     ui_theme::small(),
-                    pill_h,
+                    h,
                     tx + nw,
-                    pill_y,
+                    y,
                     palette::muted(),
                     &fit_s,
                 );
             }
-            let (pcx, pcy) = (chev_x, pill_y + pill_h * 0.5);
+            let (pcx, pcy) = (chev_x, y + h * 0.5);
             let chev_start = p.batch.vertices.len();
             draw_icon_chevron(p, pcx, pcy, 7.0, palette::muted(), false);
             let chev_end = p.batch.vertices.len();
@@ -3352,12 +3430,35 @@ impl MobileLauncher {
                 1.0,
                 pcx,
                 pcy,
-                std::f32::consts::PI * chevrons.1,
+                std::f32::consts::PI * turn,
             );
         }
         hits.push(prof_hit);
+    }
 
-        // 3. Bottom-right: Primary Play / Install CTA
+    /// Play, or what stands before it: Install, the install's progress, Retry, Pick Account.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_play_action(
+        &self,
+        ui: &mut Canvas<'_, '_>,
+        hits: &mut Vec<HitRect>,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        account: &Option<Account>,
+        setup: &Setup,
+        profiles: &[Profile],
+    ) {
+        let selected_id = self.backend.selected_profile();
+        let selected = profiles
+            .iter()
+            .find(|p| p.id == selected_id)
+            .or_else(|| profiles.first());
+        let sel_id = selected.map_or(VANILLA, |p| p.id.as_str());
+        let sel_state = selected.map_or(ProfileState::Available, |p| {
+            effective_profile_state(p, setup)
+        });
         let base_ready = matches!(setup, Setup::Ready);
         let syncing = matches!(self.play_appearance_sync(), AppearanceSync::Syncing);
         let play_label = if self.play_with_last_appearance {
@@ -3370,10 +3471,10 @@ impl MobileLauncher {
                 ui,
                 hits,
                 ButtonId::PlaySelected,
-                play_x,
-                by,
-                play_w,
-                bar_h,
+                x,
+                y,
+                w,
+                h,
                 Tone::Banner,
                 if syncing {
                     tr("Syncing appearance…")
@@ -3386,10 +3487,10 @@ impl MobileLauncher {
                 ui,
                 hits,
                 ButtonId::OpenAccountSwitcher,
-                play_x,
-                by,
-                play_w,
-                bar_h,
+                x,
+                y,
+                w,
+                h,
                 tr("Pick Account"),
                 false,
             );
@@ -3399,10 +3500,10 @@ impl MobileLauncher {
                     ui,
                     hits,
                     ButtonId::InstallSelected,
-                    play_x,
-                    by,
-                    play_w,
-                    bar_h,
+                    x,
+                    y,
+                    w,
+                    h,
                     if sel_id == VANILLA {
                         tr("Install Game")
                     } else {
@@ -3416,10 +3517,10 @@ impl MobileLauncher {
                         ui,
                         hits,
                         ButtonId::ViewInstallScreen,
-                        play_x,
-                        by,
-                        play_w,
-                        bar_h,
+                        x,
+                        y,
+                        w,
+                        h,
                         Tone::Banner,
                         &trf(
                             "{stage} {pct}%",
@@ -3431,10 +3532,10 @@ impl MobileLauncher {
                     ui,
                     hits,
                     ButtonId::InstallSelected,
-                    play_x,
-                    by,
-                    play_w,
-                    bar_h,
+                    x,
+                    y,
+                    w,
+                    h,
                     Tone::Danger,
                     tr("Retry Install"),
                 ),
@@ -3442,10 +3543,10 @@ impl MobileLauncher {
                     ui,
                     hits,
                     ButtonId::PlaySelected,
-                    play_x,
-                    by,
-                    play_w,
-                    bar_h,
+                    x,
+                    y,
+                    w,
+                    h,
                     play_label,
                     true,
                 ),
@@ -3456,10 +3557,10 @@ impl MobileLauncher {
                     ui,
                     hits,
                     ButtonId::InstallSelected,
-                    play_x,
-                    by,
-                    play_w,
-                    bar_h,
+                    x,
+                    y,
+                    w,
+                    h,
                     tr("Install Profile"),
                     false,
                 ),
@@ -3467,29 +3568,29 @@ impl MobileLauncher {
                     let frac = stage_fraction(prog);
                     let pct = (frac * 100.0).round() as u32;
                     if let Some(p) = ui.paint() {
-                        p.rounded(play_x, by, play_w, bar_h, 11.0, palette::surface());
-                        p.border(play_x, by, play_w, bar_h, 11.0, palette::accent_star());
+                        p.rounded(x, y, w, h, 11.0, palette::surface());
+                        p.border(x, y, w, h, 11.0, palette::accent_star());
                         if frac > 0.0 {
                             p.rounded(
-                                play_x + 3.0,
-                                by + 3.0,
-                                ((play_w - 6.0) * frac).max(12.0),
-                                bar_h - 6.0,
+                                x + 3.0,
+                                y + 3.0,
+                                ((w - 6.0) * frac).max(12.0),
+                                h - 6.0,
                                 8.0,
                                 color::with_alpha(palette::accent_fill(), 0.78),
                             );
                         }
                         let txt = trf("Installing {pct}%...", &[("pct", &pct.to_string())]);
-                        let room = (play_w - 16.0).max(16.0);
+                        let room = (w - 16.0).max(16.0);
                         let sz = p.fit(Face::SemiBold, 14.0, &txt, room);
                         let fit = truncate_to_fit(p, Face::SemiBold, sz, &txt, room);
                         let tw = p.measure(Face::SemiBold, sz, &fit);
                         p.text_line(
                             Face::SemiBold,
                             sz,
-                            bar_h,
-                            play_x + ((play_w - tw) * 0.5).round(),
-                            by,
+                            h,
+                            x + ((w - tw) * 0.5).round(),
+                            y,
                             palette::text(),
                             &fit,
                         );
@@ -3499,10 +3600,10 @@ impl MobileLauncher {
                     ui,
                     hits,
                     ButtonId::InstallSelected,
-                    play_x,
-                    by,
-                    play_w,
-                    bar_h,
+                    x,
+                    y,
+                    w,
+                    h,
                     Tone::Danger,
                     tr("Retry Install"),
                 ),
@@ -3510,15 +3611,114 @@ impl MobileLauncher {
                     ui,
                     hits,
                     ButtonId::PlaySelected,
-                    play_x,
-                    by,
-                    play_w,
-                    bar_h,
+                    x,
+                    y,
+                    w,
+                    h,
                     play_label,
                     true,
                 ),
             }
         }
-        (prof_x, prof_w)
     }
+}
+
+/// The setup's chip, its right edge at `right`: Minecraft's version, or the install while it runs
+/// or after it failed (then it opens the install). Returns its left edge.
+#[allow(clippy::too_many_arguments)]
+fn draw_setup_chip(
+    ui: &mut Canvas<'_, '_>,
+    hits: &mut Vec<HitRect>,
+    right: f32,
+    chip_y: f32,
+    chip_h: f32,
+    setup: &Setup,
+    col_success: u32,
+    col_danger: u32,
+) -> f32 {
+    let (chip_label, dot_col, chip_clickable) =
+        match setup {
+            Setup::Running(prog) => {
+                let pct = (stage_fraction(prog) * 100.0).round() as u32;
+                (
+                    trf(
+                        "{stage} {pct}%",
+                        &[("stage", stage_name(prog.stage)), ("pct", &pct.to_string())],
+                    ),
+                    palette::accent_star(),
+                    true,
+                )
+            }
+            Setup::Failed { error, .. } => (
+                if error.starts_with("Setup cancelled.")
+                    || error.starts_with("Download cancelled.")
+                {
+                    tr("Install stopped")
+                } else {
+                    tr("Setup failed")
+                }
+                .to_owned(),
+                col_danger,
+                true,
+            ),
+            Setup::Ready => ("MC 26.3".to_owned(), col_success, false),
+            Setup::Needed => ("MC 26.3".to_owned(), palette::muted(), false),
+        };
+    let chip_text_w = ui
+        .ro()
+        .measure(Face::Medium, ui_theme::small(), &chip_label);
+    let chip_w = (10.0 + 6.0 + 6.0 + chip_text_w + 10.0).ceil();
+    let chip_x = right - chip_w;
+    let chip_hit = HitRect {
+        id: ButtonId::ViewInstallScreen,
+        x: chip_x,
+        y: chip_y,
+        w: chip_w,
+        h: chip_h,
+    };
+    if let Some(p) = ui.paint() {
+        let hovered = chip_clickable && chip_hit.contains(p.cursor);
+        let fill = if hovered {
+            palette::surface_hover()
+        } else {
+            palette::card_solid()
+        };
+        let bdr = if hovered {
+            palette::accent_star()
+        } else if matches!(setup, Setup::Failed { .. }) {
+            color::with_alpha(col_danger, 0.70)
+        } else if matches!(setup, Setup::Running(_)) {
+            color::with_alpha(palette::accent_star(), 0.55)
+        } else {
+            palette::border_subtle()
+        };
+        let radius = chip_h * 0.5;
+        p.rounded(chip_x, chip_y, chip_w, chip_h, radius, fill);
+        p.border(chip_x, chip_y, chip_w, chip_h, radius, bdr);
+        p.rounded(
+            chip_x + 10.0,
+            chip_y + ((chip_h - 6.0) * 0.5).round(),
+            6.0,
+            6.0,
+            3.0,
+            dot_col,
+        );
+        p.text_line(
+            Face::Medium,
+            ui_theme::small(),
+            chip_h,
+            chip_x + 22.0,
+            chip_y,
+            if chip_clickable {
+                palette::text()
+            } else {
+                palette::body()
+            },
+            &chip_label,
+        );
+    }
+    if chip_clickable {
+        hits.push(chip_hit);
+    }
+    chip_x
 }

@@ -3730,3 +3730,113 @@ fn pack_view_follows_new_profile_and_fits_small_landscape() {
     assert_eq!(screen.profile_pack_files, ["glow.hshader"]);
     assert_hits_fit_without_overlap(&screen, [800, 360], "shaders-small-landscape");
 }
+
+/// R1: on a PC the pages sit in a left sidebar with Settings at its bottom, the account at the top
+/// right, and Play beside the profile picker on Home's card (where PC launchers put them). The
+/// profile list drops down from the picker and Esc closes it. Nothing overlaps on any page.
+#[test]
+fn desktop_shell_puts_things_where_pc_launchers_do() {
+    // The PC's page size: 1024x576 dp (a 1280x720 window at 1.25).
+    let size = [1024, 576];
+    let mut l = MobileLauncher::new(Box::new(StubBackend {
+        accounts: vec![Account::Offline {
+            name: "Steve".into(),
+        }],
+        active: Some(0),
+        setup: Setup::Ready,
+        ..StubBackend::default()
+    }));
+    l.set_desktop(true);
+    let hit = |l: &MobileLauncher, id: ButtonId| {
+        with_ui(size, (0.0, 0.0), |ui| {
+            l.layout(&mut Canvas::Hit(ui))
+                .into_iter()
+                .find(|h| h.id == id)
+                .unwrap_or_else(|| panic!("{id:?} missing"))
+        })
+    };
+    for id in [ButtonId::GoHome, ButtonId::OpenMods, ButtonId::OpenSkins] {
+        assert!(hit(&l, id).x + hit(&l, id).w < 200.0, "{id:?} in the sidebar");
+    }
+    let settings = hit(&l, ButtonId::OpenSettings);
+    assert!(settings.x < 200.0 && settings.y > 500.0, "Settings at the sidebar's bottom");
+    let account = hit(&l, ButtonId::OpenAccountSwitcher);
+    assert!(account.x > 700.0 && account.y < 60.0, "the account at the top right");
+    let (picker, play) = (hit(&l, ButtonId::ToggleProfilePicker), hit(&l, ButtonId::PlaySelected));
+    assert!(play.y < 200.0, "Play on Home's card, not in a dock");
+    assert!(picker.x + picker.w <= play.x && (picker.y - play.y).abs() < 1.0, "the picker beside Play");
+    assert_hits_fit_without_overlap(&l, size, "desktop home");
+    for (id, label) in [
+        (ButtonId::OpenMods, "desktop profiles"),
+        (ButtonId::OpenSkins, "desktop skins"),
+        (ButtonId::OpenSettings, "desktop settings"),
+        (ButtonId::OpenAccountSwitcher, "desktop accounts"),
+        (ButtonId::GoHome, "desktop home again"),
+    ] {
+        click_button(&mut l, size, id);
+        assert_hits_fit_without_overlap(&l, size, label);
+    }
+    click_button(&mut l, size, ButtonId::ToggleProfilePicker);
+    assert!(l.profile_popup_open);
+    let row = hit(&l, ButtonId::SelectProfile(0));
+    assert!(row.y > picker.y + picker.h, "the profile list drops down from the picker");
+    assert!(l.escape(), "Esc closes the profile list");
+    assert!(!l.profile_popup_open);
+    assert!(!l.escape(), "nothing left to close");
+}
+
+/// R1: Profiles > Packs, Profiles > Shaders and Settings > Files fit the PC's 1024x576 dp page, and
+/// a PC has no Native Build row (a `.mnbundle` swaps the Android library).
+#[test]
+fn desktop_pack_shader_and_file_pages_fit_without_overlap() {
+    let root = tempfile::tempdir().unwrap();
+    let packs = root.path().join("resourcepacks");
+    let shaders = root.path().join("profiles/profile-1/shaderpacks");
+    std::fs::create_dir_all(&packs).unwrap();
+    std::fs::create_dir_all(&shaders).unwrap();
+    for i in 0..12 {
+        std::fs::write(packs.join(format!("pack-{i}.zip")), []).unwrap();
+        std::fs::write(shaders.join(format!("glow-{i}.hshader")), []).unwrap();
+    }
+    let size = [1024, 576];
+    let mut l = MobileLauncher::new(Box::new(StubBackend {
+        accounts: vec![Account::Offline {
+            name: "Steve".into(),
+        }],
+        active: Some(0),
+        setup: Setup::Ready,
+        ..StubBackend::default()
+    }));
+    l.pack_root = Some(root.path().to_owned());
+    l.set_desktop(true);
+    click_button(&mut l, size, ButtonId::OpenMods);
+    click_button(
+        &mut l,
+        size,
+        ButtonId::SelectProfileContent(ProfileContent::Packs),
+    );
+    assert_eq!(l.profile_pack_files.len(), 12);
+    assert_hits_fit_without_overlap(&l, size, "desktop packs");
+    click_button(
+        &mut l,
+        size,
+        ButtonId::SelectProfileContent(ProfileContent::Shaders),
+    );
+    assert_hits_fit_without_overlap(&l, size, "desktop shaders");
+
+    click_button(&mut l, size, ButtonId::OpenSettings);
+    click_button(
+        &mut l,
+        size,
+        ButtonId::SelectSettingsTab(SettingsTab::Files),
+    );
+    assert_hits_fit_without_overlap(&l, size, "desktop settings files");
+    let ids: Vec<_> = with_ui(size, (0.0, 0.0), |ui| {
+        l.layout(&mut Canvas::Hit(ui)).into_iter().map(|h| h.id).collect()
+    });
+    assert!(ids.contains(&ButtonId::ImportFile(ImportKind::ResourcePack)));
+    assert!(
+        !ids.contains(&ButtonId::ImportFile(ImportKind::NativeBundle)),
+        "no Native Build row on a PC"
+    );
+}
