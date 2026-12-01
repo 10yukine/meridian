@@ -1399,7 +1399,11 @@ impl HudAtlas {
             // that fell back to the default is at that size already: the broken
             // file's header must not give it another one.
             let gui_size = png_size(
-                if defaulted { source } else { defaults },
+                if defaulted {
+                    source
+                } else {
+                    shadow.unwrap_or(defaults)
+                },
                 &crate::atlas_sources::texture_resource(&name, "textures"),
             )
             .map(|(dw, dh)| {
@@ -1619,6 +1623,7 @@ impl HudAtlas {
         // A multiple of 1024 rather than a power of two: the default resources
         // need 4096x5120 (8192 rows before), Faithful 32x 4096x12288 (16384).
         let height = (glyph_region + GLYPH_ROWS).next_multiple_of(1024);
+        log::info!("HUD atlas: {width}x{height} px");
         let mut pixels = vec![0u8; (width * height * 4) as usize];
         let mut sprites = HashMap::new();
         let mut translucent = HashSet::new();
@@ -4784,6 +4789,36 @@ texture=wide",
             (r.w, r.h),
             (64, 32),
             "and it keeps the default's GUI size, not the broken header's"
+        );
+    }
+
+    /// A pack's high-resolution GUI texture keeps vanilla's GUI size when the
+    /// atlas is built over the pack-including overlay as its own defaults, as
+    /// production does: the 512x512 inventory must not become its own size.
+    #[test]
+    fn a_pack_gui_texture_keeps_vanillas_size_over_the_overlay() {
+        let temp =
+            std::env::temp_dir().join(format!("horizon-overlay-size-{}", std::process::id()));
+        let (defaults, packs_dir) = (temp.join("defaults"), temp.join("packs"));
+        let pack = packs_dir.join("hires");
+        write_png(&defaults, "gui/container/inventory", 16, 16);
+        write_png(&pack, "gui/container/inventory", 32, 32);
+        fs::write(
+            pack.join("pack.mcmeta"),
+            br#"{"pack":{"description":"d","pack_format":97}}"#,
+        )
+        .unwrap();
+        let overlay = crate::packs::resources(
+            ResourceSource::directory(defaults.clone()),
+            &crate::packs::folder(&packs_dir, crate::packs::RESOURCE_FORMAT),
+        )
+        .unwrap();
+        let atlas = HudAtlas::build_over(&overlay, &overlay).unwrap();
+        let _ = fs::remove_dir_all(&temp);
+        let r = atlas.sprites["gui/container/inventory"];
+        assert_eq!(
+            ((r.w, r.h), r.texels((atlas.width, atlas.height))),
+            ((16, 16), (32, 32))
         );
     }
 
