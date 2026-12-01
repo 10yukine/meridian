@@ -509,6 +509,14 @@ preview, and save/cancel model in Starling's
 `crates/horizon-client-render/src/android_controls/editor.rs` at
 [5432370d5736](https://github.com/starling-client/starling/tree/5432370d573642041585c69b40fb045b27133488).
 
+`crates/horizon-client-render/src/hud.rs` (`set_gpu_texture_side`, `atlas_limit`, which holds the HUD
+atlas to the GPU's largest texture), `crates/horizon-client-render/src/hud/model_reducing.rs`
+(`layout_shrinking_non_ui`, which halves the textures that are not the interface's until the atlas fits) and the
+`set_gpu_texture_side` call in `crates/horizon-client-render/src/gfx/surface_setup.rs` are adapted from Starling's
+`crates/horizon-client-render/src/hud.rs` (`GPU_TEXTURE_SIDE`, `atlas_limit`, `layout_within`) and `gfx.rs`
+at v0.9.0 (MIT, Copyright (c) 2026 Ludovic Marie and the Horizon contributors),
+[5432370d5736](https://github.com/starling-client/starling/tree/5432370d573642041585c69b40fb045b27133488).
+
 `crates/horizon-client-render/src/gfx.rs` (`waits_for_window`, `suspend`/`resume`),
 `crates/horizon-client-render/src/audio.rs` (`suspend_output`/`resume_output`),
 `crates/horizon-client-render/src/gfx/surface_setup.rs` (`first_present_mode`), and the

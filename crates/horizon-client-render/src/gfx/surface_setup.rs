@@ -1,3 +1,8 @@
+// The `set_gpu_texture_side` call adapts Starling's (https://github.com/starling-client/starling,
+// v0.9.0 at 5432370d5736, `crates/horizon-client-render/src/gfx.rs`). Copyright (c) 2026 Ludovic
+// Marie and the Horizon contributors, under the same MIT license as Horizon (LICENSE at the
+// repository root).
+
 //! Setting the window surface up on an adapter during the device search (`open_backend`):
 //! an adapter that can't present to the window gives way to another of its backend
 //! (#13493).
@@ -188,6 +193,8 @@ pub(super) async fn open_adapter(
                 | wgpu::Features::TEXTURE_ATOMIC
                 | wgpu::Features::FLOAT32_FILTERABLE));
     let driver = format!("{} {}", info.driver, info.driver_info);
+    // The HUD atlas, packed on the loader thread, is held to this (`hud::atlas_limit`).
+    crate::hud::set_gpu_texture_side(limits.max_texture_dimension_2d);
     startup_step(format_args!(
         "requesting the device (driver {}) with features [{features}] and the adapter's \
          limits (buffers up to {} bytes, storage bindings up to {} bytes, {} texture layers)",

@@ -1,3 +1,8 @@
+// `layout_shrinking_non_ui` adapts Starling's `layout_within` (https://github.com/starling-client/starling,
+// v0.9.0 at 5432370d5736, `crates/horizon-client-render/src/hud.rs`). Copyright (c) 2026 Ludovic
+// Marie and the Horizon contributors, under the same MIT license as Horizon (LICENSE at the
+// repository root).
+
 //! Resolution fallback for model textures that exceed the shared HUD atlas.
 use super::{
     HashMap, HashSet, HudAtlas, PackedImage, ResourceSource, Result, bitmap_font_textures,
@@ -191,6 +196,55 @@ impl HudAtlas {
             if changed {
                 images.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.cmp(&a.1)));
             }
+        }
+    }
+}
+
+impl HudAtlas {
+    /// The last stage for a GPU that takes less than the textures need (a phone's 8192 or 16383
+    /// against Faithful 64x): halve every texture that is neither the interface's (`gui/`), a
+    /// font sheet or wrapped sprite (`keep`), Horizon's own (`horizon/`) nor a run-time slot
+    /// (no pixels), the longest side first, until the atlas holds them. As the stages above, a
+    /// sprite keeps its logical GUI size and stops at 16 texels. When only those are left the
+    /// error stays, as `gfx.rs` would give it.
+    pub(super) fn layout_shrinking_non_ui(
+        images: &mut [PackedImage],
+        gui_sizes: &mut HashMap<String, (u32, u32)>,
+        keep: &HashSet<String>,
+        max: u32,
+    ) -> Result<(u32, Vec<(u32, u32)>, u32)> {
+        let shrinks = |name: &str, pixels: &[u8]| {
+            let path = name.split_once(':').map_or(name, |(_, path)| path);
+            !pixels.is_empty()
+                && !keep.contains(name)
+                && !["gui/", "font/", "horizon/"]
+                    .iter()
+                    .any(|prefix| path.starts_with(prefix))
+        };
+        loop {
+            let error = match Self::layout(images, max) {
+                Ok(layout) => return Ok(layout),
+                Err(error) => error,
+            };
+            let side = images
+                .iter()
+                .filter(|(name, _, _, pixels)| shrinks(name, pixels))
+                .map(|(_, w, h, _)| (*w).max(*h))
+                .max()
+                .unwrap_or(0);
+            if side <= 16 {
+                return Err(error);
+            }
+            for (name, w, h, pixels) in images.iter_mut() {
+                if (*w).max(*h) != side || !shrinks(name, pixels) {
+                    continue;
+                }
+                let (nw, nh) = ((*w / 2).max((*w).min(16)), (*h / 2).max((*h).min(16)));
+                gui_sizes.entry(name.clone()).or_insert((*w, *h));
+                *pixels = scaled(pixels, (*w, *h), (nw, nh));
+                (*w, *h) = (nw, nh);
+            }
+            images.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.cmp(&a.1)));
         }
     }
 }
