@@ -3130,6 +3130,37 @@ fn settings_files_tab_imports_and_exports_worlds() {
     assert_hits_fit_without_overlap(&l, size, "settings-files-tab-scrolled");
 }
 
+/// Mods' Add from file picks a mod for the profile on screen, even when Play uses another.
+#[test]
+fn add_mod_from_file_goes_to_the_profile_on_screen() {
+    let mut l = MobileLauncher::new(Box::new(StubBackend {
+        accounts: vec![Account::Offline {
+            name: "Steve".into(),
+        }],
+        active: Some(0),
+        setup: Setup::Ready,
+        ..StubBackend::default()
+    }));
+    let size = [856, 384];
+    click_button(&mut l, size, ButtonId::OpenMods);
+    click_button(&mut l, size, ButtonId::OpenNewProfile);
+    l.typed("One\n");
+    // Play goes back to Vanilla; the Mods page still shows One.
+    click_button(&mut l, size, ButtonId::GoHome);
+    click_button(&mut l, size, ButtonId::ToggleProfilePicker);
+    click_button(&mut l, size, ButtonId::SelectProfile(0));
+    assert_eq!(l.backend().selected_profile(), VANILLA);
+    click_button(&mut l, size, ButtonId::OpenMods);
+    click_button(&mut l, size, ButtonId::ModManagerPickProfile(1));
+    assert_hits_fit_without_overlap(&l, size, "mods-add-from-file");
+    assert_eq!(
+        click_button(&mut l, size, ButtonId::ImportFile(ImportKind::Mod)),
+        Some(Action::ImportFile(ImportKind::Mod))
+    );
+    assert_eq!(l.import_profile(ImportKind::Mod), "profile-1");
+    assert_eq!(l.import_profile(ImportKind::ResourcePack), VANILLA);
+}
+
 #[test]
 fn offline_entry_keeps_same_layout_when_keyboard_opens() {
     for size in [[914, 411], [914, 213], [914, 200]] {

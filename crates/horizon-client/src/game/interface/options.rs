@@ -129,7 +129,6 @@ impl Game<'_> {
         self.set_screen(Screen::Options);
         self.options_from_title = from_title;
         let minecart_improvements = self.minecart_improvements();
-        // Restore fullbright when leaving another server.
         self.sync_fullbright();
         let ui = &mut self.ui.options;
         ui.open_at(!from_title && self.title.is_none(), page);

@@ -605,7 +605,7 @@ impl Host {
             ImportKind::TouchLayout => ("*/*", files::MAX_TOUCH_LAYOUT_BYTES),
         };
         if android_runtime::pick_import(mime, DEST, max_bytes) {
-            let profile_dir = profile_dir(&self.root, &self.screen.backend().selected_profile());
+            let profile_dir = profile_dir(&self.root, &self.screen.import_profile(kind));
             self.pending_import = Some(PendingImport {
                 kind,
                 dest: DEST,

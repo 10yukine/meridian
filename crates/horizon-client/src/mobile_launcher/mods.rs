@@ -6,11 +6,23 @@ use super::widgets::{
     palette, truncate_to_fit, wrap_lines,
 };
 use super::{ButtonId, MobileLauncher, ProfileContent};
-use crate::launcher_backend::{ModInfo, ModSearch, Profile, ProfileMod, VANILLA, i18n::tr};
+use crate::launcher_backend::{
+    ImportKind, ModInfo, ModSearch, Profile, ProfileMod, VANILLA, i18n::tr,
+};
 use crate::ui_theme::{self, Face, color};
 use std::time::Instant;
 
 impl MobileLauncher {
+    /// The profile an import lands in: a mod (Add from file) goes to the profile whose mods are
+    /// on screen, anything else to the selected profile.
+    pub fn import_profile(&self, kind: ImportKind) -> String {
+        match kind {
+            ImportKind::Mod => self.effective_mods_profile_id(&self.backend.profiles()),
+            _ => self.backend.selected_profile(),
+        }
+    }
+
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_mod_details(
         &self,
@@ -472,15 +484,33 @@ impl MobileLauncher {
         let px = x;
         let pw = w;
         let mut py = y;
+        // A mod file from the phone goes to this profile (`import_profile`).
+        let add_lbl = tr("Add from file");
+        let add_h = 28.0;
+        let add_w = (ui.ro().measure(Face::Medium, ui_theme::sizes().ui, add_lbl) + 24.0)
+            .min(pw * 0.5)
+            .round();
+        draw_button(
+            ui,
+            hits,
+            ButtonId::ImportFile(ImportKind::Mod),
+            px + pw - add_w,
+            py,
+            add_w,
+            add_h,
+            Tone::Secondary,
+            add_lbl,
+        );
+        let head_w = pw - add_w - 10.0;
         if let Some(p) = ui.paint() {
             let title = tr("Profile Mods");
-            let fit_title = truncate_to_fit(p, Face::SemiBold, 13.5, title, pw);
+            let fit_title = truncate_to_fit(p, Face::SemiBold, 13.5, title, head_w);
             p.text_line(
                 Face::SemiBold,
                 13.5,
                 20.0,
                 px,
-                py,
+                py + 4.0,
                 palette::text(),
                 &fit_title,
             );
@@ -494,20 +524,20 @@ impl MobileLauncher {
                 };
                 let tw = p.measure(Face::SemiBold, 13.5, &fit_title);
                 let sw = p.measure(Face::Mono, 11.0, &summary);
-                if tw + 10.0 + sw <= pw {
+                if tw + 10.0 + sw <= head_w {
                     p.text_line(
                         Face::Mono,
                         11.0,
                         20.0,
-                        px + pw - sw,
-                        py,
+                        px + head_w - sw,
+                        py + 4.0,
                         palette::muted(),
                         &summary,
                     );
                 }
             }
         }
-        py += 22.0;
+        py += add_h + 6.0;
 
         if mods.is_empty() {
             if let Some(p) = ui.paint() {
