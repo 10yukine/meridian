@@ -226,6 +226,15 @@ mod hardware {
         pub(super) fn read(&mut self) -> PadState {
             // Meridian: on phones the touch controls and Android's gamepads are the pads.
             #[cfg(any(target_os = "android", target_os = "ios"))]
+            {
+                // Another device took over: nothing the hidden touch controls held keeps firing.
+                if horizon_client_render::android_runtime::active_input()
+                    != horizon_client_render::android_gamepad::InputMode::Touch
+                {
+                    self.touch.clear();
+                }
+            }
+            #[cfg(any(target_os = "android", target_os = "ios"))]
             return self
                 .touch
                 .poll_state()

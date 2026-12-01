@@ -5113,7 +5113,7 @@ impl Game<'_> {
         }
         // Meridian: the on-screen touch controls, over the HUD while playing.
         #[cfg(any(target_os = "android", target_os = "ios"))]
-        if show_hud && self.screen == Screen::Playing {
+        if show_hud && self.screen == Screen::Playing && self.touch_shown() {
             self.pad.touch.hud_size(batch.width, batch.height);
             self.pad.touch.draw(&mut batch, &self.gui.atlas);
         }
@@ -8525,7 +8525,7 @@ impl Game<'_> {
         // Meridian: over an open inventory (after it, so it's sharp and on top), the touch
         // controls' close button.
         #[cfg(any(target_os = "android", target_os = "ios"))]
-        if matches!(self.screen, Screen::Inventory | Screen::Creative) {
+        if matches!(self.screen, Screen::Inventory | Screen::Creative) && self.touch_shown() {
             self.pad.touch.draw_close(&mut hud, &self.gui.atlas);
             self.pad
                 .touch

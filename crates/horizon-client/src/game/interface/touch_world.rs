@@ -19,6 +19,13 @@ use horizon_client_render::{
 };
 
 impl Game<'_> {
+    /// The touch controls are drawn only while a finger is the device in charge: a controller
+    /// hides them, the next screen touch brings them back (and acts). After Starling's
+    /// `touch_shown`.
+    pub(super) fn touch_shown(&self) -> bool {
+        active_input() == InputMode::Touch
+    }
+
     /// Once a frame: aiming by turning the phone, while the touch page asks for it and the player
     /// plays by touch (the sensor is listened to only then). Its turn goes on the view as a
     /// touch drag's does. After Starling's `touch_gyro`.

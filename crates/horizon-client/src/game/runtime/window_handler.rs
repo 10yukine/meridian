@@ -748,6 +748,10 @@ impl Game<'_> {
     fn touch(&mut self, event_loop: &ActiveEventLoop, id: WindowId, touch: winit::event::Touch) {
         use horizon_client_render::touch::{DRAG_SLOP, MenuButton, MenuEvent, take_scroll_steps};
         use winit::event::TouchPhase;
+        // The finger that brings the touch controls back after a controller also acts.
+        horizon_client_render::android_runtime::note_input(
+            horizon_client_render::android_gamepad::InputMode::Touch,
+        );
         let [w, h] = self
             .renderer
             .as_ref()

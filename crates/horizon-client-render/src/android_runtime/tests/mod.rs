@@ -72,6 +72,15 @@ fn explicit_modes_reject_other_devices_and_auto_follows_activity() {
 }
 
 #[test]
+fn a_touch_takes_over_from_a_controller_in_auto() {
+    let _serial = serial();
+    assert!(button(4, true));
+    assert_eq!(active_input(), InputMode::Controller);
+    assert!(note_input(InputMode::Touch));
+    assert_eq!(active_input(), InputMode::Touch);
+}
+
+#[test]
 fn the_controller_in_charge_is_read_once_per_frame() {
     let _serial = serial();
     assert!(button(4, true));
