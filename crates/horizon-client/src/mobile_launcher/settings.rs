@@ -899,7 +899,7 @@ impl MobileLauncher {
                 ),
                 (
                     tr("Import Shader Pack"),
-                    tr("Import .zip"),
+                    tr("Import"),
                     ImportKind::ShaderPack,
                 ),
                 (

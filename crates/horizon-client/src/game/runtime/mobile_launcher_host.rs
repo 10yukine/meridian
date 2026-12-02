@@ -631,10 +631,10 @@ impl Host {
             let _ = std::fs::remove_file(self.root.join(format!("{DEST}{suffix}")));
         }
         let (mime, max_bytes) = match kind {
-            ImportKind::World | ImportKind::ResourcePack | ImportKind::ShaderPack => {
+            ImportKind::World | ImportKind::ResourcePack => {
                 ("application/zip", files::MAX_PACK_BYTES)
             }
-            ImportKind::Mod => ("*/*", files::MAX_PACK_BYTES),
+            ImportKind::ShaderPack | ImportKind::Mod => ("*/*", files::MAX_PACK_BYTES),
             ImportKind::TouchLayout => ("*/*", files::MAX_TOUCH_LAYOUT_BYTES),
         };
         if android_runtime::pick_import(mime, DEST, max_bytes) {
