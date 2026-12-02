@@ -304,7 +304,12 @@ const LATE_LAYERS: usize = 512;
 pub const SPRITE_SIZE: u32 = 16;
 /// The largest sprite array (all layers of the top mip level) when the settings leave it to
 /// Horizon: resource packs with bigger textures are sampled down to fit.
-pub const DEFAULT_TEXTURE_BUDGET: u64 = 256 << 20;
+// ponytail: one array size can downsample dense packs; per-size arrays can preserve detail later.
+pub const DEFAULT_TEXTURE_BUDGET: u64 = if cfg!(target_os = "android") {
+    64 << 20
+} else {
+    256 << 20
+};
 /// The budget in bytes the next resource load keeps to (`set_texture_budget`).
 static TEXTURE_BUDGET: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(DEFAULT_TEXTURE_BUDGET);
@@ -1635,19 +1640,33 @@ mod tests {
     #[test]
     fn the_texture_budget_picks_the_largest_side_that_fits() {
         // 1300 layers: vanilla's count, about.
-        assert_eq!(side_within(512, 1300, DEFAULT_TEXTURE_BUDGET), 128);
+        assert_eq!(side_within(512, 1300, 256 << 20), 128);
         assert_eq!(side_within(512, 1300, 1536 << 20), 512);
         assert_eq!(side_within(64, 1300, 1536 << 20), 64);
         // Never under vanilla's size, whatever the budget.
         assert_eq!(side_within(512, 1300, 1), SPRITE_SIZE);
     }
     #[test]
-    fn labpbr_maps_follow_the_texture_budget() {
-        // 1300 layers of 1024 px maps: 64 px at the default budget, 256 px at 1536 MiB.
+    fn android_budget_keeps_vanilla_and_limits_dense_packs() {
+        let android_budget = 64 << 20;
+        assert_eq!(side_within(64, 1301, android_budget), 64);
+        assert_eq!(side_within(128, 2136, android_budget), 64);
+        assert_eq!(side_within(64, 2136, android_budget), 64);
+        // An explicit 256 MiB retains the larger pack's resolution.
+        assert_eq!(side_within(128, 2136, 256 << 20), 128);
         assert_eq!(
-            side_within(1024, 1300, map_bytes(DEFAULT_TEXTURE_BUDGET)),
-            64
+            DEFAULT_TEXTURE_BUDGET,
+            if cfg!(target_os = "android") {
+                android_budget
+            } else {
+                256 << 20
+            }
         );
+    }
+    #[test]
+    fn labpbr_maps_follow_the_texture_budget() {
+        // 1300 layers of 1024 px maps: 64 px at 256 MiB, 256 px at 1536 MiB.
+        assert_eq!(side_within(1024, 1300, map_bytes(256 << 20)), 64);
         assert_eq!(side_within(1024, 1300, map_bytes(1536 << 20)), 256);
     }
     #[test]
@@ -2709,7 +2728,7 @@ mod png_size_tests {
     /// budget is charged, which overflowed `u64` for 1024 layers of a 2^28 side.
     #[test]
     fn the_layer_size_of_a_huge_side_stays_in_range() {
-        let maps = super::map_bytes(super::DEFAULT_TEXTURE_BUDGET);
+        let maps = super::map_bytes(256 << 20);
         assert_eq!(
             super::side_within(1 << 28, super::LAYERS_AT_LEAST, maps),
             128
