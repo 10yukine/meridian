@@ -555,7 +555,7 @@ impl OptionsUi {
                 out.push(button(cx + 4.0, h - 28.0, 150.0, tr("gui.done"), Act::Done));
             }
             // Drawn by `pack_screen` and `mods_screen`.
-            Page::Packs | Page::Mods => {}
+            Page::Packs | Page::BrowseShaders | Page::Mods => {}
             _ => {
                 if matches!(page, Page::Video | Page::Controls | Page::ModBrowser) {
                     top = 38.0;

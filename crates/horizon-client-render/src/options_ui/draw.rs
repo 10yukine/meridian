@@ -77,7 +77,7 @@ impl OptionsUi {
             FrameDraw::Studio(self.studio.draw_background(batch, atlas, in_world))
         } else if matches!(
             page,
-            Page::SplitSetup | Page::SplitProfiles | Page::Mods | Page::Packs
+            Page::SplitSetup | Page::SplitProfiles | Page::Mods | Page::Packs | Page::BrowseShaders
         ) {
             if page == Page::Packs {
                 self.watch_data_packs(atlas, (w, h));
@@ -96,7 +96,7 @@ impl OptionsUi {
                 }
                 Page::SplitProfiles => FrameDraw::SplitProfiles,
                 Page::Mods => FrameDraw::Mods,
-                Page::Packs => FrameDraw::Packs,
+                Page::Packs | Page::BrowseShaders => FrameDraw::Packs,
                 _ => unreachable!(),
             }
         } else {

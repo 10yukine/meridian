@@ -417,8 +417,6 @@ pub struct PackScreen {
     /// The browser's own search box, separate from the one that filters the
     /// player's installed packs.
     browser_search: TextField,
-    /// The browser's search box has the keyboard.
-    browser_focus: bool,
     /// Which atlas slot holds which icon, kept from one frame to the next
     /// ([`PackScreen::bind_icons`]).
     icon_slots: std::cell::RefCell<IconSlots>,
@@ -511,6 +509,7 @@ const SEARCH_BTN_W: i32 = 56;
 const BACK_W: i32 = 60;
 const BACK_H: i32 = 20;
 const INSTALL_W: i32 = 70;
+const PAGER_W: i32 = 58;
 
 impl PackScreen {
     /// `PackSelectionScreen.init`: the lists filled, the search box focused.
@@ -551,16 +550,7 @@ impl PackScreen {
             with_options: Default::default(),
             backdrop: Backdrop::None,
             browser_icons: Vec::new(),
-            browser_search: {
-                let mut field = TextField::new(0, 0, BROWSER_SEARCH_W, 18);
-                field.hint = Some(tr("horizon.pack.searchHint").with_style(&Style {
-                    color: Some(d::GRAY),
-                    italic: Some(true),
-                    ..Style::default()
-                }));
-                field
-            },
-            browser_focus: false,
+            browser_search: TextField::new(0, 0, BROWSER_SEARCH_W, 18),
             icon_slots: Default::default(),
             changed: false,
         };
@@ -568,6 +558,20 @@ impl PackScreen {
         s.populate(None);
         s.set_focus(Focus::Search);
         s
+    }
+    pub(crate) fn shader_browser(m: &Measure, width: i32, height: i32, in_world: bool) -> Self {
+        let mut screen = Self::new(
+            m,
+            tr("horizon.shader.browse"),
+            width,
+            height,
+            in_world,
+            Vec::new(),
+            &[],
+        );
+        screen.browsing_allowed = true;
+        screen.open_browser(m, crate::pack_browser::ProjectType::Shader);
+        screen
     }
     fn info(&self, id: &str) -> Option<&PackInfo> {
         self.packs.iter().find(|p| p.id == id)
@@ -988,6 +992,13 @@ impl PackScreen {
         }
     }
     pub fn scroll(&mut self, x: f64, y: f64, amount: f64) {
+        if self.browser.is_some() {
+            let (bx, by, bw, bh) = self.browser_area();
+            if amount != 0.0 && d::inside((x as i32, y as i32), bx, by, bw, bh) {
+                self.step_browser_page(amount < 0.0);
+            }
+            return;
+        }
         if self.confirm.is_some() || self.search.contains(x, y) {
             return;
         }
@@ -1018,7 +1029,9 @@ impl PackScreen {
         if !self.search_focused() {
             return false;
         }
-        if self.search.shortcut(m, shortcut, clipboard) {
+        if self.browser.is_some() {
+            self.browser_search.shortcut(m, shortcut, clipboard);
+        } else if self.search.shortcut(m, shortcut, clipboard) {
             self.filter(None);
         }
         true
@@ -1051,6 +1064,28 @@ impl PackScreen {
         }
         self.icons.shrink_to_fit();
     }
+    /// Advances the browser one message. The host refreshes its installed list on a download.
+    pub fn poll_browser_download(&mut self) -> Option<(crate::pack_browser::ProjectType, String)> {
+        use crate::pack_browser::Message;
+
+        let browser = self.browser.as_mut()?;
+        match browser.poll()? {
+            Message::Results(_) => {
+                browser.fetch_icons();
+                self.release_browser_icons();
+            }
+            Message::Icon(id, png) => {
+                if browser.hits.iter().any(|hit| hit.id == id)
+                    && let Some(icon) = load_fetched_icon(&png)
+                {
+                    self.keep_browser_icon(icon_texture(&id), icon);
+                }
+            }
+            Message::Downloaded(name) => return Some((browser.project_type, name)),
+            Message::Failed(_) => {}
+        }
+        None
+    }
     /// Runs the browser's search on what is typed in its box. The screen
     /// calls this for the Search button and for Enter.
     pub fn browser_submit(&mut self) {
@@ -1059,6 +1094,31 @@ impl PackScreen {
             browser.query = query;
             browser.search();
         }
+    }
+    pub(crate) fn browser_key(
+        &mut self,
+        m: &Measure,
+        key: winit::keyboard::KeyCode,
+        text: Option<&str>,
+        shift: bool,
+        ctrl: bool,
+    ) -> bool {
+        use winit::keyboard::KeyCode as K;
+        if self.browser.is_none() || key == K::Escape {
+            return false;
+        }
+        match key {
+            K::Enter | K::NumpadEnter => self.browser_submit(),
+            K::PageUp | K::PageDown => self.step_browser_page(key == K::PageDown),
+            _ => {
+                if self.browser_search.key(m, key, shift, ctrl).is_none()
+                    && let Some(text) = text
+                {
+                    self.browser_search.insert_text(m, text);
+                }
+            }
+        }
+        true
     }
     /// Whether the browser's own search box has the keyboard, so the game
     /// sends it typing rather than treating it as a hotkey.
@@ -1076,6 +1136,11 @@ impl PackScreen {
     pub fn resize(&mut self, m: &Measure, width: i32, height: i32) {
         self.width = width;
         self.height = height;
+        if self.browser.is_some() {
+            self.browser_search.width = self.browser_search_width();
+            self.browser_search
+                .move_cursor_to(m, self.browser_search.cursor, true);
+        }
         self.reposition(m);
     }
     /// `PackSelectionModel.commit`: the selection as options.txt stores it.
@@ -1131,6 +1196,10 @@ impl PackScreen {
             ),
             None => crate::widgets::ScreenInfo::new("packs", self.title.plain()),
         });
+        if self.browsing_shaders() {
+            self.draw_browser(&mut out, m, mouse, blink_ms, now_ms);
+            return out;
+        }
         if let Some(c) = &self.confirm {
             let ((tx, ty), (lines, mx, my), buttons) = self.confirm_layout(m, c);
             d::string_widget(&mut out, m, &c.title, tx, ty, 0);
@@ -1166,7 +1235,7 @@ impl PackScreen {
             now_ms,
             [&tr("pack.openFolder"), &tr("gui.done")],
         );
-        self.draw_browser(&mut out, m, mouse, now_ms);
+        self.draw_browser(&mut out, m, mouse, blink_ms, now_ms);
         out
     }
     /// The Add button and the screen it opens. `None` leaves the click to
@@ -1179,19 +1248,21 @@ impl PackScreen {
         if self.browser.is_some() {
             let (bx, by) = self.back_button();
             if d::inside(point, bx, by, BACK_W, BACK_H) {
+                if self.browsing_shaders() {
+                    return Some(Action::Done);
+                }
                 self.browser = None;
-                self.browser_focus = false;
+                self.browser_search.focused = false;
                 // Back to the vanilla pack screen, which wants no backdrop.
                 self.backdrop = Backdrop::None;
                 self.release_browser_icons();
                 return Some(Action::None);
             }
             let (qx, qy) = self.browser_search_box();
-            if d::inside(point, qx, qy, BROWSER_SEARCH_W, 18) {
+            if d::inside(point, qx, qy, self.browser_search_width(), 18) {
                 self.browser_search.x = qx;
                 self.browser_search.y = qy;
                 self.browser_search.click(m, x, false, false);
-                self.browser_focus = true;
                 return Some(Action::None);
             }
             let (sx2, sy2) = self.browser_search_button();
@@ -1199,7 +1270,7 @@ impl PackScreen {
                 self.browser_submit();
                 return Some(Action::None);
             }
-            for i in 0..crate::pack_browser::FILTERS.len() as i32 {
+            for i in 0..self.browser_filters().len() as i32 {
                 let (fx, fy, fw, fh) = self.filter_box(i);
                 if d::inside(point, fx, fy, fw, fh) {
                     let query = self.browser_search.value.clone();
@@ -1214,16 +1285,24 @@ impl PackScreen {
                     return Some(Action::None);
                 }
             }
-            let fits = self.browser_row_count();
-            let busy = self.browser.as_ref().is_some_and(|b| b.busy);
-            let hits = self.browser.as_ref().map_or(0, |b| b.hits.len() as i32);
-            for i in 0..hits.min(fits) {
-                let (ix, iy) = self.install_button(i);
+            let page = self.browser_page();
+            for (next, (px, py)) in self.pager_buttons() {
+                if d::inside(point, px, py, PAGER_W, BACK_H) {
+                    self.step_browser_page(next);
+                    return Some(Action::None);
+                }
+            }
+            let browser = self.browser.as_ref().expect("browser is open");
+            for (slot, index) in page.enumerate() {
+                let (ix, iy) = self.install_button(slot as i32);
                 if d::inside(point, ix, iy, INSTALL_W, BACK_H) {
-                    if busy {
+                    if browser.busy
+                        || browser.status.is_some()
+                        || browser.installed.contains(&index)
+                    {
                         return Some(Action::None);
                     }
-                    return Some(Action::BrowsePick(i as usize));
+                    return Some(Action::BrowsePick(index));
                 }
             }
             // The screen is modal: nothing beneath it takes the click.
@@ -1231,20 +1310,45 @@ impl PackScreen {
         }
         let (bx, by) = self.add_button(m);
         if d::inside(point, bx, by, ADD_SIZE, ADD_SIZE) {
-            let mut browser = crate::pack_browser::Browser::new();
-            // Opens on the text already in the search box, so a player who
-            // searched their own packs first keeps the term; it is then the
-            // browser's box that carries it.
-            browser.query = self.search.value.clone();
-            browser.search();
-            self.browser_search.set_value(m, &self.search.value);
-            self.browser_focus = true;
-            self.browser = Some(browser);
-            // Horizon's own screen, so it may ask for the menu panorama.
-            self.backdrop = Backdrop::Panorama;
+            self.open_browser(m, crate::pack_browser::ProjectType::ResourcePack);
             return Some(Action::None);
         }
         None
+    }
+    fn open_browser(&mut self, m: &Measure, project: crate::pack_browser::ProjectType) {
+        let mut browser = crate::pack_browser::Browser::for_project(project);
+        let hint = if project == crate::pack_browser::ProjectType::Shader {
+            "horizon.shader.searchHint"
+        } else {
+            "horizon.pack.searchHint"
+        };
+        self.browser_search.message = crate::lang::get(hint);
+        self.browser_search.hint = Some(tr(hint).with_style(&Style {
+            color: Some(d::GRAY),
+            italic: Some(true),
+            ..Style::default()
+        }));
+        // Carry over the player's installed-pack search when there is one.
+        browser.query = self.search.value.clone();
+        self.browser_search.width = self.browser_search_width();
+        self.browser_search.set_value(m, &self.search.value);
+        self.browser_search.focused = true;
+        browser.search();
+        self.browser = Some(browser);
+        self.backdrop = Backdrop::Panorama;
+    }
+    fn browsing_shaders(&self) -> bool {
+        self.browser
+            .as_ref()
+            .is_some_and(|b| b.project_type == crate::pack_browser::ProjectType::Shader)
+    }
+    fn browser_filters(&self) -> &'static [(&'static str, &'static str, &'static str)] {
+        self.browser
+            .as_ref()
+            .map_or(crate::pack_browser::ProjectType::ResourcePack, |b| {
+                b.project_type
+            })
+            .filters()
     }
     /// The Back button, top left of the browser.
     fn back_button(&self) -> (i32, i32) {
@@ -1252,14 +1356,17 @@ impl PackScreen {
     }
     /// The browser's search box and the button beside it.
     fn browser_search_box(&self) -> (i32, i32) {
-        let total = BROWSER_SEARCH_W + 4 + SEARCH_BTN_W;
+        let total = self.browser_search_width() + 4 + SEARCH_BTN_W;
         let left = BACK_W + 16;
         let centred = (self.width - total) / 2;
         (centred.max(left), 5)
     }
+    fn browser_search_width(&self) -> i32 {
+        (self.width - BACK_W - SEARCH_BTN_W - 28).clamp(1, BROWSER_SEARCH_W)
+    }
     fn browser_search_button(&self) -> (i32, i32) {
         let (x, y) = self.browser_search_box();
-        (x + BROWSER_SEARCH_W + 4, y)
+        (x + self.browser_search_width() + 4, y)
     }
     /// The Install button of row `i`.
     fn install_button(&self, i: i32) -> (i32, i32) {
@@ -1271,10 +1378,14 @@ impl PackScreen {
     /// The browser's content column: centred, and never wider than it reads
     /// comfortably.
     fn browser_area(&self) -> (i32, i32, i32, i32) {
-        let x = SIDEBAR_W + 6;
+        let x = if self.browser_filters().is_empty() {
+            6
+        } else {
+            SIDEBAR_W + 6
+        };
         let top = TOPBAR_H + 6;
         let w = (self.width - x - 6).max(120);
-        let h = (self.height - top - 6).max(ROW_H);
+        let h = (self.height - top - 6 - BACK_H - 4).max(ROW_H);
         (x, top, w, h)
     }
     /// Two columns where there is room for them, otherwise one.
@@ -1294,15 +1405,50 @@ impl PackScreen {
     fn filter_box(&self, i: i32) -> (i32, i32, i32, i32) {
         (6, TOPBAR_H + 18 + i * FILTER_H, SIDEBAR_W - 12, FILTER_H)
     }
-    /// How many rows fit the column.
-    fn browser_row_count(&self) -> i32 {
-        let (_, _, _, ph) = self.browser_area();
-        (((ph + 6) / (ROW_H + 6)) * self.browser_columns()).max(0)
+    /// The range of search hits drawn on this page.
+    fn browser_page(&self) -> std::ops::Range<usize> {
+        let Some(browser) = &self.browser else {
+            return 0..0;
+        };
+        let count = browser.hits.len();
+        if count == 0 {
+            return 0..0;
+        }
+        let cols = self.browser_columns() as usize;
+        let rows = self.browser_page_rows();
+        let start = (browser.first_result_row * cols).min((count - 1) / cols * cols);
+        start..(start + rows * cols).min(count)
     }
-    /// Horizon's Add button, and the screen it opens. Nothing is drawn
-    /// unless the player turned `packBrowser` on, so the screen's vanilla
-    /// parity is untouched by default.
-    fn draw_browser(&self, out: &mut Vec<Draw>, m: &Measure, mouse: (i32, i32), now_ms: i64) {
+    fn browser_page_rows(&self) -> usize {
+        let (_, _, _, ph) = self.browser_area();
+        ((ph + 6) / (ROW_H + 6)) as usize
+    }
+    fn step_browser_page(&mut self, next: bool) {
+        let page = self.browser_page();
+        let cols = self.browser_columns() as usize;
+        let rows = self.browser_page_rows();
+        if let Some(browser) = &mut self.browser {
+            if next && page.end < browser.hits.len() {
+                browser.first_result_row = page.end / cols;
+            } else if !next {
+                browser.first_result_row = (page.start / cols).saturating_sub(rows);
+            }
+        }
+    }
+    fn pager_buttons(&self) -> [(bool, (i32, i32)); 2] {
+        let (x, _, w, _) = self.browser_area();
+        let y = self.height - BACK_H - 6;
+        [(false, (x, y)), (true, (x + w - PAGER_W, y))]
+    }
+    /// The shared Modrinth browser, or the Add button on the resource pack list.
+    fn draw_browser(
+        &self,
+        out: &mut Vec<Draw>,
+        m: &Measure,
+        mouse: (i32, i32),
+        blink_ms: u64,
+        now_ms: i64,
+    ) {
         if !self.browsing_allowed {
             return;
         }
@@ -1331,10 +1477,14 @@ impl PackScreen {
         d::sprite(out, "gui/menu_background", 0, 0, self.width, self.height);
         d::fill(out, 0, 0, self.width, self.height, PANEL);
         // The sidebar of filters, and the bar across the top.
-        d::fill(out, 0, 0, SIDEBAR_W, self.height, SIDEBAR_BG);
+        let filters = self.browser_filters();
+        if !filters.is_empty() {
+            d::fill(out, 0, 0, SIDEBAR_W, self.height, SIDEBAR_BG);
+        }
         d::fill(out, 0, 0, self.width, TOPBAR_H, SIDEBAR_BG);
         let (bx, by) = self.back_button();
         let back_hover = d::inside(mouse, bx, by, BACK_W, BACK_H);
+        crate::widgets::target([bx as f32, by as f32, BACK_W as f32, BACK_H as f32]);
         crate::widgets::declare_action(
             crate::widgets::Action::Back,
             [bx as f32, by as f32, BACK_W as f32, BACK_H as f32],
@@ -1357,11 +1507,15 @@ impl PackScreen {
         let mut field = self.browser_search.clone();
         field.x = qx;
         field.y = qy;
-        field.draw(out, m, 0, None);
+        field.width = self.browser_search_width();
+        field.draw(out, m, blink_ms, None);
         if field.contains(f64::from(mouse.0), f64::from(mouse.1)) {
             crate::widgets::text_cursor(true, true);
         }
         let (sbx, sby) = self.browser_search_button();
+        if !browser.busy {
+            crate::widgets::target([sbx as f32, sby as f32, SEARCH_BTN_W as f32, 18.0]);
+        }
         d::button(
             out,
             m,
@@ -1379,8 +1533,10 @@ impl PackScreen {
             bold: Some(true),
             ..Style::default()
         });
-        d::string_widget(out, m, &heading, 6, TOPBAR_H + 5, 0);
-        for (i, (key, _, _)) in crate::pack_browser::FILTERS.iter().enumerate() {
+        if !filters.is_empty() {
+            d::string_widget(out, m, &heading, 6, TOPBAR_H + 5, 0);
+        }
+        for (i, (key, _, _)) in filters.iter().enumerate() {
             let i = i as i32;
             let (fx, fy, fw, fh) = self.filter_box(i);
             let on = browser.filters.contains(&(i as usize));
@@ -1405,7 +1561,11 @@ impl PackScreen {
                 &[Text::literal(status.clone())],
             ))
         } else if browser.hits.is_empty() {
-            Some(tr("horizon.pack.addNone"))
+            Some(tr(if self.browsing_shaders() {
+                "horizon.shader.browseNone"
+            } else {
+                "horizon.pack.addNone"
+            }))
         } else {
             None
         };
@@ -1420,12 +1580,36 @@ impl PackScreen {
             d::label(out, &lines, px + 4, py + 20, pw - 8, true);
             return;
         }
-        let fits = self.browser_row_count();
-        for (i, hit) in browser.hits.iter().enumerate() {
-            let i = i as i32;
-            if i >= fits {
-                break;
+        let page = self.browser_page();
+        if page.start > 0 || page.end < browser.hits.len() {
+            for (next, (x, y)) in self.pager_buttons() {
+                let (key, active) = if next {
+                    ("horizon.pack.nextPage", page.end < browser.hits.len())
+                } else {
+                    ("horizon.pack.previousPage", page.start > 0)
+                };
+                let hover = d::inside(mouse, x, y, PAGER_W, BACK_H);
+                crate::widgets::widget_cursor(hover, active);
+                if active {
+                    crate::widgets::target([x as f32, y as f32, PAGER_W as f32, BACK_H as f32]);
+                }
+                d::button(
+                    out,
+                    m,
+                    &tr(key),
+                    x,
+                    y,
+                    PAGER_W,
+                    BACK_H,
+                    active,
+                    hover,
+                    now_ms,
+                );
             }
+        }
+        for (i, index) in page.enumerate() {
+            let i = i as i32;
+            let hit = &browser.hits[index];
             let (cx, cy, cw, ch) = self.card_box(i);
             if cy + ch > py + ph {
                 break;
@@ -1500,8 +1684,8 @@ impl PackScreen {
                 false,
             );
             let (ix, iy) = self.install_button(i);
-            let done = browser.installed.contains(&(i as usize));
-            let running = browser.installing == Some(i as usize);
+            let done = browser.installed.contains(&index);
+            let running = browser.installing == Some(index);
             let label = if done {
                 tr("horizon.pack.installed")
             } else if running {
@@ -1512,6 +1696,19 @@ impl PackScreen {
             // Drawn rather than the vanilla button sprite, so it can be the
             // green the design asks for.
             let hovered = d::inside(mouse, ix, iy, INSTALL_W, BACK_H);
+            let active = !done && !browser.busy;
+            crate::widgets::widget_cursor(hovered, active);
+            let rect = [ix as f32, iy as f32, INSTALL_W as f32, BACK_H as f32];
+            if active {
+                crate::widgets::target(rect);
+            }
+            crate::widgets::narratable(|| {
+                crate::widgets::Narratable::button(
+                    format!("{} {}", label.plain(), hit.title),
+                    rect,
+                    active,
+                )
+            });
             let face = if done {
                 INSTALLED_GREEN
             } else if hovered && !browser.busy {
@@ -2147,6 +2344,57 @@ mod click_sound_tests {
             // And it still fits in the card with both its lines.
             assert!(description_top + 18 <= cy + ch, "the description overflows");
         }
+    }
+
+    #[test]
+    fn a_shader_on_the_second_page_installs_by_its_search_index() {
+        use crate::pack_browser::{Browser, Hit, ProjectType};
+
+        let atlas = crate::hud::HudAtlas::build(
+            &horizon_assets::resource_source::ResourceSource::directory(
+                (std::path::Path::new("/nonexistent/horizon-test-assets")).to_owned(),
+            ),
+        )
+        .unwrap();
+        let m = Measure(&atlas.font);
+        let mut screen = PackScreen::new(
+            &m,
+            tr("horizon.shader.browse"),
+            280,
+            180,
+            false,
+            Vec::new(),
+            &[],
+        );
+        let mut browser = Browser::for_project(ProjectType::Shader);
+        browser.hits = (0..3)
+            .map(|i| Hit {
+                id: i.to_string(),
+                title: format!("Shader {i}"),
+                author: String::new(),
+                description: String::new(),
+                downloads: 0,
+                icon_url: String::new(),
+            })
+            .collect();
+        screen.browser = Some(browser);
+        screen.browsing_allowed = true;
+
+        assert!(screen.browser_filters().is_empty());
+        assert_eq!(screen.browser_page(), 0..1);
+        let (_, (x, y)) = screen.pager_buttons()[1];
+        screen.click(&m, f64::from(x + 1), f64::from(y + 1));
+        assert_eq!(screen.browser_page(), 1..2);
+        let (x, y) = screen.install_button(0);
+        assert_eq!(
+            screen.click(&m, f64::from(x + 1), f64::from(y + 1)),
+            Action::BrowsePick(1)
+        );
+        let (x, y) = screen.back_button();
+        assert_eq!(
+            screen.click(&m, f64::from(x + 1), f64::from(y + 1)),
+            Action::Done
+        );
     }
 
     #[test]

@@ -378,7 +378,7 @@ impl Game<'_> {
                 | Screen::Stats
                 | Screen::Advancements
         ) || self.book.is_some()
-            || (self.screen == Screen::Options && self.ui.options.page() == Page::Packs)
+            || (self.screen == Screen::Options && self.ui.options.page().is_pack_screen())
     }
 
     pub(super) fn pad_focus_mode(&self) -> bool {

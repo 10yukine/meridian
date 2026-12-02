@@ -1502,6 +1502,8 @@ pub enum Page {
     Added(usize),
     /// Horizon's shader packs, either kind (`shader_pack_list`).
     ShaderPacks,
+    /// Modrinth's shader packs, searched with the same UI as resource packs.
+    BrowseShaders,
     /// The picked pack's options: the shader screen (`shader_ui`) at the pack's main screen.
     ShaderOptions,
     /// The selected resource packs' Polytone options (`pack_options_ui`), from the pack screen.
@@ -1543,6 +1545,12 @@ pub enum Page {
     /// The built-in music tracks, by situation: play one, turn any off
     /// (vanilla's `minecraft:audio/background_music` pools).
     Music,
+}
+impl Page {
+    /// Whether the pack selection UI or its Modrinth shader browser handles input.
+    pub fn is_pack_screen(self) -> bool {
+        matches!(self, Self::Packs | Self::BrowseShaders)
+    }
 }
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Act {
@@ -2297,7 +2305,7 @@ impl OptionsUi {
         self.resource_error.is_none()
             && match self.page() {
                 Page::Language => true,
-                Page::Packs => self
+                Page::Packs | Page::BrowseShaders => self
                     .pack_screen
                     .as_ref()
                     .is_some_and(|p| p.search_focused()),
@@ -2424,7 +2432,7 @@ impl OptionsUi {
             self.language_search.set_value("");
             self.center_language = true;
         }
-        if page == Page::Packs {
+        if page.is_pack_screen() {
             self.pack_screen = None;
         }
         if page == Page::Mods {
@@ -2492,6 +2500,7 @@ impl OptionsUi {
             Page::NativeMod(_) => "Mod Settings",
             Page::Added(i) => pages::title(i),
             Page::ShaderPacks => "horizon.pages.shader_packs",
+            Page::BrowseShaders => "horizon.shader.browse",
             Page::ShaderOptions => "horizon.pages.shader_options",
             Page::PackOptions => "horizon.pack.options.title",
             Page::Graphics | Page::GraphicsAdvanced | Page::GraphicsHdr | Page::HdrCalibration => {
@@ -3283,7 +3292,7 @@ impl OptionsUi {
             }
             return events;
         }
-        if self.page() == Page::Packs {
+        if self.page().is_pack_screen() {
             let mut events = Vec::new();
             if drag {
                 self.packs(atlas, size).drag(y as f64);
@@ -3682,7 +3691,7 @@ impl OptionsUi {
             return Vec::new();
         }
         let plain = self.resource_error.is_none()
-            && !(self.pack_screen.is_some() && self.stack.last() == Some(&Page::Packs))
+            && !(self.pack_screen.is_some() && self.page().is_pack_screen())
             && self.stack.last() != Some(&Page::Mods);
         if !plain {
             self.scroll_at(s, size, cursor, amount);
@@ -3773,10 +3782,9 @@ impl OptionsUi {
             }
             return;
         }
+        let pack_page = self.page().is_pack_screen();
         match &mut self.pack_screen {
-            Some(p) if self.stack.last() == Some(&Page::Packs) => {
-                p.scroll(cursor.0 as f64, cursor.1 as f64, amount as f64)
-            }
+            Some(p) if pack_page => p.scroll(cursor.0 as f64, cursor.1 as f64, amount as f64),
             _ => self.scroll(s, size, amount),
         }
     }
@@ -3824,11 +3832,21 @@ impl OptionsUi {
     fn packs(&mut self, atlas: &HudAtlas, size: (f32, f32)) -> &mut crate::pack_screen::PackScreen {
         let m = crate::screen_draw::Measure(&atlas.font);
         let (w, h) = (size.0 as i32, size.1 as i32);
+        let shader_browser = self.page() == Page::BrowseShaders;
         match &mut self.pack_screen {
             Some(p) => {
                 if p.width != w || p.height != h {
                     p.resize(&m, w, h);
                 }
+            }
+            None if shader_browser => {
+                self.pack_focus = Instant::now();
+                self.pack_screen = Some(crate::pack_screen::PackScreen::shader_browser(
+                    &m,
+                    w,
+                    h,
+                    self.in_world,
+                ));
             }
             None => {
                 self.pack_focus = Instant::now();
@@ -3852,7 +3870,7 @@ impl OptionsUi {
             }
         }
         // The cards of packs with Polytone options carry their button (data packs have none).
-        let with_options = if self.data_pack_dir.is_none() {
+        let with_options = if !shader_browser && self.data_pack_dir.is_none() {
             self.pack_configs
                 .iter()
                 .filter(|(_, c)| !c.entries().is_empty())
@@ -3943,6 +3961,10 @@ impl OptionsUi {
             Page::Mods => self.mods_screen = None,
             // Browse mods may have installed some: the list is made again.
             Page::ModBrowser => self.mods_screen = None,
+            Page::BrowseShaders => {
+                self.pack_screen = None;
+                events.push(Event::ListShaderPacks);
+            }
             Page::Packs => {
                 // PackSelectionScreen.onClose: PackSelectionModel.commit.
                 let data = self.data_pack_dir.take();
@@ -3975,7 +3997,7 @@ impl OptionsUi {
         if self.resource_error.is_some() {
             return;
         }
-        if self.page() == Page::Packs
+        if self.page().is_pack_screen()
             && let Some(p) = &mut self.pack_screen
         {
             p.type_text(&crate::screen_draw::Measure(&atlas.font), text);
@@ -4016,7 +4038,7 @@ impl OptionsUi {
         if self.resource_error.is_some() || self.selected_key.is_some() {
             return false;
         }
-        if self.page() == Page::Packs
+        if self.page().is_pack_screen()
             && let Some(p) = &mut self.pack_screen
         {
             let m = crate::screen_draw::Measure(&atlas.font);
@@ -4160,10 +4182,15 @@ impl OptionsUi {
             }
             return Vec::new();
         }
-        if self.page() == Page::Packs
+        let page = self.page();
+        if page.is_pack_screen()
             && let Some(p) = &mut self.pack_screen
         {
             let m = crate::screen_draw::Measure(&atlas.font);
+            let ctrl = self.modifiers & 2 != 0; // GLFW_MOD_CONTROL
+            if p.browser_key(&m, key, text, shift, ctrl) {
+                return Vec::new();
+            }
             match key {
                 // ConfirmScreen.keyPressed: Escape answers no.
                 K::Escape if p.confirming() => {

@@ -475,10 +475,17 @@ impl Game<'_> {
                 // Horizon's own Add button: the screen picked a hit, the game
                 // owns the folder it lands in.
                 Event::DownloadPack(i) => {
-                    let dir = super::packs::packs_dir();
                     if let Some(screen) = &mut self.ui.options.pack_screen
                         && let Some(browser) = &mut screen.browser
                     {
+                        let dir = match browser.project_type {
+                            horizon_client::pack_browser::ProjectType::Shader => {
+                                Self::shader_packs_dir()
+                            }
+                            horizon_client::pack_browser::ProjectType::ResourcePack => {
+                                super::packs::packs_dir()
+                            }
+                        };
                         browser.download(i, &dir, horizon_core::VANILLA_VERSION);
                     }
                 }

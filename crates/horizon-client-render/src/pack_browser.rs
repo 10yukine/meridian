@@ -63,28 +63,57 @@ pub const FILTERS: [(&str, &str, &str); 6] = [
     ("horizon.pack.filter.x64", "resolutions", "64x"),
 ];
 
+/// The kind of Modrinth project being browsed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectType {
+    ResourcePack,
+    Shader,
+}
+
+impl ProjectType {
+    pub fn filters(self) -> &'static [(&'static str, &'static str, &'static str)] {
+        match self {
+            Self::ResourcePack => &FILTERS,
+            Self::Shader => &[],
+        }
+    }
+
+    fn facet(self) -> &'static str {
+        match self {
+            Self::ResourcePack => "resourcepack",
+            Self::Shader => "shader",
+        }
+    }
+}
+
 /// The search URL for `query` with the chosen filters (indices into
-/// [`FILTERS`]), restricted to resource packs. An empty query is Modrinth's
+/// the project type's filters). An empty query is Modrinth's
 /// own browse (its default ordering).
-pub fn search_url(query: &str, chosen: &std::collections::BTreeSet<usize>) -> String {
+pub fn search_url(
+    project_type: ProjectType,
+    query: &str,
+    chosen: &std::collections::BTreeSet<usize>,
+) -> String {
     // One inner list per group: within a group Modrinth ORs, between groups
     // it ANDs, so picking 16x and 32x widens rather than excluding both.
     let mut groups: Vec<(&str, Vec<String>)> = Vec::new();
-    for i in chosen.iter().filter(|i| **i < FILTERS.len()) {
-        let (_, group, value) = FILTERS[*i];
+    let filters = project_type.filters();
+    for i in chosen.iter().filter(|i| **i < filters.len()) {
+        let (_, group, value) = filters[*i];
         let term = format!("\"{group}:{value}\"");
         match groups.iter_mut().find(|(g, _)| *g == group) {
             Some((_, terms)) => terms.push(term),
             None => groups.push((group, vec![term])),
         }
     }
-    let mut facets = String::from("[[\"project_type:resourcepack\"]]");
+    let project = project_type.facet();
+    let mut facets = format!("[[\"project_type:{project}\"]]");
     if !groups.is_empty() {
         let extra: Vec<String> = groups
             .iter()
             .map(|(_, terms)| format!("[{}]", terms.join(",")))
             .collect();
-        facets = format!("[[\"project_type:resourcepack\"],{}]", extra.join(","));
+        facets = format!("[[\"project_type:{project}\"],{}]", extra.join(","));
     }
     format!(
         "{API}/search?limit={LIMIT}&index=relevance&facets={}&query={}",
@@ -234,10 +263,11 @@ pub fn free_path(dir: &Path, name: &str) -> Option<PathBuf> {
 
 /// The browser's state, owned by the pack screen.
 pub struct Browser {
+    pub project_type: ProjectType,
     pub query: String,
     pub hits: Vec<Hit>,
     pub selected: Option<usize>,
-    pub scroll: f64,
+    pub first_result_row: usize,
     /// Set while a search or a download is in flight.
     pub busy: bool,
     /// Already-translated text, shown in place of the list.
@@ -268,10 +298,11 @@ impl Clone for Browser {
     fn clone(&self) -> Self {
         let (sender, receiver) = channel();
         Self {
+            project_type: self.project_type,
             query: self.query.clone(),
             hits: self.hits.clone(),
             selected: self.selected,
-            scroll: self.scroll,
+            first_result_row: self.first_result_row,
             busy: self.busy,
             status: self.status.clone(),
             installing: self.installing,
@@ -291,12 +322,17 @@ impl Default for Browser {
 
 impl Browser {
     pub fn new() -> Self {
+        Self::for_project(ProjectType::ResourcePack)
+    }
+
+    pub fn for_project(project_type: ProjectType) -> Self {
         let (sender, receiver) = channel();
         Self {
+            project_type,
             query: String::new(),
             hits: Vec::new(),
             selected: None,
-            scroll: 0.0,
+            first_result_row: 0,
             busy: false,
             status: None,
             installing: None,
@@ -317,7 +353,8 @@ impl Browser {
             Message::Results(hits) => {
                 self.hits = hits.clone();
                 self.selected = None;
-                self.scroll = 0.0;
+                self.first_result_row = 0;
+                self.installed.clear();
                 self.status = None;
             }
             Message::Downloaded(_) => {
@@ -343,7 +380,7 @@ impl Browser {
         }
         self.busy = true;
         self.status = None;
-        let url = search_url(&self.query, &self.filters);
+        let url = search_url(self.project_type, &self.query, &self.filters);
         let sender = self.sender.clone();
         spawn("pack-browser-search", move || {
             let message = match get_text(&url) {
@@ -433,6 +470,9 @@ fn download_pack(versions: &str, dir: &Path) -> Message {
     if let Err(e) = std::fs::create_dir_all(dir) {
         return Message::Failed(e.to_string());
     }
+    // Serialize path selection and installation across browser workers.
+    static INSTALL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = INSTALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(path) = free_path(dir, &name) else {
         return Message::Failed(format!("{name}: every numbered name is taken"));
     };
@@ -529,12 +569,21 @@ mod tests {
     #[test]
     fn search_asks_only_for_resource_packs() {
         let none = std::collections::BTreeSet::new();
-        let url = search_url("blue", &none);
+        let url = search_url(ProjectType::ResourcePack, "blue", &none);
         assert!(url.starts_with("https://api.modrinth.com/v2/search?"));
         assert!(url.contains("project_type%3Aresourcepack"));
         assert!(url.ends_with("query=blue"));
         // A query with its own separators cannot add parameters.
-        assert!(search_url("a&b=c", &none).ends_with("query=a%26b%3Dc"));
+        assert!(search_url(ProjectType::ResourcePack, "a&b=c", &none).ends_with("query=a%26b%3Dc"));
+    }
+
+    #[test]
+    fn shader_search_uses_shader_facet_and_no_resource_filters() {
+        let chosen = [0, 3].into_iter().collect();
+        let url = search_url(ProjectType::Shader, " blue & gold ", &chosen);
+        assert!(url.contains(&urlencode(r#"[["project_type:shader"]]"#)));
+        assert!(url.ends_with("query=blue%20%26%20gold"));
+        assert!(ProjectType::Shader.filters().is_empty());
     }
 
     #[test]
@@ -542,19 +591,22 @@ mod tests {
         let chosen = |v: &[usize]| v.iter().copied().collect();
         // Two resolutions are one group: Modrinth ORs inside a list.
         let both: std::collections::BTreeSet<usize> = chosen(&[3, 4]);
-        let url = search_url("", &both);
+        let url = search_url(ProjectType::ResourcePack, "", &both);
         assert!(url.contains(&urlencode(
             r#"[["project_type:resourcepack"],["resolutions:16x","resolutions:32x"]]"#
         )));
         // A category and a resolution are separate lists, so they AND.
         let mixed: std::collections::BTreeSet<usize> = chosen(&[0, 3]);
-        let url = search_url("", &mixed);
+        let url = search_url(ProjectType::ResourcePack, "", &mixed);
         assert!(url.contains(&urlencode(
             r#"[["project_type:resourcepack"],["categories:realistic"],["resolutions:16x"]]"#
         )));
         // Out-of-range indices are ignored rather than panicking.
         let silly: std::collections::BTreeSet<usize> = chosen(&[99]);
-        assert!(search_url("", &silly).contains(&urlencode(r#"[["project_type:resourcepack"]]"#)));
+        assert!(
+            search_url(ProjectType::ResourcePack, "", &silly)
+                .contains(&urlencode(r#"[["project_type:resourcepack"]]"#))
+        );
     }
 
     #[test]

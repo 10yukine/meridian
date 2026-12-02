@@ -32,6 +32,8 @@ pub(crate) enum Item {
     Pack(u16),
     /// Opens `shaderpacks/`.
     Folder,
+    /// Opens the Modrinth shader browser.
+    Browse,
     /// Option `.0` of the picked pack: of a `shaders/` pack, the `.0`th of its options by name;
     /// of a Horizon pack, its `[[options]]` entry.
     Option(u16),
@@ -250,6 +252,7 @@ fn parts(item: Item, s: &Settings, screens: &[PackScreen]) -> (String, Option<St
             (name, Some(String::new()))
         }
         Item::Folder => (lang::get("pack.openFolder"), None),
+        Item::Browse => (lang::get("horizon.shader.browse"), None),
         Item::Link(i) => (format!("{}...", screen_name(i, screens)), None),
         Item::Reset => (lang::get("Reset all options"), None),
         Item::ShadowCache => (lang::get("Shadow Cache"), Some(String::new())),
@@ -355,6 +358,7 @@ fn description(item: Item, s: &Settings, screens: &[PackScreen]) -> String {
             format!("{kind} {what} ({})", pack.file)
         }
         Item::Folder => lang::get("Put shader pack .zip files or folders in it."),
+        Item::Browse => lang::get("horizon.shader.browseInfo"),
         Item::Reset => lang::get("Puts every option of this pack back to its default."),
         Item::ShadowCache => {
             lang::get("Reuses the pack shadow map when sun, view and world match. Off by default.")
@@ -402,11 +406,19 @@ fn row(item: Item, s: &Settings, screens: &[PackScreen]) -> Row<Item> {
 /// The pack list, and Horizon's own setting beside it.
 fn pack_sheet(s: &Settings) -> Sheet<Tab, Item> {
     let packs = (0..s.shader_packs.len()).map(|i| Item::Pack(i as u16));
-    let installed = packs.chain([Item::Folder]);
-    let about = lang::get(if s.shader_packs.is_empty() {
-        NO_PACKS
-    } else {
+    let installed = s
+        .extras
+        .pack_browser
+        .then_some(Item::Browse)
+        .into_iter()
+        .chain(packs)
+        .chain([Item::Folder]);
+    let about = lang::get(if !s.shader_packs.is_empty() {
         PICK_A_PACK
+    } else if s.extras.pack_browser {
+        "horizon.shader.noInstalled"
+    } else {
+        NO_PACKS
     });
     let groups = vec![
         Group {
@@ -557,6 +569,7 @@ impl shell::Screen for ShaderScreen {
                 outputs
             }
             Item::Folder => vec![Output::Event(Event::OpenShaderPackFolder)],
+            Item::Browse => vec![Output::Push(crate::options_ui::Page::BrowseShaders)],
             Item::ShadowCache => {
                 s.horizon.shadow_cache = !s.horizon.shadow_cache;
                 changed
@@ -1024,7 +1037,7 @@ mod tests {
     }
 
     #[test]
-    fn tab_reaches_every_pack_the_folder_and_the_built_in_setting() {
+    fn tab_reaches_browse_every_pack_the_folder_and_the_built_in_setting() {
         let mut s = settings();
         let mut shell = shell_at(Tab::Packs);
         let mut seen = Vec::new();
@@ -1037,12 +1050,17 @@ mod tests {
             }
         }
         let all = [
+            Item::Browse,
             Item::Pack(0),
             Item::Pack(1),
             Item::Folder,
             Item::ShadowCache,
         ];
         assert_eq!(seen, all);
+        assert!(
+            press(&mut shell, &mut s, Item::Browse)
+                .contains(&Output::Push(crate::options_ui::Page::BrowseShaders))
+        );
     }
 
     /// A Horizon pack picked, with a float option from 0 to 1 in steps of 0.1 at 0.5.

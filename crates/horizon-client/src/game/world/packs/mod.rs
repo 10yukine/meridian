@@ -275,34 +275,19 @@ impl Game<'_> {
         let Some(screen) = &mut self.ui.options.pack_screen else {
             return;
         };
-        let Some(browser) = &mut screen.browser else {
-            return;
-        };
-        let Some(message) = browser.poll() else {
-            return;
-        };
-        if let pack_browser::Message::Results(_) = &message {
-            // The rows draw their icons as they land.
-            browser.fetch_icons();
-        }
-        if let pack_browser::Message::Icon(id, png) = &message {
-            let key = pack_screen::icon_texture(id);
-            if let Some(icon) = pack_screen::load_fetched_icon(png) {
-                // Tracked, so closing the browser frees it again.
-                screen.keep_browser_icon(key, icon);
+        if let Some((project_type, name)) = screen.poll_browser_download() {
+            if project_type == pack_browser::ProjectType::Shader {
+                log::info!("Horizon: added the shader pack {name}");
+                self.settings.shader_packs =
+                    horizon_client::shader_pack_list::scan(&Self::shader_packs_dir());
+                return;
             }
-            return;
-        }
-        if let pack_browser::Message::Downloaded(name) = message {
             log::info!("Horizon: added the resource pack {name}");
             // Rebuilding the screen would shut the list; keep it and only
             // refresh what the lists read.
-            let selection = self.settings.resource_packs.clone();
             let infos = self.resource_pack_infos();
-            self.ui.options.pack_infos = infos;
+            self.ui.options.update_pack_infos(infos);
             self.ui.options.pack_configs = pack_configs(&self.vanilla_root());
-            self.ui.options.pack_selection = selection;
-            self.ui.options.pack_screen = None;
         }
     }
     pub(super) fn reload_packs(&mut self) {

@@ -59,6 +59,8 @@ pub(super) struct StartupMenu {
     /// Meridian: single-finger tap/drag/scroll state for the startup title & options screens.
     #[cfg(any(target_os = "android", target_os = "ios"))]
     touch_finger: horizon_client_render::touch::MenuFinger,
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    keyboard_open: bool,
 }
 
 /// `QuickPlay.joinMultiplayerWorld`: an address the server list lacks is saved
@@ -486,6 +488,7 @@ impl Loading {
             }
         }
         self.drive_menu_mod_browser();
+        self.drive_menu_pack_browser();
         self.restart_menu_resources()
     }
     /// The startup menu's Browse mods, as `Game::drive_mod_browser`.
@@ -501,6 +504,28 @@ impl Loading {
         }
         if installed {
             self.settings.save(&Game::options_path());
+        }
+    }
+    /// Poll the pack browser while the loading title owns the options screen.
+    fn drive_menu_pack_browser(&mut self) {
+        use horizon_client::pack_browser;
+        let Some(screen) = &mut self.menu.options.pack_screen else {
+            return;
+        };
+        if let Some((project_type, name)) = screen.poll_browser_download() {
+            if project_type == pack_browser::ProjectType::Shader {
+                log::info!("Horizon: added the shader pack {name}");
+                self.settings.shader_packs =
+                    horizon_client::shader_pack_list::scan(&Game::shader_packs_dir());
+            } else {
+                log::info!("Horizon: added the resource pack {name}");
+                let additional = self.options.as_ref().map_or_else(Vec::new, |options| {
+                    super::pack_finders::discover(mod_api::PackType::ClientResources, &options.mods)
+                });
+                let infos = packs::pack_infos(&self.vanilla_root, &[], &additional);
+                self.menu.options.update_pack_infos(infos);
+                self.menu.options.pack_configs = packs::pack_configs(&self.vanilla_root);
+            }
         }
     }
     pub(super) fn apply_menu_settings(&mut self) {
@@ -589,6 +614,7 @@ impl Loading {
         });
         self.menu.options.pack_infos = packs::pack_infos(&self.vanilla_root, &[], &additional);
         self.menu.options.pack_selection = self.settings.resource_packs.clone();
+        self.menu.options.pack_browser = self.settings.extras.pack_browser;
         self.menu.options.pack_screen = None;
         self.menu.options_open = true;
     }
@@ -651,10 +677,17 @@ impl Loading {
                     );
                 }
                 Event::DownloadPack(i) => {
-                    let dir = packs::packs_dir();
                     if let Some(screen) = &mut self.menu.options.pack_screen
                         && let Some(browser) = &mut screen.browser
                     {
+                        let dir = match browser.project_type {
+                            horizon_client::pack_browser::ProjectType::Shader => {
+                                Game::shader_packs_dir()
+                            }
+                            horizon_client::pack_browser::ProjectType::ResourcePack => {
+                                packs::packs_dir()
+                            }
+                        };
                         browser.download(i, &dir, horizon_core::VANILLA_VERSION);
                     }
                 }
@@ -775,6 +808,13 @@ impl Loading {
                     self.menu.pending = Some(PendingWorldEntry::StudioReplay(path));
                 }
             }
+        }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        if self.menu.keyboard_open && (!self.menu.options_open || !self.menu.options.typing()) {
+            if let Some(window) = &self.window {
+                window.set_ime_allowed(false);
+            }
+            self.menu.keyboard_open = false;
         }
     }
 
@@ -1102,11 +1142,7 @@ impl Loading {
     }
 
     #[cfg(any(target_os = "android", target_os = "ios"))]
-    pub(super) fn menu_touch(
-        &mut self,
-        event_loop: &dyn EventLoopCtl,
-        touch: winit::event::Touch,
-    ) {
+    pub(super) fn menu_touch(&mut self, event_loop: &dyn EventLoopCtl, touch: winit::event::Touch) {
         use horizon_client_render::touch::{DRAG_SLOP, MenuButton, MenuEvent, on_scrollbar};
         use horizon_client_render::widgets::last_scroll_areas;
         use winit::dpi::PhysicalPosition;
@@ -1140,8 +1176,7 @@ impl Loading {
                 (touch.location.y / scale) as f32,
             );
             let slop = f64::from(DRAG_SLOP) * f64::from(size[1].max(1));
-            let may_scroll =
-                self.menu.win.is_none() && !on_scrollbar(&last_scroll_areas(), gui);
+            let may_scroll = self.menu.win.is_none() && !on_scrollbar(&last_scroll_areas(), gui);
             self.menu.touch_finger.down_plain(
                 touch.id,
                 [touch.location.x, touch.location.y],
@@ -1164,14 +1199,29 @@ impl Loading {
         // A screen shown over the title (Credits) takes no pointer input, but a tap on it closes
         // it as Escape does, without the tap reaching the title behind.
         let events = if self.menu.win.is_some()
-            && events.iter().any(|e| matches!(e, MenuEvent::Press(MenuButton::Left)))
-            && events.iter().any(|e| matches!(e, MenuEvent::Release(MenuButton::Left)))
+            && events
+                .iter()
+                .any(|e| matches!(e, MenuEvent::Press(MenuButton::Left)))
+            && events
+                .iter()
+                .any(|e| matches!(e, MenuEvent::Release(MenuButton::Left)))
         {
             self.menu.win = None;
             Vec::new()
         } else {
             events
         };
+        let tapped_field = ended
+            && events.contains(&MenuEvent::Press(MenuButton::Left))
+            && events.contains(&MenuEvent::Release(MenuButton::Left))
+            && horizon_client::widgets::last_targets()
+                .iter()
+                .any(|target| {
+                    let [x, y, w, h] = target.rect;
+                    target.kind == Kind::Field
+                        && (x..=x + w).contains(&((touch.location.x / scale) as f32))
+                        && (y..=y + h).contains(&((touch.location.y / scale) as f32))
+                });
         for event in events {
             let mapped = match event {
                 MenuEvent::Move([x, y]) => Some(WindowEvent::CursorMoved {
@@ -1219,6 +1269,14 @@ impl Loading {
             {
                 log::warn!("Horizon: touch on loading menu: {error}");
             }
+        }
+        if tapped_field
+            && self.menu.options_open
+            && self.menu.options.typing()
+            && let Some(window) = &self.window
+        {
+            window.set_ime_allowed(true);
+            self.menu.keyboard_open = true;
         }
         if ended {
             let _ = self.menu_event(
@@ -1291,6 +1349,13 @@ impl Loading {
                 self.apply_menu_settings();
             }
             WindowEvent::RedrawRequested => self.draw(),
+            WindowEvent::Ime(winit::event::Ime::Commit(text))
+                if self.menu.options_open && self.menu.options.typing() =>
+            {
+                if let Some(gui) = &self.gui {
+                    self.menu.options.type_text(&gui.atlas, &text);
+                }
+            }
             WindowEvent::ModifiersChanged(modifiers) => self.menu.modifiers = modifiers.state(),
             // `PackSelectionScreen.onFilesDrop`: a pack dropped on the window
             // joins the Create New World screen's data packs.
