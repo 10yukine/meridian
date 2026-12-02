@@ -173,7 +173,7 @@ pub struct Extras {
 impl Default for Extras {
     fn default() -> Self {
         Self {
-            pack_browser: false,
+            pack_browser: true,
             pregen: false,
             fullbright: false,
             dynamic_lights: false,
