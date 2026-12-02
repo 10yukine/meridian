@@ -368,20 +368,19 @@ impl MobileLauncher {
                 12.0
             };
 
-        if let Some(err) = &self.mods_error {
-            if let Some(p) = ui.paint() {
-                let fit = truncate_to_fit(p, Face::Regular, ui_theme::small(), err, iw);
-                p.text_line(
-                    Face::Regular,
-                    ui_theme::small(),
-                    18.0,
-                    ix,
-                    cy,
-                    col_danger,
-                    &fit,
-                );
-            }
-            cy += 20.0;
+        let status: Option<(&str, u32)> = if let Some(err) = &self.mods_error {
+            Some((err.as_str(), col_danger))
+        } else if let Some(status) = &self.file_status {
+            Some(match status {
+                Ok(msg) => (msg.as_str(), col_success),
+                Err(err) => (err.as_str(), col_danger),
+            })
+        } else {
+            None
+        };
+        if let Some((text, ink)) = status {
+            let max_lines = if avail_h < 190.0 { 1 } else { 2 };
+            cy += draw_wrapped_status(ui, ix, cy, iw, text, ink, max_lines);
         }
 
         let pane_h = (y + avail_h - cy).max(0.0);
@@ -484,24 +483,41 @@ impl MobileLauncher {
         let px = x;
         let pw = w;
         let mut py = y;
-        // A mod file from the phone goes to this profile (`import_profile`).
-        let add_lbl = tr("Add from file");
         let add_h = 28.0;
-        let add_w = (ui.ro().measure(Face::Medium, ui_theme::sizes().ui, add_lbl) + 24.0)
-            .min(pw * 0.5)
-            .round();
-        draw_button(
-            ui,
-            hits,
-            ButtonId::ImportFile(ImportKind::Mod),
-            px + pw - add_w,
-            py,
-            add_w,
-            add_h,
-            Tone::Secondary,
-            add_lbl,
-        );
-        let head_w = pw - add_w - 10.0;
+        let head_w = if self.file_busy {
+            let busy_lbl = tr("Importing…");
+            let busy_w = ui.ro().measure(Face::Medium, ui_theme::small(), busy_lbl);
+            if let Some(p) = ui.paint() {
+                p.text_line(
+                    Face::Medium,
+                    ui_theme::small(),
+                    add_h,
+                    px + pw - busy_w,
+                    py,
+                    palette::accent_star(),
+                    busy_lbl,
+                );
+            }
+            (pw - busy_w - 10.0).max(0.0)
+        } else {
+            // A mod file from the phone goes to this profile (`import_profile`).
+            let add_lbl = tr("Add from file");
+            let add_w = (ui.ro().measure(Face::Medium, ui_theme::sizes().ui, add_lbl) + 24.0)
+                .min(pw * 0.5)
+                .round();
+            draw_button(
+                ui,
+                hits,
+                ButtonId::ImportFile(ImportKind::Mod),
+                px + pw - add_w,
+                py,
+                add_w,
+                add_h,
+                Tone::Secondary,
+                add_lbl,
+            );
+            pw - add_w - 10.0
+        };
         if let Some(p) = ui.paint() {
             let title = tr("Profile Mods");
             let fit_title = truncate_to_fit(p, Face::SemiBold, 13.5, title, head_w);
@@ -1142,6 +1158,38 @@ fn draw_vanilla_note(
         Tone::Primary,
         tr("Create Modded Profile"),
     );
+}
+
+/// Draws `text` wrapped up to `max_lines` (truncating any overflow with an ellipsis on the last
+/// visible line) and returns the vertical height consumed including bottom spacing.
+pub(super) fn draw_wrapped_status(
+    ui: &mut Canvas<'_, '_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    text: &str,
+    ink: u32,
+    max_lines: usize,
+) -> f32 {
+    if max_lines == 0 {
+        return 0.0;
+    }
+    let size = ui_theme::small();
+    let lines = wrap_lines(ui.ro(), Face::Regular, size, text, w);
+    let shown: Vec<String> = if lines.len() <= max_lines {
+        lines
+    } else {
+        let mut kept: Vec<String> = lines[..max_lines - 1].to_vec();
+        let rest = lines[max_lines - 1..].join(" ");
+        kept.push(truncate_to_fit(ui.ro(), Face::Regular, size, &rest, w));
+        kept
+    };
+    if let Some(p) = ui.paint() {
+        for (i, line) in shown.iter().enumerate() {
+            p.text_line(Face::Regular, size, 16.0, x, y + i as f32 * 16.0, ink, line);
+        }
+    }
+    shown.len() as f32 * 16.0 + 4.0
 }
 
 /// Vanilla's note within `room` above its button: on a short screen,

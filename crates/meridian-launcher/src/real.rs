@@ -718,6 +718,9 @@ impl Backend for Real {
     fn remove_mod(&mut self, profile: &str, id: &str) -> Result<(), String> {
         self.profiles.remove_mod(profile, id)
     }
+    fn local_mod_imported(&mut self, profile: &str, mod_id: &str) {
+        self.profiles.local_mod_imported(profile, mod_id);
+    }
 
     fn warm_runtime(&self) {
         #[cfg(all(target_os = "android", target_arch = "aarch64"))]

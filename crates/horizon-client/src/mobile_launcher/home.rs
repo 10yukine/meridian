@@ -176,7 +176,17 @@ impl MobileLauncher {
         } else {
             0.0
         };
-        let log_y = hdr_y + hdr_h + bar_block + 8.0;
+        let mut log_y = hdr_y + hdr_h + bar_block + 8.0;
+        if avail_h >= 180.0
+            && let Some(status) = &self.file_status
+        {
+            let (text, ink) = match status {
+                Ok(msg) => (msg.as_str(), col_success),
+                Err(err) => (err.as_str(), col_danger),
+            };
+            let max_lines = if compact_v { 1 } else { 2 };
+            log_y += super::mods::draw_wrapped_status(ui, ix, log_y, iw, text, ink, max_lines);
+        }
 
         let log_end = if installing && !header_prog {
             let btn_h: f32 = if compact_v { 30.0 } else { 36.0 };

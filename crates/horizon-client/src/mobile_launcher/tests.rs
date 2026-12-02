@@ -3465,3 +3465,88 @@ fn settings_drag_moves_partial_rows_and_clamps_each_tab() {
         assert_eq!(l.settings_scroll, 0.0);
     }
 }
+
+#[test]
+fn mod_import_status_busy_and_pending_open_render_without_overlap() {
+    let mut l = MobileLauncher::new(Box::new(StubBackend {
+        accounts: vec![Account::Offline {
+            name: "Steve".into(),
+        }],
+        active: Some(0),
+        setup: Setup::Ready,
+        ..StubBackend::default()
+    }));
+    let size = [856, 384];
+    click_button(&mut l, size, ButtonId::OpenMods);
+    click_button(&mut l, size, ButtonId::OpenNewProfile);
+    l.typed("Modded\n");
+    click_button(&mut l, size, ButtonId::OpenNewProfile);
+    l.typed("Second\n");
+
+    // Clicking Add from file marks file_busy and hides the Add from file hit rect until done.
+    assert_eq!(
+        click_button(&mut l, size, ButtonId::ImportFile(ImportKind::Mod)),
+        Some(Action::ImportFile(ImportKind::Mod))
+    );
+    assert!(l.moving());
+    assert!(!shown(&l, size).contains(&ButtonId::ImportFile(ImportKind::Mod)));
+    for s in [[856, 384], [914, 411], [914, 213]] {
+        assert_hits_fit_without_overlap(&l, s, "mods-importing-busy");
+    }
+
+    // Error and success import statuses render cleanly on Profiles -> Mods.
+    l.file_transfer_finished(Some(Err(
+        "Native mods (.hnmod) aren't supported on Android — they require desktop Rust compilation. Use a WebAssembly or content .hmod instead.".into(),
+    )));
+    assert!(!l.moving());
+    assert!(shown(&l, size).contains(&ButtonId::ImportFile(ImportKind::Mod)));
+    for s in [[856, 384], [914, 411], [914, 213]] {
+        assert_hits_fit_without_overlap(&l, s, "mods-import-error");
+        with_ui(s, (0.0, 0.0), |ui| {
+            l.draw(ui);
+            assert!(!ui.batch.vertices.is_empty());
+        });
+    }
+
+    l.file_transfer_finished(Some(Ok("Imported mod: Demo Mod".into())));
+    for s in [[856, 384], [914, 411], [914, 213]] {
+        assert_hits_fit_without_overlap(&l, s, "mods-import-ok");
+    }
+
+    // Switching profile tabs clears file_status.
+    click_button(&mut l, size, ButtonId::ModManagerPickProfile(1));
+    assert!(l.file_status.is_none());
+
+    // Error import status renders cleanly on Home as well.
+    click_button(&mut l, size, ButtonId::GoHome);
+    l.file_transfer_finished(Some(Err(
+        "Native-code mods aren't supported on Android — they require desktop Rust compilation."
+            .into(),
+    )));
+    for s in [[856, 384], [914, 411], [914, 213]] {
+        assert_hits_fit_without_overlap(&l, s, "home-import-error");
+        with_ui(s, (0.0, 0.0), |ui| {
+            l.draw(ui);
+            assert!(!ui.batch.vertices.is_empty());
+        });
+    }
+
+    // PendingOpenPrompt with ImportKind::Mod targets import_profile(ImportKind::Mod) without overlap.
+    click_button(&mut l, size, ButtonId::ToggleProfilePicker);
+    click_button(&mut l, size, ButtonId::SelectProfile(0));
+    assert_eq!(l.backend().selected_profile(), VANILLA);
+    assert_eq!(l.import_profile(ImportKind::Mod), "profile-1");
+    l.set_pending_open(super::PendingOpenPrompt {
+        kind: ImportKind::Mod,
+        display_name: "demo.hmod".into(),
+        detail: "Demo Mod 1.0.0".into(),
+        replaces: false,
+    });
+    for s in [[856, 384], [914, 411], [914, 213]] {
+        assert_hits_fit_without_overlap(&l, s, "pending-open-mod");
+        with_ui(s, (0.0, 0.0), |ui| {
+            l.draw(ui);
+            assert!(!ui.batch.vertices.is_empty());
+        });
+    }
+}
