@@ -69,6 +69,9 @@
                 <data android:pathPattern=".*\\.hmod" />
                 <data android:pathPattern=".*\\..*\\.hmod" />
                 <data android:pathPattern=".*\\..*\\..*\\.hmod" />
+                <data android:pathPattern=".*\\.smod" />
+                <data android:pathPattern=".*\\..*\\.smod" />
+                <data android:pathPattern=".*\\..*\\..*\\.smod" />
             </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />

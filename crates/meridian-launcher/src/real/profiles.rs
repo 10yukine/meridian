@@ -686,14 +686,16 @@ impl Store {
         {
             return Err("Mod file is larger than 512 MiB.".into());
         }
-        // The incoming file is private to the transfer worker, so this staging path is too.
-        let staged = path.with_extension("validated-part");
-        files::copy_zip_atomically(path, &staged)?;
-        let result = (|| {
-            if fs::metadata(&staged).map_err(|e| e.to_string())?.len() > files::MAX_PACK_BYTES {
-                return Err("Mod file is larger than 512 MiB.".into());
+        // The incoming file and this exclusive staging file are private to the transfer worker.
+        let staged = files::reserve_mod_staging(path.parent().ok_or("Invalid mod path.")?)?;
+        let manifest = match files::prepare_mod(path, name, &staged) {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                let _ = fs::remove_file(&staged);
+                return Err(error);
             }
-            let manifest = files::read_importable_mod_manifest(&staged, name)?;
+        };
+        let result = (|| {
             let mut state = self.state.lock().unwrap();
             if state.installing.as_deref() == Some(profile) {
                 return Err("Wait for this profile to finish installing.".into());
@@ -1525,6 +1527,79 @@ capabilities = [\"registries\"]
         assert!(resolve(&catalog, &requirement, Kind::Mod).is_ok());
         requirement.sha256 = "b".repeat(64);
         assert!(resolve(&catalog, &requirement, Kind::Mod).is_err());
+    }
+
+    #[test]
+    fn sunrise_content_import_uses_transaction_and_rejects_unsafe_packages() {
+        use std::io::Write;
+        let root = scratch();
+        let store = Store::new(root.clone());
+        let id = store.create("Sunrise", None, &[]).unwrap();
+        let input = root.join("incoming.zip");
+        let manifest = "id='demo'\nname='Demo'\nversion='1.0.0'\n";
+        let make = |entries: &[(&str, &[u8])]| {
+            let mut zip = zip::ZipWriter::new(fs::File::create(&input).unwrap());
+            for (path, bytes) in entries {
+                zip.start_file(*path, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                zip.write_all(bytes).unwrap();
+            }
+            zip.finish().unwrap();
+        };
+        make(&[
+            ("sunrise-mod.toml", manifest.as_bytes()),
+            (
+                "data/demo/sunrise/block/test.json",
+                br#"{"template":"minecraft:stone"}"#,
+            ),
+        ]);
+        let original = fs::read(&input).unwrap();
+        assert_eq!(
+            crate::files::classify_staged_file(&input, "incoming.zip", &root)
+                .unwrap()
+                .kind,
+            crate::ImportKind::Mod
+        );
+        store.import_mod(&id, &input, "incoming.zip").unwrap();
+        assert_eq!(fs::read(&input).unwrap(), original);
+        let dest = profile_dir(&root, &id)
+            .join(mod_list::DIR)
+            .join("demo.hmod");
+        let list = profile_dir(&root, &id).join(mod_list::FILE);
+        fs::write(&list, b"mod.demo:false\n").unwrap();
+        store.import_mod(&id, &input, "incoming.smod").unwrap();
+        assert_eq!(fs::read(&list).unwrap(), b"mod.demo:false\n");
+        let horizon_manifest = format!("{manifest}api='0.2'\ncapabilities=['registries']\n");
+        let hmod = horizon_mod_package::Package::write_files(&horizon_manifest, &[]).unwrap();
+        fs::write(&input, &hmod).unwrap();
+        store.import_mod(&id, &input, "incoming.hmod").unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), hmod);
+        assert_eq!(fs::read(&list).unwrap(), b"mod.demo:false\n");
+        fs::write(&input, &original).unwrap();
+        store.import_mod(&id, &input, "incoming.smod").unwrap();
+        assert_eq!(fs::read(&list).unwrap(), b"mod.demo:false\n");
+        let saved = fs::read(&dest).unwrap();
+        let package = horizon_mod_package::Package::read(&dest).unwrap();
+        let content =
+            horizon_mod_package::content::Content::read(&dest, &package.manifest).unwrap();
+        assert_eq!(content.blocks.len(), 1);
+        let native = format!("{manifest}[native]\ngame='26.3'\n");
+        for entries in [
+            vec![("sunrise-mod.toml", native.as_bytes())],
+            vec![
+                ("sunrise-mod.toml", manifest.as_bytes()),
+                ("horizon-mod.toml", manifest.as_bytes()),
+            ],
+            vec![
+                ("sunrise-mod.toml", manifest.as_bytes()),
+                ("../escape", b"x".as_slice()),
+            ],
+        ] {
+            make(&entries);
+            assert!(store.import_mod(&id, &input, "incoming.smod").is_err());
+            assert_eq!(fs::read(&dest).unwrap(), saved);
+        }
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

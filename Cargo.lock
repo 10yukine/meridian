@@ -3678,6 +3678,7 @@ dependencies = [
  "sha2",
  "tar",
  "tokio",
+ "toml",
  "ureq",
  "xz4rust",
  "zip",

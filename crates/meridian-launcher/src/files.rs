@@ -491,9 +491,9 @@ pub fn export_world(
     Ok(dest)
 }
 
-const ERR_HNMOD: &str = "Native mods (.hnmod) aren't supported on Android — they require desktop Rust compilation. Use a WebAssembly or content .hmod instead.";
+const ERR_HNMOD: &str = "The .hnmod format is retired. Use a compatible Horizon .hmod or Sunrise content .smod instead.";
 const ERR_NATIVE_HMOD: &str = "Native-code mods aren't supported on Android — they require desktop Rust compilation. Only WebAssembly and content .hmod mods run on phones.";
-const ERR_SMOD: &str = "Sunrise mods (.smod) aren't compatible with Meridian. Only Horizon WebAssembly and content .hmod mods work.";
+const ERR_SMOD: &str = "This Sunrise mod uses features Meridian does not support.";
 const ERR_JAR: &str =
     "Java mods (.jar) aren't supported — Meridian runs Horizon WebAssembly and content .hmod mods.";
 const ERR_NESTED_MANIFEST: &str = "Invalid .hmod layout: horizon-mod.toml must be at the root of the archive, not inside a subfolder.";
@@ -515,17 +515,222 @@ fn manifest_declares_native(text: &str) -> bool {
     })
 }
 
+/// Write a validated package to a private staging file, converting compatible Sunrise content.
+pub(crate) fn prepare_mod(
+    path: &Path,
+    name: &str,
+    dest: &Path,
+) -> Result<horizon_mod_package::Manifest, String> {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.ends_with(".hnmod") {
+        return Err(ERR_HNMOD.into());
+    }
+    if lower.ends_with(".jar") {
+        return Err(ERR_JAR.into());
+    }
+    if fs::metadata(path).map_err(|e| e.to_string())?.len() > MAX_PACK_BYTES {
+        return Err("Mod file is larger than 512 MiB.".into());
+    }
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    let mut zip = ZipArchive::new(BufReader::new(file)).map_err(|e| e.to_string())?;
+    let mut sunrise = false;
+    let mut horizon = false;
+    for i in 0..zip.len() {
+        let entry = zip.by_index(i).map_err(|e| e.to_string())?;
+        let name = entry.name().map_err(|e| e.to_string())?;
+        sunrise |= !entry.is_dir() && name == "sunrise-mod.toml";
+        horizon |= !entry.is_dir() && name == "horizon-mod.toml";
+    }
+    if sunrise && horizon {
+        return Err("Archive contains both Sunrise and Horizon manifests.".into());
+    }
+    if lower.ends_with(".smod") && !sunrise && !horizon {
+        return Err("Archive is missing sunrise-mod.toml.".into());
+    }
+    if !sunrise {
+        fs::copy(path, dest).map_err(|e| format!("Could not stage mod: {e}"))?;
+        check_prepared_size(dest)?;
+        return read_hmod_manifest(dest, name);
+    }
+    let mut names = std::collections::HashSet::new();
+    let mut total = 0u64;
+    for i in 0..zip.len() {
+        let entry = zip.by_index(i).map_err(|e| e.to_string())?;
+        let raw = entry.name().map_err(|e| e.to_string())?.into_owned();
+        let parts = validate_zip_path(&raw)?;
+        let canonical = parts.join("/");
+        if canonical.is_empty()
+            || raw.trim_end_matches('/') != canonical
+            || !names.insert(canonical.to_ascii_lowercase())
+        {
+            return Err(format!("Duplicate or non-canonical package path: {raw}"));
+        }
+        if entry.unix_mode().unwrap_or_default() & 0o170000 == 0o120000 {
+            return Err(format!("Symlink in mod package: {raw}"));
+        }
+        total = total
+            .checked_add(entry.size())
+            .ok_or("Mod package is too large.")?;
+        if total > MAX_UNPACKED_BYTES || zip.len() > 100_000 {
+            return Err("Mod package expands beyond the import limit.".into());
+        }
+    }
+    let result = (|| {
+        let mut entry = zip.by_name("sunrise-mod.toml").map_err(|e| e.to_string())?;
+        if entry.size() > horizon_mod_package::manifest::MAX_MANIFEST {
+            return Err("Mod manifest is too large.".into());
+        }
+        let mut text = String::new();
+        (&mut entry)
+            .take(horizon_mod_package::manifest::MAX_MANIFEST + 1)
+            .read_to_string(&mut text)
+            .map_err(|e| e.to_string())?;
+        if text.len() as u64 > horizon_mod_package::manifest::MAX_MANIFEST {
+            return Err("Mod manifest is too large.".into());
+        }
+        drop(entry);
+        let mut table: toml::Table = text
+            .parse()
+            .map_err(|e| format!("Invalid Sunrise manifest: {e}"))?;
+        for field in [
+            "native",
+            "wasm",
+            "wasm_memory_mib",
+            "served_by",
+            "runtime",
+            "builtin",
+            "jar",
+            "internals",
+            "inject",
+        ] {
+            if table.contains_key(field) {
+                return Err(format!("{ERR_SMOD} Unsupported field: {field}."));
+            }
+        }
+        table
+            .entry("api")
+            .or_insert_with(|| toml::Value::String("0.2".into()));
+        table
+            .entry("capabilities")
+            .or_insert_with(|| toml::Value::Array(vec![toml::Value::String("registries".into())]));
+        let text = toml::to_string(&table).map_err(|e| e.to_string())?;
+        let manifest = horizon_mod_package::Manifest::parse(&text)
+            .map_err(|e| format!("Invalid or incompatible Sunrise manifest: {e}"))?;
+        if !crate::launch::valid_mod_id(&manifest.id) {
+            return Err("Unsupported mod id.".into());
+        }
+        let mut writer = ZipWriter::new(File::create(dest).map_err(|e| e.to_string())?);
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let mut output_names = std::collections::HashSet::new();
+        let mut written = 0u64;
+        for i in 0..zip.len() {
+            let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
+            if entry.is_dir() {
+                continue;
+            }
+            let original = entry.name().map_err(|e| e.to_string())?.into_owned();
+            let mut parts: Vec<&str> = original.split('/').collect();
+            let output = if original == "sunrise-mod.toml" {
+                "horizon-mod.toml".to_owned()
+            } else {
+                if parts.first() == Some(&"data") && parts.get(2) == Some(&"sunrise") {
+                    // ponytail: only block/item schemas are verified; validate other schemas before allowing them.
+                    if parts.len() < 5
+                        || !manifest
+                            .owned_namespaces()
+                            .any(|ns| Some(&ns) == parts.get(1))
+                        || !matches!(parts.get(3), Some(&"block" | &"item"))
+                    {
+                        return Err(format!("Unsupported Sunrise content path: {original}"));
+                    }
+                    parts[2] = "horizon";
+                }
+                if !matches!(parts.first(), Some(&"assets" | &"data")) && original != "icon.png" {
+                    return Err(format!("Unsupported Sunrise package file: {original}"));
+                }
+                parts.join("/")
+            };
+            if !output_names.insert(output.to_ascii_lowercase()) {
+                return Err(format!("Conflicting package path: {output}"));
+            }
+            writer
+                .start_file(output, options)
+                .map_err(|e| e.to_string())?;
+            if original == "sunrise-mod.toml" {
+                writer
+                    .write_all(text.as_bytes())
+                    .map_err(|e| e.to_string())?;
+            } else {
+                let copied = io::copy(
+                    &mut (&mut entry).take(MAX_UNPACKED_BYTES - written + 1),
+                    &mut writer,
+                )
+                .map_err(|e| e.to_string())?;
+                written += copied;
+                if written > MAX_UNPACKED_BYTES {
+                    return Err("Mod package expands beyond the import limit.".into());
+                }
+            }
+        }
+        writer.finish().map_err(|e| e.to_string())?;
+        check_prepared_size(dest)?;
+        let package = horizon_mod_package::Package::read(dest)
+            .map_err(|e| format!("Invalid converted mod: {e}"))?;
+        horizon_mod_package::content::Content::read(dest, &package.manifest)
+            .map_err(|e| format!("Incompatible Sunrise content: {e}"))?;
+        Ok(package.manifest)
+    })();
+    result
+}
+
+fn check_prepared_size(path: &Path) -> Result<(), String> {
+    if fs::metadata(path).map_err(|e| e.to_string())?.len() > MAX_PACK_BYTES {
+        return Err("Mod file is larger than 512 MiB.".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn reserve_mod_staging(dir: &Path) -> Result<PathBuf, String> {
+    for _ in 0..4 {
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
+        let dest = dir.join(format!(
+            ".meridian-mod-{:032x}.validated-part",
+            u128::from_ne_bytes(nonce)
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)
+        {
+            Ok(_) => return Ok(dest),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Could not stage mod: {e}")),
+        }
+    }
+    Err("Could not create a unique mod staging file.".into())
+}
+
+fn with_prepared_mod<T>(
+    path: &Path,
+    name: &str,
+    staging_dir: &Path,
+    f: impl FnOnce(&Path, &horizon_mod_package::Manifest) -> Result<T, String>,
+) -> Result<T, String> {
+    let dest = reserve_mod_staging(staging_dir)?;
+    let result = prepare_mod(path, name, &dest).and_then(|manifest| f(&dest, &manifest));
+    let _ = fs::remove_file(dest);
+    result
+}
+
 /// Parses and validates a `.hmod` package inside an archive, rejecting native-only and unsupported mod formats.
-pub(crate) fn read_importable_mod_manifest(
+fn read_hmod_manifest(
     path: &Path,
     display_name: &str,
 ) -> Result<horizon_mod_package::Manifest, String> {
     let lower = display_name.trim().to_ascii_lowercase();
     if lower.ends_with(".hnmod") {
         return Err(ERR_HNMOD.to_owned());
-    }
-    if lower.ends_with(".smod") {
-        return Err(ERR_SMOD.to_owned());
     }
     if lower.ends_with(".jar") {
         return Err(ERR_JAR.to_owned());
@@ -571,8 +776,11 @@ pub(crate) fn read_importable_mod_manifest(
     if has_legacy_native {
         return Err(ERR_HNMOD.to_owned());
     }
-    if has_sunrise_manifest && !has_root_manifest {
-        return Err(ERR_SMOD.to_owned());
+    if has_sunrise_manifest && has_root_manifest {
+        return Err("Archive contains both Sunrise and Horizon manifests.".into());
+    }
+    if has_sunrise_manifest {
+        return Err("Archive contains a Sunrise manifest, not a Horizon mod.".into());
     }
     if !has_root_manifest {
         if has_nested_manifest {
@@ -613,7 +821,7 @@ pub(crate) fn read_importable_mod_manifest(
     }
 }
 
-/// Validates a staged `.hmod` archive and installs it into `<profile_home>/horizon-mods/<id>.hmod`,
+/// Validates a staged `.hmod` or compatible `.smod` and installs it into `<profile_home>/horizon-mods/<id>.hmod`,
 /// enabling it in `horizon-mods.txt`.
 pub fn import_mod(
     hmod_path: &Path,
@@ -624,32 +832,43 @@ pub fn import_mod(
     if meta.len() > MAX_PACK_BYTES {
         return Err("Mod file is larger than 512 MiB.".into());
     }
-    let manifest = read_importable_mod_manifest(hmod_path, display_name)?;
-    let dir = profile_home.join(horizon_mod_package::mod_list::DIR);
-    fs::create_dir_all(&dir).map_err(|e| format!("Could not create horizon-mods folder: {e}"))?;
-    let dest = dir.join(format!("{}.hmod", manifest.id));
-    let replacing = dest.exists();
-    copy_zip_atomically(hmod_path, &dest)?;
-    // A mod that was installed keeps the player's on/off choice; a new one starts on.
-    if !replacing {
-        let mut list = horizon_mod_package::mod_list::ModList::load(profile_home);
-        list.disabled.remove(&manifest.id);
-        list.enabled.insert(manifest.id.clone());
-        list.save(profile_home);
-    }
-    let name = if manifest.name.is_empty() {
-        manifest.id.clone()
-    } else {
-        manifest.name
-    };
-    Ok(ImportedMod {
-        id: manifest.id,
-        name,
-    })
+    let staging_dir = profile_home
+        .ancestors()
+        .find(|path| path.is_dir())
+        .unwrap_or_else(|| Path::new("."));
+    with_prepared_mod(
+        hmod_path,
+        display_name,
+        staging_dir,
+        |prepared, manifest| {
+            let dir = profile_home.join(horizon_mod_package::mod_list::DIR);
+            fs::create_dir_all(&dir)
+                .map_err(|e| format!("Could not create horizon-mods folder: {e}"))?;
+            let dest = dir.join(format!("{}.hmod", manifest.id));
+            let replacing = dest.exists();
+            copy_zip_atomically(prepared, &dest)?;
+            // A mod that was installed keeps the player's on/off choice; a new one starts on.
+            if !replacing {
+                let mut list = horizon_mod_package::mod_list::ModList::load(profile_home);
+                list.disabled.remove(&manifest.id);
+                list.enabled.insert(manifest.id.clone());
+                list.save(profile_home);
+            }
+            let name = if manifest.name.is_empty() {
+                manifest.id.clone()
+            } else {
+                manifest.name.clone()
+            };
+            Ok(ImportedMod {
+                id: manifest.id.clone(),
+                name,
+            })
+        },
+    )
 }
 
 /// Inspects a staged incoming file (`VIEW`/`SEND` intent) and determines whether it is a valid
-/// Meridian world, resource pack, shader pack, `.hmod` mod, or Pojav/Amethyst touch layout JSON.
+/// Meridian world, resource pack, shader pack, `.hmod` or compatible content `.smod`, or touch layout JSON.
 /// `profile_home` is the profile it would be imported into (to tell a mod that replaces one).
 pub fn classify_staged_file(
     path: &Path,
@@ -669,9 +888,6 @@ pub fn classify_staged_file(
     }
     if lower.ends_with(".hnmod") {
         return Err(ERR_HNMOD.into());
-    }
-    if lower.ends_with(".smod") {
-        return Err(ERR_SMOD.into());
     }
     if lower.ends_with(".jar") {
         return Err(ERR_JAR.into());
@@ -756,8 +972,16 @@ pub fn classify_staged_file(
     }
     drop(archive);
 
-    if has_manifest {
-        let manifest = read_importable_mod_manifest(path, display_name)?;
+    if lower.ends_with(".smod") && !has_manifest && !has_sunrise_manifest {
+        return Err("Archive is missing sunrise-mod.toml.".into());
+    }
+    if has_manifest || has_sunrise_manifest {
+        let manifest = if has_sunrise_manifest {
+            let dir = path.parent().ok_or("Invalid staged file path.")?;
+            with_prepared_mod(path, display_name, dir, |_, manifest| Ok(manifest.clone()))?
+        } else {
+            read_hmod_manifest(path, display_name)?
+        };
         return Ok(StagedFile {
             kind: crate::ImportKind::Mod,
             display_name: display_name.to_owned(),
@@ -769,9 +993,6 @@ pub fn classify_staged_file(
                 .join(format!("{}.hmod", manifest.id))
                 .exists(),
         });
-    }
-    if has_sunrise_manifest {
-        return Err(ERR_SMOD.into());
     }
     if has_world {
         return Ok(StagedFile {
@@ -804,7 +1025,7 @@ pub fn classify_staged_file(
         return Err(ERR_NESTED_MANIFEST.into());
     }
     Err(
-        "Unsupported archive: expected a Horizon mod (.hmod), world, resource pack, shader pack, or touch layout."
+        "Unsupported archive: expected a Horizon mod (.hmod), compatible Sunrise content mod (.smod), world, resource pack, shader pack, or touch layout."
             .into(),
     )
 }
@@ -1059,6 +1280,16 @@ mixins = "0123456789abcdef0123456789abcdef01234567"
                 .kind,
             crate::ImportKind::World
         );
+        assert!(
+            classify_staged_file(&world, "world.smod", &root)
+                .unwrap_err()
+                .contains("missing sunrise-mod.toml")
+        );
+        assert!(
+            import_mod(&world, &root, "world.smod")
+                .unwrap_err()
+                .contains("missing sunrise-mod.toml")
+        );
 
         let rp = root.join("rp.zip");
         make_zip(&rp, &[("pack.mcmeta", b"{}")]);
@@ -1192,28 +1423,28 @@ legacy_field = true
         let e = classify_staged_file(&old_native, "old_native.hmod", &profile).unwrap_err();
         assert!(e.contains("Native-code mods"), "{e}");
 
-        // Sunrise .smod by extension and by sunrise-mod.toml
+        // Malformed Sunrise manifests are rejected for either extension.
         let smod = root.join("mod.smod");
         make_zip(&smod, &[("sunrise-mod.toml", b"id = 'x'")]);
         assert!(
             import_mod(&smod, &profile, "mod.smod")
                 .unwrap_err()
-                .contains(".smod")
+                .contains("Sunrise manifest")
         );
         assert!(
             classify_staged_file(&smod, "mod.smod", &profile)
                 .unwrap_err()
-                .contains(".smod")
+                .contains("Sunrise manifest")
         );
         assert!(
             import_mod(&smod, &profile, "mod.zip")
                 .unwrap_err()
-                .contains(".smod")
+                .contains("Sunrise manifest")
         );
         assert!(
             classify_staged_file(&smod, "mod.zip", &profile)
                 .unwrap_err()
-                .contains(".smod")
+                .contains("Sunrise manifest")
         );
 
         // Java .jar
