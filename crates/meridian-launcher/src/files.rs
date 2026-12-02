@@ -95,8 +95,10 @@ fn validate_zip_path(raw: &str) -> Result<Vec<String>, String> {
     Ok(parts)
 }
 
-fn copy_zip_atomically(zip_path: &Path, dest: &Path) -> Result<(), String> {
-    let parent = dest.parent().ok_or_else(|| "Invalid destination".to_owned())?;
+pub(crate) fn copy_zip_atomically(zip_path: &Path, dest: &Path) -> Result<(), String> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| "Invalid destination".to_owned())?;
     fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     let part = dest.with_file_name(format!(
         "{}.part",
@@ -200,10 +202,7 @@ pub fn import_world(
 
     let mut nonce = [0u8; 8];
     let _ = getrandom::fill(&mut nonce);
-    let staging = saves_dir.join(format!(
-        ".import-{:016x}",
-        u64::from_ne_bytes(nonce)
-    ));
+    let staging = saves_dir.join(format!(".import-{:016x}", u64::from_ne_bytes(nonce)));
     fs::create_dir_all(&staging).map_err(|e| format!("Could not stage world import: {e}"))?;
 
     let extract_res = (|| -> Result<(), String> {
@@ -353,7 +352,9 @@ pub fn import_shader_pack(
         }
     }
     if !valid_shader {
-        return Err("That ZIP is not a shader pack (missing shaders/ or horizon-shader.toml).".into());
+        return Err(
+            "That ZIP is not a shader pack (missing shaders/ or horizon-shader.toml).".into(),
+        );
     }
 
     let stem = display_name
@@ -453,7 +454,8 @@ pub fn export_world(
     let canon_world = world_dir
         .canonicalize()
         .map_err(|e| format!("Could not access world folder: {e}"))?;
-    if canon_world.parent() != Some(canon_saves.as_path()) || !canon_world.join("level.dat").is_file()
+    if canon_world.parent() != Some(canon_saves.as_path())
+        || !canon_world.join("level.dat").is_file()
     {
         return Err("Selected folder is not a valid Minecraft world.".into());
     }
@@ -492,7 +494,8 @@ pub fn export_world(
 const ERR_HNMOD: &str = "Native mods (.hnmod) aren't supported on Android — they require desktop Rust compilation. Use a WebAssembly or content .hmod instead.";
 const ERR_NATIVE_HMOD: &str = "Native-code mods aren't supported on Android — they require desktop Rust compilation. Only WebAssembly and content .hmod mods run on phones.";
 const ERR_SMOD: &str = "Sunrise mods (.smod) aren't compatible with Meridian. Only Horizon WebAssembly and content .hmod mods work.";
-const ERR_JAR: &str = "Java mods (.jar) aren't supported — Meridian runs Horizon WebAssembly and content .hmod mods.";
+const ERR_JAR: &str =
+    "Java mods (.jar) aren't supported — Meridian runs Horizon WebAssembly and content .hmod mods.";
 const ERR_NESTED_MANIFEST: &str = "Invalid .hmod layout: horizon-mod.toml must be at the root of the archive, not inside a subfolder.";
 
 /// Identity of a locally imported `.hmod` (for syncing launcher profile state and UI).
@@ -513,7 +516,7 @@ fn manifest_declares_native(text: &str) -> bool {
 }
 
 /// Parses and validates a `.hmod` package inside an archive, rejecting native-only and unsupported mod formats.
-fn read_importable_mod_manifest(
+pub(crate) fn read_importable_mod_manifest(
     path: &Path,
     display_name: &str,
 ) -> Result<horizon_mod_package::Manifest, String> {
@@ -529,8 +532,8 @@ fn read_importable_mod_manifest(
     }
 
     let file = File::open(path).map_err(|e| format!("Could not open mod archive: {e}"))?;
-    let mut archive = ZipArchive::new(BufReader::new(file))
-        .map_err(|e| format!("Invalid mod archive: {e}"))?;
+    let mut archive =
+        ZipArchive::new(BufReader::new(file)).map_err(|e| format!("Invalid mod archive: {e}"))?;
     let mut has_legacy_native = false;
     let mut has_sunrise_manifest = false;
     let mut has_root_manifest = false;
@@ -550,7 +553,9 @@ fn read_importable_mod_manifest(
         if !entry.is_dir() && parts.len() == 1 && parts[0] == "sunrise-mod.toml" {
             has_sunrise_manifest = true;
         }
-        if !entry.is_dir() && parts.len() == 1 && parts[0] == horizon_mod_package::manifest::MANIFEST
+        if !entry.is_dir()
+            && parts.len() == 1
+            && parts[0] == horizon_mod_package::manifest::MANIFEST
         {
             has_root_manifest = true;
         } else if !entry.is_dir()
@@ -583,8 +588,8 @@ fn read_importable_mod_manifest(
     )
     .map_err(|e| format!("Could not read mod manifest: {e}"))?
     .ok_or_else(|| "Archive is missing horizon-mod.toml.".to_owned())?;
-    let text = String::from_utf8(bytes)
-        .map_err(|_| "horizon-mod.toml is not valid UTF-8.".to_owned())?;
+    let text =
+        String::from_utf8(bytes).map_err(|_| "horizon-mod.toml is not valid UTF-8.".to_owned())?;
 
     match horizon_mod_package::Package::read(path) {
         Ok(package) => {
@@ -718,7 +723,9 @@ pub fn classify_staged_file(
         if !entry.is_dir() && parts.len() == 1 && parts[0] == "sunrise-mod.toml" {
             has_sunrise_manifest = true;
         }
-        if !entry.is_dir() && parts.len() == 1 && parts[0] == horizon_mod_package::manifest::MANIFEST
+        if !entry.is_dir()
+            && parts.len() == 1
+            && parts[0] == horizon_mod_package::manifest::MANIFEST
         {
             has_manifest = true;
         } else if !entry.is_dir()
@@ -749,15 +756,14 @@ pub fn classify_staged_file(
     }
     drop(archive);
 
-    if has_legacy_native {
-        return Err(ERR_HNMOD.into());
-    }
     if has_manifest {
         let manifest = read_importable_mod_manifest(path, display_name)?;
         return Ok(StagedFile {
             kind: crate::ImportKind::Mod,
             display_name: display_name.to_owned(),
-            detail: format!("{} {}", manifest.name, manifest.version).trim().to_owned(),
+            detail: format!("{} {}", manifest.name, manifest.version)
+                .trim()
+                .to_owned(),
             replaces: profile_home
                 .join(horizon_mod_package::mod_list::DIR)
                 .join(format!("{}.hmod", manifest.id))
@@ -790,6 +796,9 @@ pub fn classify_staged_file(
             detail: String::new(),
             replaces: false,
         });
+    }
+    if has_legacy_native {
+        return Err(ERR_HNMOD.into());
     }
     if has_nested_manifest {
         return Err(ERR_NESTED_MANIFEST.into());
@@ -833,10 +842,8 @@ mod tests {
     fn scratch() -> PathBuf {
         let mut nonce = [0u8; 8];
         getrandom::fill(&mut nonce).unwrap();
-        let dir = std::env::temp_dir().join(format!(
-            "meridian-files-{:016x}",
-            u64::from_ne_bytes(nonce)
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("meridian-files-{:016x}", u64::from_ne_bytes(nonce)));
         fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -876,12 +883,17 @@ mod tests {
         let exports = root.join("exports");
         fs::create_dir_all(&exports).unwrap();
         let base = SystemTime::now();
-        for (i, name) in ["meridian-world-a-1.zip", "meridian-world-a-2.zip", "meridian-world-a-3.zip"]
-            .iter()
-            .enumerate()
+        for (i, name) in [
+            "meridian-world-a-1.zip",
+            "meridian-world-a-2.zip",
+            "meridian-world-a-3.zip",
+        ]
+        .iter()
+        .enumerate()
         {
             let file = File::create(exports.join(name)).unwrap();
-            file.set_modified(base + std::time::Duration::from_secs(i as u64)).unwrap();
+            file.set_modified(base + std::time::Duration::from_secs(i as u64))
+                .unwrap();
         }
         fs::write(exports.join("meridian-world-a-4.zip.part"), b"half").unwrap();
         fs::write(exports.join("other.txt"), b"mine").unwrap();
@@ -945,10 +957,16 @@ mod tests {
         let root = scratch();
         let name = root.join("pending-open.name");
         fs::write(&name, format!("  {}  ", "é".repeat(300))).unwrap();
-        assert_eq!(read_staged_name(&name, "x").chars().count(), MAX_DISPLAY_NAME);
+        assert_eq!(
+            read_staged_name(&name, "x").chars().count(),
+            MAX_DISPLAY_NAME
+        );
         fs::write(&name, "  ").unwrap();
         assert_eq!(read_staged_name(&name, "incoming.zip"), "incoming.zip");
-        assert_eq!(read_staged_name(&root.join("missing"), "incoming.zip"), "incoming.zip");
+        assert_eq!(
+            read_staged_name(&root.join("missing"), "incoming.zip"),
+            "incoming.zip"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1023,7 +1041,10 @@ mixins = "0123456789abcdef0123456789abcdef01234567"
             &native_hmod,
             &[
                 ("horizon-mod.toml", SAMPLE_NATIVE_MOD.as_bytes()),
-                ("Cargo.toml", b"[package]\nname='native_mod'\nversion='1.0.0'\n"),
+                (
+                    "Cargo.toml",
+                    b"[package]\nname='native_mod'\nversion='1.0.0'\n",
+                ),
                 ("src/lib.rs", b"pub fn init() {}"),
             ],
         );
@@ -1033,7 +1054,9 @@ mixins = "0123456789abcdef0123456789abcdef01234567"
         let world = root.join("world.zip");
         make_zip(&world, &[("MyWorld/level.dat", b"nbt")]);
         assert_eq!(
-            classify_staged_file(&world, "world.zip", &root).unwrap().kind,
+            classify_staged_file(&world, "world.zip", &root)
+                .unwrap()
+                .kind,
             crate::ImportKind::World
         );
 
@@ -1054,7 +1077,9 @@ mixins = "0123456789abcdef0123456789abcdef01234567"
         let layout = root.join("controls.json");
         fs::write(&layout, br#"{"version":8}"#).unwrap();
         assert_eq!(
-            classify_staged_file(&layout, "controls.json", &root).unwrap().kind,
+            classify_staged_file(&layout, "controls.json", &root)
+                .unwrap()
+                .kind,
             crate::ImportKind::TouchLayout
         );
 
@@ -1067,7 +1092,10 @@ mixins = "0123456789abcdef0123456789abcdef01234567"
 
         // Finder's metadata folder is not a world, and an installed mod id is a replacement.
         let finder = root.join("finder.zip");
-        make_zip(&finder, &[("__MACOSX/level.dat", b"x"), ("notes.txt", b"hi")]);
+        make_zip(
+            &finder,
+            &[("__MACOSX/level.dat", b"x"), ("notes.txt", b"hi")],
+        );
         assert!(classify_staged_file(&finder, "finder.zip", &root).is_err());
         assert!(!staged_mod.replaces);
         let replaced = classify_staged_file(&hmod, "Demo.hmod", &profile).unwrap();
@@ -1085,6 +1113,22 @@ mixins = "0123456789abcdef0123456789abcdef01234567"
         make_zip(&unknown, &[("notes.txt", b"hello")]);
         assert!(classify_staged_file(&unknown, "unknown.zip", &root).is_err());
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn world_named_like_legacy_native_folder_is_still_a_world() {
+        let root = scratch();
+        for name in ["rust", "native"] {
+            let archive = root.join(format!("{name}.zip"));
+            make_zip(&archive, &[(&format!("{name}/level.dat"), b"nbt")]);
+            assert_eq!(
+                classify_staged_file(&archive, "world.zip", &root)
+                    .unwrap()
+                    .kind,
+                crate::ImportKind::World
+            );
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1115,7 +1159,10 @@ mixins = "0123456789abcdef0123456789abcdef01234567"
             &native_hmod,
             &[
                 ("horizon-mod.toml", SAMPLE_NATIVE_MOD.as_bytes()),
-                ("Cargo.toml", b"[package]\nname='native_mod'\nversion='1.0.0'\n"),
+                (
+                    "Cargo.toml",
+                    b"[package]\nname='native_mod'\nversion='1.0.0'\n",
+                ),
                 ("src/lib.rs", b"pub fn init() {}"),
             ],
         );
@@ -1148,14 +1195,38 @@ legacy_field = true
         // Sunrise .smod by extension and by sunrise-mod.toml
         let smod = root.join("mod.smod");
         make_zip(&smod, &[("sunrise-mod.toml", b"id = 'x'")]);
-        assert!(import_mod(&smod, &profile, "mod.smod").unwrap_err().contains(".smod"));
-        assert!(classify_staged_file(&smod, "mod.smod", &profile).unwrap_err().contains(".smod"));
-        assert!(import_mod(&smod, &profile, "mod.zip").unwrap_err().contains(".smod"));
-        assert!(classify_staged_file(&smod, "mod.zip", &profile).unwrap_err().contains(".smod"));
+        assert!(
+            import_mod(&smod, &profile, "mod.smod")
+                .unwrap_err()
+                .contains(".smod")
+        );
+        assert!(
+            classify_staged_file(&smod, "mod.smod", &profile)
+                .unwrap_err()
+                .contains(".smod")
+        );
+        assert!(
+            import_mod(&smod, &profile, "mod.zip")
+                .unwrap_err()
+                .contains(".smod")
+        );
+        assert!(
+            classify_staged_file(&smod, "mod.zip", &profile)
+                .unwrap_err()
+                .contains(".smod")
+        );
 
         // Java .jar
-        assert!(import_mod(&smod, &profile, "sodium.jar").unwrap_err().contains(".jar"));
-        assert!(classify_staged_file(&smod, "sodium.jar", &profile).unwrap_err().contains(".jar"));
+        assert!(
+            import_mod(&smod, &profile, "sodium.jar")
+                .unwrap_err()
+                .contains(".jar")
+        );
+        assert!(
+            classify_staged_file(&smod, "sodium.jar", &profile)
+                .unwrap_err()
+                .contains(".jar")
+        );
 
         // Nested horizon-mod.toml
         let nested = root.join("nested.hmod");

@@ -458,7 +458,8 @@ impl Drop for SyncGuard {
         if std::thread::panicking() {
             let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
             if status.0 == self.key {
-                status.1 = AppearanceSync::Failed("Appearance sync stopped. Press Play again.".into());
+                status.1 =
+                    AppearanceSync::Failed("Appearance sync stopped. Press Play again.".into());
             }
         }
     }
@@ -718,8 +719,14 @@ impl Backend for Real {
     fn remove_mod(&mut self, profile: &str, id: &str) -> Result<(), String> {
         self.profiles.remove_mod(profile, id)
     }
-    fn local_mod_imported(&mut self, profile: &str, mod_id: &str) {
-        self.profiles.local_mod_imported(profile, mod_id);
+    fn import_mod_job(
+        &self,
+        profile: String,
+        path: PathBuf,
+        name: String,
+    ) -> Result<Box<dyn FnOnce() -> Result<crate::files::ImportedMod, String> + Send>, String> {
+        let store = self.profiles.clone();
+        Ok(Box::new(move || store.import_mod(&profile, &path, &name)))
     }
 
     fn warm_runtime(&self) {
@@ -1819,7 +1826,10 @@ mod account_tests {
             .select_cape(&root, key, Some("a".into()), None)
             .unwrap();
         backend.start_appearance_sync();
-        assert!(matches!(backend.appearance_sync(), AppearanceSync::Failed(_)));
+        assert!(matches!(
+            backend.appearance_sync(),
+            AppearanceSync::Failed(_)
+        ));
         // Signing out forgets what was queued.
         let saved = root.join("skins").join(key).join("appearance.json");
         assert!(saved.exists());
@@ -1844,7 +1854,10 @@ mod account_tests {
         })
         .join();
         assert!(!running.load(Relaxed));
-        assert!(matches!(status.lock().unwrap().1, AppearanceSync::Failed(_)));
+        assert!(matches!(
+            status.lock().unwrap().1,
+            AppearanceSync::Failed(_)
+        ));
         // The "syncing" cape failure clears for a reload; any other state is left alone.
         assert_eq!(capes.lock().unwrap().1, CapeState::Idle);
         *capes.lock().unwrap() = (3, CapeState::Failed("Offline.".into()));
@@ -1854,7 +1867,10 @@ mod account_tests {
             capes: capes.clone(),
             key: "k".into(),
         });
-        assert_eq!(capes.lock().unwrap().1, CapeState::Failed("Offline.".into()));
+        assert_eq!(
+            capes.lock().unwrap().1,
+            CapeState::Failed("Offline.".into())
+        );
     }
 
     #[test]

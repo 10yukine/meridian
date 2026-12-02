@@ -23,7 +23,11 @@ fn fetch(
     if !url.starts_with("https://") {
         return Err("Setup requires HTTPS downloads.".into());
     }
-    let mut reader = agent.get(url).call().map_err(|e| e.to_string())?.into_reader();
+    let mut reader = agent
+        .get(url)
+        .call()
+        .map_err(|e| e.to_string())?
+        .into_reader();
     let mut data = Vec::new();
     let mut chunk = [0u8; 64 * 1024];
     loop {
@@ -668,31 +672,133 @@ impl Store {
         })
     }
 
-    pub(super) fn local_mod_imported(&self, profile: &str, mod_id: &str) {
-        let mut state = self.state.lock().unwrap();
-        if profile != VANILLA
-            && state.library.entries.iter().any(|entry| {
-                entry.id == profile
-                    && (entry.mods.iter().any(|c| c.shown.info.id == mod_id)
-                        || entry.installed_mods.contains_key(mod_id))
-            })
+    pub(super) fn import_mod(
+        &self,
+        profile: &str,
+        path: &Path,
+        name: &str,
+    ) -> Result<crate::files::ImportedMod, String> {
+        use crate::files::{self, ImportedMod};
+        if fs::metadata(path)
+            .map_err(|e| format!("Could not read mod file: {e}"))?
+            .len()
+            > files::MAX_PACK_BYTES
         {
-            let mut library = state.library.clone();
-            if let Some(entry) = library.entries.iter_mut().find(|e| e.id == profile) {
-                entry.mods.retain(|c| c.shown.info.id != mod_id);
-                entry.installed_mods.remove(mod_id);
-            }
-            let _ = self.save(&mut state, library);
+            return Err("Mod file is larger than 512 MiB.".into());
         }
-        self.scans.lock().unwrap().remove(profile);
-        drop(state);
-        let store = self.clone();
-        let id = profile.to_owned();
-        let _ = std::thread::Builder::new()
-            .name("launcher-profile-size".into())
-            .spawn(move || {
-                store.refresh_usage(&id);
-            });
+        // The incoming file is private to the transfer worker, so this staging path is too.
+        let staged = path.with_extension("validated-part");
+        files::copy_zip_atomically(path, &staged)?;
+        let result = (|| {
+            if fs::metadata(&staged).map_err(|e| e.to_string())?.len() > files::MAX_PACK_BYTES {
+                return Err("Mod file is larger than 512 MiB.".into());
+            }
+            let manifest = files::read_importable_mod_manifest(&staged, name)?;
+            let mut state = self.state.lock().unwrap();
+            if state.installing.as_deref() == Some(profile) {
+                return Err("Wait for this profile to finish installing.".into());
+            }
+            if state
+                .removing
+                .contains(&(profile.to_owned(), manifest.id.clone()))
+            {
+                return Err("Wait for the previous mod removal to finish.".into());
+            }
+            if launch::builtin_mod_ids(&self.root).contains(&manifest.id) {
+                return Err("Built-in mods cannot be replaced by an imported file.".into());
+            }
+            if let Some(error) = &state.loading_error {
+                return Err(error.clone());
+            }
+            let mut library = state.library.clone();
+            if profile != VANILLA {
+                let entry = library
+                    .entries
+                    .iter_mut()
+                    .find(|entry| entry.id == profile)
+                    .ok_or("No such profile.")?;
+                entry
+                    .mods
+                    .retain(|choice| choice.shown.info.id != manifest.id);
+                entry.installed_mods.remove(&manifest.id);
+            }
+            let home = if profile == VANILLA {
+                self.root.clone()
+            } else {
+                child_dir(&child_dir(&self.root, "profiles")?, profile)?
+            };
+            let dir = child_dir(&home, mod_list::DIR)?;
+            let dest = dir.join(format!("{}.hmod", manifest.id));
+            let backup = dir.join(format!("{}.hmod.import-backup", manifest.id));
+            if backup.exists() {
+                return Err(format!(
+                    "An earlier mod import backup needs recovery: {}",
+                    backup.display()
+                ));
+            }
+            let list_path = home.join(mod_list::FILE);
+            let previous_list = match fs::read(&list_path) {
+                Ok(bytes) => Some(bytes),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(format!("Could not read mod settings: {e}")),
+            };
+            let replacing = dest.exists();
+            if replacing {
+                fs::rename(&dest, &backup).map_err(|e| format!("Could not back up mod: {e}"))?;
+            }
+            let commit = (|| -> Result<(), String> {
+                fs::rename(&staged, &dest).map_err(|e| format!("Could not install mod: {e}"))?;
+                if !replacing {
+                    let mut list = ModList::load(&home);
+                    list.disabled.remove(&manifest.id);
+                    list.enabled.insert(manifest.id.clone());
+                    sources::write_file(&list_path, list.serialize().as_bytes())?;
+                }
+                if profile != VANILLA {
+                    self.save(&mut state, library)?;
+                }
+                Ok(())
+            })();
+            if let Err(error) = commit {
+                let rollback = (|| -> Result<(), String> {
+                    if dest.exists() {
+                        fs::remove_file(&dest).map_err(|e| e.to_string())?;
+                    }
+                    if replacing {
+                        fs::rename(&backup, &dest).map_err(|e| e.to_string())?;
+                    }
+                    match previous_list {
+                        Some(bytes) => sources::write_file(&list_path, &bytes)?,
+                        None if list_path.exists() => {
+                            fs::remove_file(&list_path).map_err(|e| e.to_string())?
+                        }
+                        None => {}
+                    }
+                    Ok(())
+                })();
+                return Err(match rollback {
+                    Ok(()) => error,
+                    Err(e) => format!("{error}; could not restore previous mod or settings: {e}"),
+                });
+            }
+            if replacing {
+                let _ = fs::remove_file(&backup);
+            }
+            self.scans.lock().unwrap().remove(profile);
+            Ok(ImportedMod {
+                id: manifest.id.clone(),
+                name: if manifest.name.is_empty() {
+                    manifest.id.clone()
+                } else {
+                    manifest.name.clone()
+                },
+            })
+        })();
+        let _ = fs::remove_file(staged);
+        if result.is_ok() {
+            self.refresh_usage(profile);
+        }
+        result
     }
 
     pub(super) fn search(&self, query: &str) {
@@ -953,7 +1059,9 @@ fn valid_library(library: &Library) -> bool {
         safe_id(&p.id)
             && ids.insert(p.id.as_str())
             && valid_profile_name(&p.name)
-            && p.mods.iter().all(|m| launch::valid_mod_id(&m.shown.info.id))
+            && p.mods
+                .iter()
+                .all(|m| launch::valid_mod_id(&m.shown.info.id))
             && p.installed_mods.keys().all(|id| launch::valid_mod_id(id))
     }) && library
         .selected
@@ -1297,7 +1405,11 @@ capabilities = [\"registries\"]
         assert_eq!(zoom.info.id, "logical_zoom");
         assert_eq!(zoom.info.name, "Logical Zoom");
         assert_eq!(zoom.info.version, "1.2.0");
-        let on = |on: &str| fs::read_to_string(home.join(mod_list::FILE)).unwrap().contains(on);
+        let on = |on: &str| {
+            fs::read_to_string(home.join(mod_list::FILE))
+                .unwrap()
+                .contains(on)
+        };
         store.enable(&id, "logical_zoom", true).unwrap();
         assert!(on("mod.logical_zoom:true") && store.mods(&id)[0].enabled);
         store.enable(&id, "logical_zoom", false).unwrap();
@@ -1318,8 +1430,14 @@ capabilities = [\"registries\"]
             );
             horizon_mod_package::Package::write_files(&manifest, &[]).unwrap()
         };
-        let builtin_file = root.join(launch::BUILTIN_MODS_DIR).join("logical_zoom.hmod");
-        sources::write_file(&builtin_file, &hmod("logical_zoom", "Logical Zoom", "0.1.0")).unwrap();
+        let builtin_file = root
+            .join(launch::BUILTIN_MODS_DIR)
+            .join("logical_zoom.hmod");
+        sources::write_file(
+            &builtin_file,
+            &hmod("logical_zoom", "Logical Zoom", "0.1.0"),
+        )
+        .unwrap();
         let hidden_file = root
             .join(launch::BUILTIN_MODS_DIR)
             .join("meridian_bedrock_hud.hmod");
@@ -1335,7 +1453,11 @@ capabilities = [\"registries\"]
         assert_eq!(vanilla_mods[0].info.id, "logical_zoom");
         assert!(vanilla_mods[0].builtin && !vanilla_mods[0].local && vanilla_mods[0].enabled);
         assert!(ModList::load(&root).enabled.contains("logical_zoom"));
-        assert!(ModList::load(&root).enabled.contains("meridian_bedrock_hud"));
+        assert!(
+            ModList::load(&root)
+                .enabled
+                .contains("meridian_bedrock_hud")
+        );
 
         // Turning a built-in mod OFF writes mod.logical_zoom:false and stays off across re-seeding.
         store.enable(VANILLA, "logical_zoom", false).unwrap();
@@ -1344,7 +1466,11 @@ capabilities = [\"registries\"]
         assert!(store.remove_mod(VANILLA, "logical_zoom").is_err());
 
         // Updating the built-in .hmod refreshes the profile's copy without flipping the OFF switch.
-        sources::write_file(&builtin_file, &hmod("logical_zoom", "Logical Zoom", "0.2.0")).unwrap();
+        sources::write_file(
+            &builtin_file,
+            &hmod("logical_zoom", "Logical Zoom", "0.2.0"),
+        )
+        .unwrap();
         let store = Store::new(root.clone());
         let vanilla_mods = store.mods(VANILLA);
         assert_eq!(vanilla_mods[0].info.version, "0.2.0");
@@ -1402,6 +1528,61 @@ capabilities = [\"registries\"]
     }
 
     #[test]
+    fn local_mod_import_does_not_touch_installing_profile() {
+        let root = scratch();
+        let store = Store::new(root.clone());
+        let id = store.create("Busy", None, &[]).unwrap();
+        let staged = root.join("incoming.hmod");
+        let manifest = "id = \"demo\"\nname = \"Demo\"\nversion = \"1.0.0\"\napi = \"0.2\"\ncapabilities = [\"registries\"]\n";
+        fs::write(
+            &staged,
+            horizon_mod_package::Package::write_files(manifest, &[]).unwrap(),
+        )
+        .unwrap();
+        store.begin(&id).unwrap();
+        assert!(
+            store
+                .import_mod(&id, &staged, "demo.hmod")
+                .unwrap_err()
+                .contains("finish installing")
+        );
+        assert!(
+            !profile_dir(&root, &id)
+                .join(mod_list::DIR)
+                .join("demo.hmod")
+                .exists()
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn local_mod_import_restores_previous_file_when_profile_save_fails() {
+        let root = scratch();
+        let store = Store::new(root.clone());
+        let id = store.create("Save failure", None, &[]).unwrap();
+        let home = profile_dir(&root, &id);
+        let mods = home.join(mod_list::DIR);
+        fs::create_dir_all(&mods).unwrap();
+        let dest = mods.join("demo.hmod");
+        fs::write(&dest, b"old mod").unwrap();
+        let list = home.join(mod_list::FILE);
+        fs::write(&list, b"mod.demo:false\n").unwrap();
+        let staged = root.join("incoming.hmod");
+        let manifest = "id = \"demo\"\nname = \"Demo\"\nversion = \"1.0.0\"\napi = \"0.2\"\ncapabilities = [\"registries\"]\n";
+        fs::write(
+            &staged,
+            horizon_mod_package::Package::write_files(manifest, &[]).unwrap(),
+        )
+        .unwrap();
+        fs::remove_file(root.join("launcher-profiles.json")).unwrap();
+        fs::create_dir(root.join("launcher-profiles.json")).unwrap();
+        assert!(store.import_mod(&id, &staged, "demo.hmod").is_err());
+        assert_eq!(fs::read(&dest).unwrap(), b"old mod");
+        assert_eq!(fs::read(&list).unwrap(), b"mod.demo:false\n");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn local_mod_import_clears_stale_scan_and_conflicting_registry_entry() {
         let root = scratch();
         let catalog = Index::parse(include_str!(
@@ -1410,7 +1591,9 @@ capabilities = [\"registries\"]
         .unwrap();
         let store = Store::new(root.clone());
         store.catalog.lock().unwrap().index = Some(catalog.clone());
-        let id = store.create("Conflicted", None, &["coords_hud".into()]).unwrap();
+        let id = store
+            .create("Conflicted", None, &["coords_hud".into()])
+            .unwrap();
         let home = profile_dir(&root, &id);
         let cache = home.join(".meridian-downloads");
         fs::create_dir_all(&cache).unwrap();
@@ -1440,9 +1623,8 @@ capabilities = [\"registries\"]
             horizon_mod_package::Package::write_files(local_manifest, &[]).unwrap(),
         )
         .unwrap();
-        let imported = crate::files::import_mod(&staged, &home, "local_coords.hmod").unwrap();
+        let imported = store.import_mod(&id, &staged, "local_coords.hmod").unwrap();
         assert_eq!(imported.id, "coords_hud");
-        store.local_mod_imported(&id, &imported.id);
 
         let mods = store.mods(&id);
         assert_eq!(mods.len(), 1);

@@ -5,9 +5,10 @@ use super::{
 };
 use crate::hud::{HudAtlas, HudBatch};
 use crate::launcher_backend::{
-    Account, Backend, Cape, CapeState, ELY_SKINS, GameOptions, Head, ImportKind, Language, LanguageDownload,
-    ModInfo, ModSearch, PickedSkin, Profile, ProfileMod, ProfileState, Progress, SKIN_SLOTS, Setup,
-    SignIn, SkinSlot, SkinUpload, Stage, VANILLA, i18n, profile_id, valid_offline_name,
+    Account, Backend, Cape, CapeState, ELY_SKINS, GameOptions, Head, ImportKind, Language,
+    LanguageDownload, ModInfo, ModSearch, PickedSkin, Profile, ProfileMod, ProfileState, Progress,
+    SKIN_SLOTS, Setup, SignIn, SkinSlot, SkinUpload, Stage, VANILLA, i18n, profile_id,
+    valid_offline_name,
 };
 use crate::ui_theme::Ui;
 use std::collections::BTreeMap;
@@ -1922,10 +1923,18 @@ fn profile_content_selector_stays_aligned_when_switching_profiles() {
     };
     let vanilla = selector(&l);
     assert!(!shown(&l, size).contains(&ButtonId::FocusModSearch));
-    click_button(&mut l, size, ButtonId::SelectProfileContent(ProfileContent::Packs));
+    click_button(
+        &mut l,
+        size,
+        ButtonId::SelectProfileContent(ProfileContent::Packs),
+    );
     assert_eq!(l.profile_content, ProfileContent::Packs);
     assert_eq!(selector(&l), vanilla);
-    click_button(&mut l, size, ButtonId::SelectProfileContent(ProfileContent::Mods));
+    click_button(
+        &mut l,
+        size,
+        ButtonId::SelectProfileContent(ProfileContent::Mods),
+    );
     click_button(&mut l, size, ButtonId::ModManagerPickProfile(1));
     assert_eq!(selector(&l), vanilla);
     assert!(shown(&l, size).contains(&ButtonId::FocusModSearch));
@@ -1979,7 +1988,10 @@ fn a_local_mod_has_its_switch_and_no_remove() {
     click_button(&mut l, size, ButtonId::OpenMods);
     let ids = shown(&l, size);
     assert!(ids.contains(&ButtonId::RemoveProfileMod(0)));
-    assert!(ids.contains(&ButtonId::ToggleProfileMod(0)) && ids.contains(&ButtonId::ToggleProfileMod(1)));
+    assert!(
+        ids.contains(&ButtonId::ToggleProfileMod(0))
+            && ids.contains(&ButtonId::ToggleProfileMod(1))
+    );
     assert!(!ids.contains(&ButtonId::RemoveProfileMod(1)));
     assert_hits_fit_without_overlap(&l, size, "mods-local");
     click_button(&mut l, size, ButtonId::ToggleProfileMod(1));
@@ -2041,7 +2053,10 @@ fn a_builtin_mod_shows_on_modded_profiles_while_vanilla_stays_clean() {
     // Switching to a modded profile shows both the built-in mod (no Remove) and the registry mod (Remove).
     click_button(&mut l, size, ButtonId::ModManagerPickProfile(1));
     let ids = shown(&l, size);
-    assert!(ids.contains(&ButtonId::ToggleProfileMod(0)) && ids.contains(&ButtonId::ToggleProfileMod(1)));
+    assert!(
+        ids.contains(&ButtonId::ToggleProfileMod(0))
+            && ids.contains(&ButtonId::ToggleProfileMod(1))
+    );
     assert!(!ids.contains(&ButtonId::RemoveProfileMod(0)));
     assert!(ids.contains(&ButtonId::RemoveProfileMod(1)));
     assert_hits_fit_without_overlap(&l, size, "mods-pack-builtin");
@@ -3109,7 +3124,11 @@ fn settings_files_tab_imports_and_exports_worlds() {
     }));
     let size = [856, 384];
     click_button(&mut l, size, ButtonId::OpenSettings);
-    click_button(&mut l, size, ButtonId::SelectSettingsTab(SettingsTab::Files));
+    click_button(
+        &mut l,
+        size,
+        ButtonId::SelectSettingsTab(SettingsTab::Files),
+    );
     assert_hits_fit_without_overlap(&l, size, "settings-files-tab");
 
     assert_eq!(
@@ -3207,20 +3226,28 @@ fn short_auth_view_keeps_focus_visible_and_scrolls_to_actions() {
     launcher.ely_field = super::ElyField::Otp;
     with_ui([914, 411], (0.0, 0.0), |ui| {
         let mut hits = Vec::new();
-        launcher.draw_ely_entry(
-            &mut Canvas::Hit(ui), &mut hits, 100.0, 40.0, 500.0, 76.0, 0,
-        );
-        let otp = hits.iter().find(|hit| hit.id == ButtonId::FocusElyOtp).unwrap();
+        launcher.draw_ely_entry(&mut Canvas::Hit(ui), &mut hits, 100.0, 40.0, 500.0, 76.0, 0);
+        let otp = hits
+            .iter()
+            .find(|hit| hit.id == ButtonId::FocusElyOtp)
+            .unwrap();
         assert_eq!(otp.h, 42.0);
-        assert!(hits.iter().all(|hit| hit.y >= 40.0 && hit.y + hit.h <= 116.0));
+        assert!(
+            hits.iter()
+                .all(|hit| hit.y >= 40.0 && hit.y + hit.h <= 116.0)
+        );
         launcher.scroll(0.0, -500.0);
         hits.clear();
-        launcher.draw_ely_entry(
-            &mut Canvas::Hit(ui), &mut hits, 100.0, 40.0, 500.0, 76.0, 0,
-        );
-        let confirm = hits.iter().find(|hit| hit.id == ButtonId::ConfirmEly).unwrap();
+        launcher.draw_ely_entry(&mut Canvas::Hit(ui), &mut hits, 100.0, 40.0, 500.0, 76.0, 0);
+        let confirm = hits
+            .iter()
+            .find(|hit| hit.id == ButtonId::ConfirmEly)
+            .unwrap();
         assert_eq!(confirm.h, 42.0);
-        assert!(hits.iter().all(|hit| hit.y >= 40.0 && hit.y + hit.h <= 116.0));
+        assert!(
+            hits.iter()
+                .all(|hit| hit.y >= 40.0 && hit.y + hit.h <= 116.0)
+        );
     });
 }
 
@@ -3263,7 +3290,9 @@ fn log_search_and_copy_are_ordered_and_field_survives_keyboard_height() {
 #[test]
 fn microsoft_skins_can_equip_and_clear_an_owned_cape() {
     let mut launcher = MobileLauncher::new(Box::new(StubBackend {
-        accounts: vec![Account::Microsoft { name: "Player".into() }],
+        accounts: vec![Account::Microsoft {
+            name: "Player".into(),
+        }],
         active: Some(0),
         capes: vec![Cape {
             id: "migrator".into(),
@@ -3287,11 +3316,18 @@ fn microsoft_skins_can_equip_and_clear_an_owned_cape() {
 #[test]
 fn swiping_the_cape_strip_reveals_capes_without_turning_the_model() {
     let mut l = MobileLauncher::new(Box::new(StubBackend {
-        accounts: vec![Account::Microsoft { name: "Player".into() }],
+        accounts: vec![Account::Microsoft {
+            name: "Player".into(),
+        }],
         active: Some(0),
-        capes: (0..12).map(|n| Cape {
-            id: format!("cape-{n}"), name: format!("Cape {n}"), url: None, active: false,
-        }).collect(),
+        capes: (0..12)
+            .map(|n| Cape {
+                id: format!("cape-{n}"),
+                name: format!("Cape {n}"),
+                url: None,
+                active: false,
+            })
+            .collect(),
         ..StubBackend::default()
     }));
     let size = [914, 411];
@@ -3428,7 +3464,9 @@ fn pixel_font_toggle_switches_theme_and_draws_pixelated_logo_cleanly() {
 #[test]
 fn settings_drag_moves_partial_rows_and_clamps_each_tab() {
     let mut l = MobileLauncher::new(Box::new(StubBackend {
-        accounts: vec![Account::Offline { name: "Steve".into() }],
+        accounts: vec![Account::Offline {
+            name: "Steve".into(),
+        }],
         active: Some(0),
         setup: Setup::Ready,
         ..StubBackend::default()
@@ -3438,12 +3476,21 @@ fn settings_drag_moves_partial_rows_and_clamps_each_tab() {
     for (tab, id) in [
         (SettingsTab::Launcher, ButtonId::ToggleLauncherFont),
         (SettingsTab::Game, ButtonId::ToggleGameOption(1)),
-        (SettingsTab::Files, ButtonId::ImportFile(ImportKind::ResourcePack)),
+        (
+            SettingsTab::Files,
+            ButtonId::ImportFile(ImportKind::ResourcePack),
+        ),
     ] {
         click_button(&mut l, size, ButtonId::SelectSettingsTab(tab));
-        let y = |l: &MobileLauncher| with_ui(size, (0.0, 0.0), |ui| {
-            l.layout(&mut Canvas::Hit(ui)).into_iter().find(|h| h.id == id).unwrap().y
-        });
+        let y = |l: &MobileLauncher| {
+            with_ui(size, (0.0, 0.0), |ui| {
+                l.layout(&mut Canvas::Hit(ui))
+                    .into_iter()
+                    .find(|h| h.id == id)
+                    .unwrap()
+                    .y
+            })
+        };
         let before = y(&l);
         assert!(l.settings_scroll_max.get() > 10.0);
         l.scroll(0.0, -10.0);
@@ -3530,6 +3577,28 @@ fn mod_import_status_busy_and_pending_open_render_without_overlap() {
             assert!(!ui.batch.vertices.is_empty());
         });
     }
+    // A short Home panel still paints the import error itself.
+    let error_color = 0xff_01_91_b0;
+    with_ui([914, 213], (0.0, 0.0), |ui| {
+        l.draw_home(
+            &mut Canvas::Draw(ui),
+            &mut Vec::new(),
+            0.0,
+            0.0,
+            400.0,
+            95.0,
+            &Setup::Ready,
+            &[],
+            0xff_00_aa_00,
+            error_color,
+        );
+        assert!(
+            ui.batch
+                .vertices
+                .iter()
+                .any(|vertex| vertex.color == error_color)
+        );
+    });
 
     // PendingOpenPrompt with ImportKind::Mod targets import_profile(ImportKind::Mod) without overlap.
     click_button(&mut l, size, ButtonId::ToggleProfilePicker);

@@ -695,7 +695,10 @@ impl MobileLauncher {
             let mut capes = self.backend.capes();
             // The remembered account can finish restoring after Skins first opens.
             if capes == CapeState::Idle
-                && matches!(self.backend.sign_in(), SignIn::Done(Account::Microsoft { .. }))
+                && matches!(
+                    self.backend.sign_in(),
+                    SignIn::Done(Account::Microsoft { .. })
+                )
             {
                 self.backend.load_capes();
                 capes = self.backend.capes();
@@ -751,7 +754,6 @@ impl MobileLauncher {
 
     /// Refreshes backend profile state after a local `.hmod` import finishes.
     pub fn local_mod_imported(&mut self, profile: &str, mod_id: &str) {
-        self.backend.local_mod_imported(profile, mod_id);
         self.last_added_mod = Some((profile.to_owned(), mod_id.to_owned()));
     }
 

@@ -485,7 +485,9 @@ pub trait Backend: Send {
         Err("Cape selection is unavailable.".into())
     }
     fn start_appearance_sync(&mut self) {}
-    fn appearance_sync(&self) -> AppearanceSync { AppearanceSync::Idle }
+    fn appearance_sync(&self) -> AppearanceSync {
+        AppearanceSync::Idle
+    }
     /// The account's whole skin (64x64 RGBA, once loaded) and whether its arms are slim.
     fn player_skin(&self, _account: &Account) -> Option<(std::sync::Arc<[u8]>, bool)> {
         None
@@ -631,9 +633,15 @@ pub trait Backend: Send {
     fn remove_mod(&mut self, _profile: &str, _id: &str) -> Result<(), String> {
         Err("Mods are unavailable in this launcher.".into())
     }
-    /// Called after a local `.hmod` is imported into `profile` so cached scans and conflicting
-    /// catalogue entries stay in sync.
-    fn local_mod_imported(&mut self, _profile: &str, _mod_id: &str) {}
+    /// Work to validate and install a local mod, to run on a worker thread.
+    fn import_mod_job(
+        &self,
+        _profile: String,
+        _path: std::path::PathBuf,
+        _name: String,
+    ) -> Result<Box<dyn FnOnce() -> Result<files::ImportedMod, String> + Send>, String> {
+        Err("Mod imports are unavailable in this launcher.".into())
+    }
 
     /// The selected profile's Horizon game feature switches (Settings -> Game).
     fn game_options(&self, _profile: &str) -> GameOptions {
@@ -703,10 +711,10 @@ pub mod files;
 pub mod game_settings;
 pub mod i18n;
 pub mod launch;
-pub mod update;
 mod mojang;
 mod real;
 mod sources;
+pub mod update;
 
 pub use account::NOT_APPROVED;
 pub use i18n::{Language, LanguageDownload};

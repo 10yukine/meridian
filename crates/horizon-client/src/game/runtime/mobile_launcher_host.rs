@@ -117,7 +117,9 @@ struct Host {
         Option<std::thread::JoinHandle<std::result::Result<std::path::PathBuf, String>>>,
     pending_import: Option<PendingImport>,
     pending_open_probe: Option<
-        std::thread::JoinHandle<std::result::Result<(files::StagedFile, std::path::PathBuf), String>>,
+        std::thread::JoinHandle<
+            std::result::Result<(files::StagedFile, std::path::PathBuf), String>,
+        >,
     >,
     staged_open: Option<(files::StagedFile, std::path::PathBuf)>,
     file_transfer: Option<FileTransferJob>,
@@ -143,7 +145,10 @@ pub fn run(root: &std::path::Path) -> Result<bool> {
         &settings.language,
     ));
     let backend = Real::new(root.to_path_buf());
-    eprintln!("Meridian: launcher backend after {} ms", started.elapsed().as_millis());
+    eprintln!(
+        "Meridian: launcher backend after {} ms",
+        started.elapsed().as_millis()
+    );
     let mut screen = MobileLauncher::new(Box::new(backend));
     if launch::closed_unexpectedly(root) {
         screen.note(horizon_client::launcher_backend::i18n::tr(
@@ -161,7 +166,10 @@ pub fn run(root: &std::path::Path) -> Result<bool> {
         panorama: Arc::new(horizon_client::gfx::panorama::Faces::colour([0; 4])),
         splashes: Arc::from(""),
     };
-    eprintln!("Meridian: launcher atlas after {} ms", started.elapsed().as_millis());
+    eprintln!(
+        "Meridian: launcher atlas after {} ms",
+        started.elapsed().as_millis()
+    );
     let mut host = Host {
         root: root.to_path_buf(),
         window: None,
@@ -195,7 +203,12 @@ pub fn run(root: &std::path::Path) -> Result<bool> {
         runtime_warmed: false,
         error: None,
     };
-    super::event_loop::new_event_loop()?.run_app(&mut host)?;
+    let result = super::event_loop::new_event_loop()?.run_app(&mut host);
+    // Do not let a normal launcher exit interrupt an import transaction.
+    if let Some(transfer) = host.file_transfer.take() {
+        let _ = transfer.job.join();
+    }
+    result?;
     host.error.map_or(Ok(host.play), Err)
 }
 
@@ -261,7 +274,12 @@ impl Host {
             for (r, color) in [(4.0, 0xFF08_020F), (2.5, 0xFFFF_FFFF)] {
                 batch.fill_quad(
                     &self.gui.atlas,
-                    [[x - r, y - r], [x + r, y - r], [x + r, y + r], [x - r, y + r]],
+                    [
+                        [x - r, y - r],
+                        [x + r, y - r],
+                        [x + r, y + r],
+                        [x - r, y + r],
+                    ],
                     color,
                 );
             }
@@ -297,6 +315,14 @@ impl Host {
         }
         match self.with_ui(|screen, ui| screen.click(ui)) {
             Some(Action::Play) => {
+                if self.file_transfer.is_some()
+                    || self.pending_import.is_some()
+                    || self.pending_open_probe.is_some()
+                    || self.staged_open.is_some()
+                {
+                    self.screen.note("Finish the file import before playing.");
+                    return;
+                }
                 if let Err(error) = check_game_args(&launch::game_args(&self.root)) {
                     self.screen.game_args_refused(error);
                     return;
@@ -584,8 +610,10 @@ impl Host {
                 if path.to_str().is_some_and(android_runtime::share_file) {
                     Ok(name)
                 } else {
-                    Err(horizon_client::launcher_backend::i18n::tr("Couldn't open the share sheet")
-                        .into())
+                    Err(
+                        horizon_client::launcher_backend::i18n::tr("Couldn't open the share sheet")
+                            .into(),
+                    )
                 }
             }
             Err(error) => Err(error),
@@ -662,6 +690,23 @@ impl Host {
         profile_dir: std::path::PathBuf,
         display_name: String,
     ) {
+        let mod_job = if kind == ImportKind::Mod {
+            match self.screen.backend().import_mod_job(
+                profile_id.clone(),
+                src.clone(),
+                display_name.clone(),
+            ) {
+                Ok(job) => Some(job),
+                Err(error) => {
+                    let _ = std::fs::remove_file(&src);
+                    let _ = std::fs::remove_file(&name_path);
+                    self.screen.file_transfer_finished(Some(Err(error)));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let job = std::thread::Builder::new()
             .name("Meridian file import".into())
             .spawn(move || {
@@ -680,13 +725,13 @@ impl Host {
                             FileTransferOutcome::Message(format!("Imported shader pack: {name}"))
                         })
                     }
-                    ImportKind::Mod => files::import_mod(&src, &profile_dir, &display_name).map(
-                        |imported| FileTransferOutcome::ImportedMod {
+                    ImportKind::Mod => mod_job.expect("mod import job")().map(|imported| {
+                        FileTransferOutcome::ImportedMod {
                             profile_id,
                             mod_id: imported.id,
                             message: format!("Imported mod: {}", imported.name),
-                        },
-                    ),
+                        }
+                    }),
                     ImportKind::TouchLayout => horizon_client_render::touch::pojav::import_file(
                         &src,
                         &profile_dir,
@@ -703,9 +748,8 @@ impl Host {
                 self.file_transfer = Some(FileTransferJob { job });
             }
             Err(error) => {
-                self.screen.file_transfer_finished(Some(Err(format!(
-                    "Could not start import: {error}"
-                ))));
+                self.screen
+                    .file_transfer_finished(Some(Err(format!("Could not start import: {error}"))));
             }
         }
         self.dirty = true;
@@ -860,8 +904,10 @@ impl Host {
                 if android_runtime::share_file(&path_str) {
                     Ok(format!("Exported: {name}"))
                 } else {
-                    Err(horizon_client::launcher_backend::i18n::tr("Couldn't open the share sheet")
-                        .into())
+                    Err(
+                        horizon_client::launcher_backend::i18n::tr("Couldn't open the share sheet")
+                            .into(),
+                    )
                 }
             }
             Err(e) => Err(e),
@@ -964,7 +1010,13 @@ impl Host {
     /// A controller moves the pointer (left stick, D-pad) and its A button taps where it is.
     fn pad_input(&mut self, event_loop: &ActiveEventLoop, seconds: f64) {
         let pad = android_runtime::pad_state();
-        let tilt = |value: f32| if value.abs() < PAD_DEADZONE { 0.0 } else { f64::from(value) };
+        let tilt = |value: f32| {
+            if value.abs() < PAD_DEADZONE {
+                0.0
+            } else {
+                f64::from(value)
+            }
+        };
         let axis = |minus: Button, plus: Button, stick: f32| {
             f64::from(i8::from(pad.held(plus)) - i8::from(pad.held(minus))) + tilt(stick)
         };
@@ -1004,7 +1056,10 @@ impl ApplicationHandler for Host {
             }
             return;
         }
-        eprintln!("Meridian: launcher window after {} ms", self.started.elapsed().as_millis());
+        eprintln!(
+            "Meridian: launcher window after {} ms",
+            self.started.elapsed().as_millis()
+        );
         let made = event_loop
             .create_window(Window::default_attributes().with_title("Meridian"))
             .map_err(Into::into)
@@ -1021,7 +1076,10 @@ impl ApplicationHandler for Host {
                 )?;
                 Ok((window, renderer))
             });
-        eprintln!("Meridian: launcher renderer after {} ms", self.started.elapsed().as_millis());
+        eprintln!(
+            "Meridian: launcher renderer after {} ms",
+            self.started.elapsed().as_millis()
+        );
         match made {
             Ok((window, renderer)) => {
                 // Android's density (420 dpi: 2.625), not the fit of a 1040x700 window (~1.5).
@@ -1129,7 +1187,11 @@ impl ApplicationHandler for Host {
         if matches!(&self.game_files, GameFiles::Writing(job) if job.is_finished()) {
             self.game_files = GameFiles::Done;
         }
-        if self.mod_compile.as_ref().is_some_and(|job| job.is_finished()) {
+        if self
+            .mod_compile
+            .as_ref()
+            .is_some_and(|job| job.is_finished())
+        {
             if let Some(job) = self.mod_compile.take() {
                 let _ = job.join();
             }
