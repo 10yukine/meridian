@@ -310,17 +310,19 @@ pub const DEFAULT_TEXTURE_BUDGET: u64 = if cfg!(target_os = "android") {
 } else {
     256 << 20
 };
-/// The budget in bytes the next resource load keeps to (`set_texture_budget`).
-static TEXTURE_BUDGET: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(DEFAULT_TEXTURE_BUDGET);
+/// The configured MiB for the next resource load (zero means automatic).
+static TEXTURE_BUDGET_MIB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// The block textures' budget from the `textureBudgetMiB` setting (0 for the default), for
 /// resources loaded from now on.
 pub fn set_texture_budget(mib: u32) {
-    let bytes = match mib {
-        0 => DEFAULT_TEXTURE_BUDGET,
-        mib => u64::from(mib) << 20,
-    };
-    TEXTURE_BUDGET.store(bytes, std::sync::atomic::Ordering::Relaxed);
+    TEXTURE_BUDGET_MIB.store(mib, std::sync::atomic::Ordering::Relaxed);
+}
+fn texture_budget(mib: u32) -> u64 {
+    if mib == 0 {
+        DEFAULT_TEXTURE_BUDGET
+    } else {
+        u64::from(mib) << 20
+    }
 }
 /// Whether resource loads read the resource packs' LabPBR maps (`set_labpbr_maps`).
 static LABPBR_MAPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -341,7 +343,9 @@ fn map_bytes(texture_budget: u64) -> u64 {
 }
 /// [`map_bytes`] for the budget the next resource load keeps to.
 fn max_map_bytes() -> u64 {
-    map_bytes(TEXTURE_BUDGET.load(std::sync::atomic::Ordering::Relaxed))
+    map_bytes(texture_budget(
+        TEXTURE_BUDGET_MIB.load(std::sync::atomic::Ordering::Relaxed),
+    ))
 }
 /// Fewer layers than any game has (vanilla's are about 1300): what a map is kept at while
 /// loading assumes at least these many share the array.
@@ -361,6 +365,19 @@ fn side_within(start: u32, layers: u64, bytes: u64) -> u32 {
         size /= 2;
     }
     size
+}
+// ponytail: one shared size may downsample the largest 1% of layers; per-size arrays
+// could retain every source resolution later.
+fn layout_source_side(sides: impl Iterator<Item = u32>, trim_outliers: bool) -> u32 {
+    if !trim_outliers {
+        return sides.max().unwrap_or(SPRITE_SIZE);
+    }
+    let mut sides: Vec<u32> = sides.collect();
+    if sides.is_empty() {
+        return SPRITE_SIZE;
+    }
+    let index = sides.len() - 1 - sides.len() / 100;
+    *sides.select_nth_unstable(index).1
 }
 /// The most texels of a non-square frame's square [`hash_square`] walks.
 const SQUARE_HASHED: u64 = 1 << 24;
@@ -593,10 +610,9 @@ impl Sprites {
             })
         })
     }
-    /// Lay every layer out at one size: the largest texture's (resource packs
-    /// may ship 32x, 64x... textures, like vanilla's stitched atlas), rounded
-    /// up to a power of two and limited to the texture budget (`set_texture_budget`). Smaller
-    /// textures are scaled up by whole pixels, so UVs stay per layer.
+    /// Lay every layer out at one size: the largest texture's, except for rare outliers on
+    /// Android's automatic budget. Round up to a power of two and limit to the texture budget
+    /// (`set_texture_budget`). Smaller textures scale up by whole pixels, so UVs stay per layer.
     #[horizon_mod_api_macros::replaceable]
     pub fn finish(&mut self) {
         self.lay_out(true);
@@ -612,8 +628,13 @@ impl Sprites {
         let layers = self.native.len().max(1) as u64;
         let largest = self.native.iter().map(|n| n.0).max().unwrap_or(SPRITE_SIZE);
         self.minimum_size = self.native.iter().map(|n| n.0).min().unwrap_or(SPRITE_SIZE);
-        let budget = TEXTURE_BUDGET.load(std::sync::atomic::Ordering::Relaxed);
-        let size = side_within(largest, layers, budget);
+        let mib = TEXTURE_BUDGET_MIB.load(std::sync::atomic::Ordering::Relaxed);
+        let budget = texture_budget(mib);
+        let source_side = layout_source_side(
+            self.native.iter().map(|n| n.0),
+            cfg!(target_os = "android") && mib == 0,
+        );
+        let size = side_within(source_side, layers, budget);
         if pixels {
             log::info!(
                 "Horizon: block sprites: {layers} layers at {size} px (largest {largest} px, budget {} MiB)",
@@ -1662,6 +1683,18 @@ mod tests {
                 256 << 20
             }
         );
+    }
+    #[test]
+    fn automatic_android_ignores_only_rare_large_layers() {
+        let vanilla = std::iter::repeat_n(16, 1253)
+            .chain(std::iter::repeat_n(32, 47))
+            .chain([64]);
+        assert_eq!(layout_source_side(vanilla.clone(), true), 32);
+        assert_eq!(layout_source_side(vanilla, false), 64);
+        let pack = std::iter::repeat_n(64, 2135).chain([128]);
+        assert_eq!(layout_source_side(pack, true), 64);
+        assert_eq!(layout_source_side([16, 64].into_iter(), true), 64);
+        assert_eq!(texture_budget(64), 64 << 20);
     }
     #[test]
     fn labpbr_maps_follow_the_texture_budget() {
