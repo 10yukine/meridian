@@ -489,11 +489,53 @@ pub fn export_world(
     Ok(dest)
 }
 
-/// Parses and validates a `.hmod` manifest inside an archive, rejecting native-only mods.
-fn read_importable_mod_manifest(path: &Path) -> Result<horizon_mod_package::Manifest, String> {
+const ERR_HNMOD: &str = "Native mods (.hnmod) aren't supported on Android — they require desktop Rust compilation. Use a WebAssembly or content .hmod instead.";
+const ERR_NATIVE_HMOD: &str = "Native-code mods aren't supported on Android — they require desktop Rust compilation. Only WebAssembly and content .hmod mods run on phones.";
+const ERR_SMOD: &str = "Sunrise mods (.smod) aren't compatible with Meridian. Only Horizon WebAssembly and content .hmod mods work.";
+const ERR_JAR: &str = "Java mods (.jar) aren't supported — Meridian runs Horizon WebAssembly and content .hmod mods.";
+const ERR_NESTED_MANIFEST: &str = "Invalid .hmod layout: horizon-mod.toml must be at the root of the archive, not inside a subfolder.";
+
+/// Identity of a locally imported `.hmod` (for syncing launcher profile state and UI).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportedMod {
+    pub id: String,
+    pub name: String,
+}
+
+fn manifest_declares_native(text: &str) -> bool {
+    text.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed == "[native]"
+            || (trimmed.starts_with("[native]") && trimmed[8..].trim_start().starts_with('#'))
+            || trimmed.starts_with("[native.")
+            || trimmed.starts_with("[[native.")
+    })
+}
+
+/// Parses and validates a `.hmod` package inside an archive, rejecting native-only and unsupported mod formats.
+fn read_importable_mod_manifest(
+    path: &Path,
+    display_name: &str,
+) -> Result<horizon_mod_package::Manifest, String> {
+    let lower = display_name.trim().to_ascii_lowercase();
+    if lower.ends_with(".hnmod") {
+        return Err(ERR_HNMOD.to_owned());
+    }
+    if lower.ends_with(".smod") {
+        return Err(ERR_SMOD.to_owned());
+    }
+    if lower.ends_with(".jar") {
+        return Err(ERR_JAR.to_owned());
+    }
+
     let file = File::open(path).map_err(|e| format!("Could not open mod archive: {e}"))?;
     let mut archive = ZipArchive::new(BufReader::new(file))
         .map_err(|e| format!("Invalid mod archive: {e}"))?;
+    let mut has_legacy_native = false;
+    let mut has_sunrise_manifest = false;
+    let mut has_root_manifest = false;
+    let mut has_nested_manifest = false;
+
     for i in 0..archive.len() {
         let entry = archive
             .by_index(i)
@@ -501,8 +543,39 @@ fn read_importable_mod_manifest(path: &Path) -> Result<horizon_mod_package::Mani
         let name = entry
             .name()
             .map_err(|e| format!("Invalid ZIP entry name: {e}"))?;
-        validate_zip_path(&name)?;
+        let parts = validate_zip_path(&name)?;
+        if horizon_mod_package::manifest::legacy_path(&name) {
+            has_legacy_native = true;
+        }
+        if !entry.is_dir() && parts.len() == 1 && parts[0] == "sunrise-mod.toml" {
+            has_sunrise_manifest = true;
+        }
+        if !entry.is_dir() && parts.len() == 1 && parts[0] == horizon_mod_package::manifest::MANIFEST
+        {
+            has_root_manifest = true;
+        } else if !entry.is_dir()
+            && parts.len() > 1
+            && parts.first().map(String::as_str) != Some("__MACOSX")
+            && parts.last().map(String::as_str) == Some(horizon_mod_package::manifest::MANIFEST)
+        {
+            has_nested_manifest = true;
+        }
     }
+    drop(archive);
+
+    if has_legacy_native {
+        return Err(ERR_HNMOD.to_owned());
+    }
+    if has_sunrise_manifest && !has_root_manifest {
+        return Err(ERR_SMOD.to_owned());
+    }
+    if !has_root_manifest {
+        if has_nested_manifest {
+            return Err(ERR_NESTED_MANIFEST.to_owned());
+        }
+        return Err("Archive is missing horizon-mod.toml.".to_owned());
+    }
+
     let bytes = horizon_mod_package::Package::entry(
         path,
         horizon_mod_package::manifest::MANIFEST,
@@ -512,28 +585,41 @@ fn read_importable_mod_manifest(path: &Path) -> Result<horizon_mod_package::Mani
     .ok_or_else(|| "Archive is missing horizon-mod.toml.".to_owned())?;
     let text = String::from_utf8(bytes)
         .map_err(|_| "horizon-mod.toml is not valid UTF-8.".to_owned())?;
-    let manifest = horizon_mod_package::Manifest::parse(&text)
-        .map_err(|e| format!("Invalid horizon-mod.toml: {e}"))?;
-    if !crate::launch::valid_mod_id(&manifest.id) {
-        return Err(format!("Unsupported mod id {:?} in horizon-mod.toml.", manifest.id));
+
+    match horizon_mod_package::Package::read(path) {
+        Ok(package) => {
+            if package.is_native() {
+                return Err(ERR_NATIVE_HMOD.to_owned());
+            }
+            if !crate::launch::valid_mod_id(&package.manifest.id) {
+                return Err(format!(
+                    "Unsupported mod id {:?} in horizon-mod.toml.",
+                    package.manifest.id
+                ));
+            }
+            Ok(package.manifest)
+        }
+        Err(err) => {
+            if manifest_declares_native(&text) {
+                return Err(ERR_NATIVE_HMOD.to_owned());
+            }
+            Err(format!("Invalid mod package: {err}"))
+        }
     }
-    if manifest.native.is_some() {
-        return Err(
-            "Native-code mods cannot be imported directly on Android (they require a custom build with the game)."
-                .to_owned(),
-        );
-    }
-    Ok(manifest)
 }
 
 /// Validates a staged `.hmod` archive and installs it into `<profile_home>/horizon-mods/<id>.hmod`,
 /// enabling it in `horizon-mods.txt`.
-pub fn import_mod(hmod_path: &Path, profile_home: &Path) -> Result<String, String> {
+pub fn import_mod(
+    hmod_path: &Path,
+    profile_home: &Path,
+    display_name: &str,
+) -> Result<ImportedMod, String> {
     let meta = fs::metadata(hmod_path).map_err(|e| format!("Could not read mod file: {e}"))?;
     if meta.len() > MAX_PACK_BYTES {
         return Err("Mod file is larger than 512 MiB.".into());
     }
-    let manifest = read_importable_mod_manifest(hmod_path)?;
+    let manifest = read_importable_mod_manifest(hmod_path, display_name)?;
     let dir = profile_home.join(horizon_mod_package::mod_list::DIR);
     fs::create_dir_all(&dir).map_err(|e| format!("Could not create horizon-mods folder: {e}"))?;
     let dest = dir.join(format!("{}.hmod", manifest.id));
@@ -546,10 +632,14 @@ pub fn import_mod(hmod_path: &Path, profile_home: &Path) -> Result<String, Strin
         list.enabled.insert(manifest.id.clone());
         list.save(profile_home);
     }
-    Ok(if manifest.name.is_empty() {
-        manifest.id
+    let name = if manifest.name.is_empty() {
+        manifest.id.clone()
     } else {
         manifest.name
+    };
+    Ok(ImportedMod {
+        id: manifest.id,
+        name,
     })
 }
 
@@ -571,6 +661,15 @@ pub fn classify_staged_file(
             "Bedrock Edition packs (.mcpack/.mcworld/.mcaddon) are not compatible with Java Edition."
                 .into(),
         );
+    }
+    if lower.ends_with(".hnmod") {
+        return Err(ERR_HNMOD.into());
+    }
+    if lower.ends_with(".smod") {
+        return Err(ERR_SMOD.into());
+    }
+    if lower.ends_with(".jar") {
+        return Err(ERR_JAR.into());
     }
     if lower.ends_with(".json") {
         if meta.len() > MAX_TOUCH_LAYOUT_BYTES {
@@ -595,6 +694,9 @@ pub fn classify_staged_file(
         .map_err(|e| format!("Unsupported file (not a valid ZIP/archive): {e}"))?;
 
     let mut has_manifest = false;
+    let mut has_nested_manifest = false;
+    let mut has_legacy_native = false;
+    let mut has_sunrise_manifest = false;
     let mut has_world = false;
     let mut has_shader = false;
     let mut has_resource_pack = false;
@@ -610,9 +712,21 @@ pub fn classify_staged_file(
         if parts.is_empty() {
             continue;
         }
+        if horizon_mod_package::manifest::legacy_path(&name) {
+            has_legacy_native = true;
+        }
+        if !entry.is_dir() && parts.len() == 1 && parts[0] == "sunrise-mod.toml" {
+            has_sunrise_manifest = true;
+        }
         if !entry.is_dir() && parts.len() == 1 && parts[0] == horizon_mod_package::manifest::MANIFEST
         {
             has_manifest = true;
+        } else if !entry.is_dir()
+            && parts.len() > 1
+            && parts.first().map(String::as_str) != Some("__MACOSX")
+            && parts.last().map(String::as_str) == Some(horizon_mod_package::manifest::MANIFEST)
+        {
+            has_nested_manifest = true;
         }
         // `__MACOSX/level.dat` is Finder's metadata, which `import_world` ignores too.
         if !entry.is_dir()
@@ -635,8 +749,11 @@ pub fn classify_staged_file(
     }
     drop(archive);
 
+    if has_legacy_native {
+        return Err(ERR_HNMOD.into());
+    }
     if has_manifest {
-        let manifest = read_importable_mod_manifest(path)?;
+        let manifest = read_importable_mod_manifest(path, display_name)?;
         return Ok(StagedFile {
             kind: crate::ImportKind::Mod,
             display_name: display_name.to_owned(),
@@ -646,6 +763,9 @@ pub fn classify_staged_file(
                 .join(format!("{}.hmod", manifest.id))
                 .exists(),
         });
+    }
+    if has_sunrise_manifest {
+        return Err(ERR_SMOD.into());
     }
     if has_world {
         return Ok(StagedFile {
@@ -670,6 +790,9 @@ pub fn classify_staged_file(
             detail: String::new(),
             replaces: false,
         });
+    }
+    if has_nested_manifest {
+        return Err(ERR_NESTED_MANIFEST.into());
     }
     Err(
         "Unsupported archive: expected a Horizon mod (.hmod), world, resource pack, shader pack, or touch layout."
@@ -888,15 +1011,24 @@ mixins = "0123456789abcdef0123456789abcdef01234567"
         assert_eq!(staged_mod.detail, "Demo Mod 1.2.3");
 
         let profile = root.join("profile");
-        let imported = import_mod(&hmod, &profile).unwrap();
-        assert_eq!(imported, "Demo Mod");
+        let imported = import_mod(&hmod, &profile, "Demo.hmod").unwrap();
+        assert_eq!(imported.id, "demo_mod");
+        assert_eq!(imported.name, "Demo Mod");
         assert!(profile.join("horizon-mods/demo_mod.hmod").is_file());
         let list = horizon_mod_package::mod_list::ModList::load(&profile);
         assert!(list.enabled.contains("demo_mod"));
 
         let native_hmod = root.join("native.hmod");
-        make_zip(&native_hmod, &[("horizon-mod.toml", SAMPLE_NATIVE_MOD.as_bytes())]);
-        assert!(classify_staged_file(&native_hmod, "Native.hmod", &root).is_err());
+        make_zip(
+            &native_hmod,
+            &[
+                ("horizon-mod.toml", SAMPLE_NATIVE_MOD.as_bytes()),
+                ("Cargo.toml", b"[package]\nname='native_mod'\nversion='1.0.0'\n"),
+                ("src/lib.rs", b"pub fn init() {}"),
+            ],
+        );
+        let native_err = classify_staged_file(&native_hmod, "Native.hmod", &root).unwrap_err();
+        assert!(native_err.contains("Native-code mods"), "{native_err}");
 
         let world = root.join("world.zip");
         make_zip(&world, &[("MyWorld/level.dat", b"nbt")]);
@@ -945,13 +1077,127 @@ mixins = "0123456789abcdef0123456789abcdef01234567"
         let mut list = horizon_mod_package::mod_list::ModList::load(&profile);
         list.enabled.remove("demo_mod");
         list.save(&profile);
-        import_mod(&hmod, &profile).unwrap();
+        import_mod(&hmod, &profile, "Demo.hmod").unwrap();
         let list = horizon_mod_package::mod_list::ModList::load(&profile);
         assert!(!list.enabled.contains("demo_mod"));
 
         let unknown = root.join("unknown.zip");
         make_zip(&unknown, &[("notes.txt", b"hello")]);
         assert!(classify_staged_file(&unknown, "unknown.zip", &root).is_err());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rejects_hnmod_native_smod_jar_nested_and_broken_wasm_with_clear_errors() {
+        let root = scratch();
+        let profile = root.join("profile");
+
+        // .hnmod by extension and by legacy archive entries
+        let any_zip = root.join("legacy.bin");
+        make_zip(&any_zip, &[("horizon-native.json", b"{}")]);
+        for name in ["zoom-2.0.0.hnmod", "Zoom.HNMOD"] {
+            let e1 = import_mod(&any_zip, &profile, name).unwrap_err();
+            assert!(e1.contains(".hnmod"), "{e1}");
+            let e2 = classify_staged_file(&any_zip, name, &profile).unwrap_err();
+            assert!(e2.contains(".hnmod"), "{e2}");
+        }
+        let legacy_named_hmod = root.join("legacy_hmod.bin");
+        make_zip(&legacy_named_hmod, &[("rust/src/lib.rs", b"fn x() {}")]);
+        let e = import_mod(&legacy_named_hmod, &profile, "legacy.hmod").unwrap_err();
+        assert!(e.contains(".hnmod"), "{e}");
+        let e = classify_staged_file(&legacy_named_hmod, "legacy.hmod", &profile).unwrap_err();
+        assert!(e.contains(".hnmod"), "{e}");
+
+        // Valid [native] .hmod and older/unknown-field [native] .hmod
+        let native_hmod = root.join("native.hmod");
+        make_zip(
+            &native_hmod,
+            &[
+                ("horizon-mod.toml", SAMPLE_NATIVE_MOD.as_bytes()),
+                ("Cargo.toml", b"[package]\nname='native_mod'\nversion='1.0.0'\n"),
+                ("src/lib.rs", b"pub fn init() {}"),
+            ],
+        );
+        let e = import_mod(&native_hmod, &profile, "native.hmod").unwrap_err();
+        assert!(e.contains("Native-code mods"), "{e}");
+
+        let old_native = root.join("old_native.hmod");
+        make_zip(
+            &old_native,
+            &[(
+                "horizon-mod.toml",
+                br#"
+id = "old_native"
+name = "Old Native"
+version = "1.0.0"
+api = "0.2"
+capabilities = ["registries"]
+
+[native] # comment
+game = "26.1"
+legacy_field = true
+"#,
+            )],
+        );
+        let e = import_mod(&old_native, &profile, "old_native.hmod").unwrap_err();
+        assert!(e.contains("Native-code mods"), "{e}");
+        let e = classify_staged_file(&old_native, "old_native.hmod", &profile).unwrap_err();
+        assert!(e.contains("Native-code mods"), "{e}");
+
+        // Sunrise .smod by extension and by sunrise-mod.toml
+        let smod = root.join("mod.smod");
+        make_zip(&smod, &[("sunrise-mod.toml", b"id = 'x'")]);
+        assert!(import_mod(&smod, &profile, "mod.smod").unwrap_err().contains(".smod"));
+        assert!(classify_staged_file(&smod, "mod.smod", &profile).unwrap_err().contains(".smod"));
+        assert!(import_mod(&smod, &profile, "mod.zip").unwrap_err().contains(".smod"));
+        assert!(classify_staged_file(&smod, "mod.zip", &profile).unwrap_err().contains(".smod"));
+
+        // Java .jar
+        assert!(import_mod(&smod, &profile, "sodium.jar").unwrap_err().contains(".jar"));
+        assert!(classify_staged_file(&smod, "sodium.jar", &profile).unwrap_err().contains(".jar"));
+
+        // Nested horizon-mod.toml
+        let nested = root.join("nested.hmod");
+        make_zip(
+            &nested,
+            &[("my_mod/horizon-mod.toml", SAMPLE_WASM_MOD.as_bytes())],
+        );
+        assert!(
+            import_mod(&nested, &profile, "nested.hmod")
+                .unwrap_err()
+                .contains("root of the archive")
+        );
+        assert!(
+            classify_staged_file(&nested, "nested.hmod", &profile)
+                .unwrap_err()
+                .contains("root of the archive")
+        );
+
+        // Broken [wasm] .hmod (missing mod.wasm)
+        let broken_wasm = root.join("broken_wasm.hmod");
+        let sha = "0".repeat(128);
+        let manifest = format!(
+            "id = \"broken_wasm\"\nname = \"Broken\"\nversion = \"1.0.0\"\napi = \"0.2\"\ncapabilities = [\"registries\"]\n[wasm]\nsha512 = \"{sha}\"\ntoolchain = \"1.99.1 abc\"\n"
+        );
+        make_zip(&broken_wasm, &[("horizon-mod.toml", manifest.as_bytes())]);
+        let e = import_mod(&broken_wasm, &profile, "broken.hmod").unwrap_err();
+        assert!(e.contains("Invalid mod package"), "{e}");
+        let e = classify_staged_file(&broken_wasm, "broken.hmod", &profile).unwrap_err();
+        assert!(e.contains("Invalid mod package"), "{e}");
+
+        // Valid content .hmod still imports cleanly
+        let content_hmod = root.join("content.hmod");
+        make_zip(
+            &content_hmod,
+            &[
+                ("horizon-mod.toml", SAMPLE_WASM_MOD.as_bytes()),
+                ("assets/demo_mod/lang/en_us.json", b"{}"),
+            ],
+        );
+        let ok = import_mod(&content_hmod, &profile, "content.hmod").unwrap();
+        assert_eq!(ok.id, "demo_mod");
+        assert_eq!(ok.name, "Demo Mod");
 
         fs::remove_dir_all(root).unwrap();
     }

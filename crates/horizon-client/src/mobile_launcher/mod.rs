@@ -749,6 +749,12 @@ impl MobileLauncher {
         }
     }
 
+    /// Refreshes backend profile state after a local `.hmod` import finishes.
+    pub fn local_mod_imported(&mut self, profile: &str, mod_id: &str) {
+        self.backend.local_mod_imported(profile, mod_id);
+        self.last_added_mod = Some((profile.to_owned(), mod_id.to_owned()));
+    }
+
     /// Presents a confirmation dialog for an incoming file opened via Android `VIEW`/`SEND`.
     pub fn set_pending_open(&mut self, prompt: PendingOpenPrompt) {
         self.pending_open = Some(prompt);
@@ -1714,6 +1720,9 @@ impl MobileLauncher {
             }
             ButtonId::OpenNewProfile => {
                 self.profile_popup_open = false;
+                if !self.file_busy {
+                    self.file_status = None;
+                }
                 let profiles = self.backend.profiles();
                 // "Profile 1", "Profile 2"...: the first name no profile has (its folder is made
                 // unique by `profile_id`).
@@ -1740,6 +1749,9 @@ impl MobileLauncher {
                     self.mods_list_page = 0;
                     self.mod_registry_page = 0;
                     self.mods_error = None;
+                    if !self.file_busy {
+                        self.file_status = None;
+                    }
                 }
             }
             ButtonId::SelectProfileContent(content) => {
@@ -1748,8 +1760,14 @@ impl MobileLauncher {
                 self.mod_registry_page = 0;
                 self.mod_search_focused = false;
                 self.mods_error = None;
+                if !self.file_busy {
+                    self.file_status = None;
+                }
             }
             ButtonId::ToggleProfileMod(idx) => {
+                if !self.file_busy {
+                    self.file_status = None;
+                }
                 let profiles = self.backend.profiles();
                 let pid = self.effective_mods_profile_id(&profiles);
                 if let Some(pm) = self.backend.mods(&pid).get(idx)
@@ -1771,6 +1789,9 @@ impl MobileLauncher {
             }
             ButtonId::CloseModDetails => {}
             ButtonId::RemoveProfileMod(idx) => {
+                if !self.file_busy {
+                    self.file_status = None;
+                }
                 let profiles = self.backend.profiles();
                 let pid = self.effective_mods_profile_id(&profiles);
                 if let Some(pm) = self.backend.mods(&pid).get(idx)
@@ -1791,6 +1812,9 @@ impl MobileLauncher {
                 self.backend.search_mods(self.mod_search_query.trim());
             }
             ButtonId::AddRegistryMod(idx) => {
+                if !self.file_busy {
+                    self.file_status = None;
+                }
                 let profiles = self.backend.profiles();
                 let pid = self.effective_mods_profile_id(&profiles);
                 if let ModSearch::Done(mods) = self.backend.mod_search()
@@ -1994,6 +2018,7 @@ impl MobileLauncher {
                 if !self.file_busy {
                     self.file_busy = true;
                     self.file_status = None;
+                    self.mods_error = None;
                     return Some(Action::ImportFile(kind));
                 }
             }
@@ -2426,10 +2451,10 @@ impl MobileLauncher {
                 );
             } else if let Some(ref open) = self.pending_open {
                 *self.last_dialog.borrow_mut() = Some(ClosedDialog::PendingOpen(open.clone()));
-                let selected_id = self.backend.selected_profile();
+                let target_id = self.import_profile(open.kind);
                 let profile_name = profiles
                     .iter()
-                    .find(|p| p.id == selected_id)
+                    .find(|p| p.id == target_id)
                     .or_else(|| profiles.first())
                     .map_or("Default", |p| p.name.as_str());
                 self.draw_pending_open_confirm(
@@ -2605,10 +2630,10 @@ impl MobileLauncher {
                         col_danger,
                     ),
                     ClosedDialog::PendingOpen(ref open) => {
-                        let selected_id = self.backend.selected_profile();
+                        let target_id = self.import_profile(open.kind);
                         let profile_name = profiles
                             .iter()
-                            .find(|p| p.id == selected_id)
+                            .find(|p| p.id == target_id)
                             .or_else(|| profiles.first())
                             .map_or("Default", |p| p.name.as_str());
                         self.draw_pending_open_confirm(

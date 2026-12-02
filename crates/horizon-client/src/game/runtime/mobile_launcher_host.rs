@@ -57,20 +57,25 @@ enum GameFiles {
     Done,
 }
 
-enum FileTransferKind {
-    Import,
-    Export,
+enum FileTransferOutcome {
+    Message(String),
+    ImportedMod {
+        profile_id: String,
+        mod_id: String,
+        message: String,
+    },
+    ExportedWorld(String),
 }
 
 struct PendingImport {
     kind: ImportKind,
     dest: &'static str,
+    profile_id: String,
     profile_dir: std::path::PathBuf,
 }
 
 struct FileTransferJob {
-    kind: FileTransferKind,
-    job: std::thread::JoinHandle<std::result::Result<String, String>>,
+    job: std::thread::JoinHandle<std::result::Result<FileTransferOutcome, String>>,
 }
 
 struct Host {
@@ -594,7 +599,7 @@ impl Host {
         if self.pending_import.is_some() || self.file_transfer.is_some() {
             return;
         }
-        for suffix in ["", ".part", ".name", ".cancelled"] {
+        for suffix in ["", ".part", ".name", ".cancelled", ".error", ".error.part"] {
             let _ = std::fs::remove_file(self.root.join(format!("{DEST}{suffix}")));
         }
         let (mime, max_bytes) = match kind {
@@ -605,10 +610,12 @@ impl Host {
             ImportKind::TouchLayout => ("*/*", files::MAX_TOUCH_LAYOUT_BYTES),
         };
         if android_runtime::pick_import(mime, DEST, max_bytes) {
-            let profile_dir = profile_dir(&self.root, &self.screen.import_profile(kind));
+            let profile_id = self.screen.import_profile(kind);
+            let profile_dir = profile_dir(&self.root, &profile_id);
             self.pending_import = Some(PendingImport {
                 kind,
                 dest: DEST,
+                profile_id,
                 profile_dir,
             });
         } else {
@@ -628,14 +635,11 @@ impl Host {
             .name("Meridian world export".into())
             .spawn(move || {
                 files::export_world(&root, &profile_home, &world)
-                    .map(|p| p.to_string_lossy().into_owned())
+                    .map(|p| FileTransferOutcome::ExportedWorld(p.to_string_lossy().into_owned()))
             });
         match job {
             Ok(job) => {
-                self.file_transfer = Some(FileTransferJob {
-                    kind: FileTransferKind::Export,
-                    job,
-                });
+                self.file_transfer = Some(FileTransferJob { job });
             }
             Err(error) => {
                 self.screen
@@ -654,6 +658,7 @@ impl Host {
         kind: ImportKind,
         src: std::path::PathBuf,
         name_path: std::path::PathBuf,
+        profile_id: String,
         profile_dir: std::path::PathBuf,
         display_name: String,
     ) {
@@ -662,22 +667,32 @@ impl Host {
             .spawn(move || {
                 let res = match kind {
                     ImportKind::World => files::import_world(&src, &profile_dir, &display_name)
-                        .map(|folder| format!("Imported world: {folder}")),
+                        .map(|folder| {
+                            FileTransferOutcome::Message(format!("Imported world: {folder}"))
+                        }),
                     ImportKind::ResourcePack => {
-                        files::import_resource_pack(&src, &profile_dir, &display_name)
-                            .map(|name| format!("Imported resource pack: {name}"))
+                        files::import_resource_pack(&src, &profile_dir, &display_name).map(|name| {
+                            FileTransferOutcome::Message(format!("Imported resource pack: {name}"))
+                        })
                     }
                     ImportKind::ShaderPack => {
-                        files::import_shader_pack(&src, &profile_dir, &display_name)
-                            .map(|name| format!("Imported shader pack: {name}"))
+                        files::import_shader_pack(&src, &profile_dir, &display_name).map(|name| {
+                            FileTransferOutcome::Message(format!("Imported shader pack: {name}"))
+                        })
                     }
-                    ImportKind::Mod => files::import_mod(&src, &profile_dir)
-                        .map(|name| format!("Imported mod: {name}")),
+                    ImportKind::Mod => files::import_mod(&src, &profile_dir, &display_name).map(
+                        |imported| FileTransferOutcome::ImportedMod {
+                            profile_id,
+                            mod_id: imported.id,
+                            message: format!("Imported mod: {}", imported.name),
+                        },
+                    ),
                     ImportKind::TouchLayout => horizon_client_render::touch::pojav::import_file(
                         &src,
                         &profile_dir,
                         &display_name,
-                    ),
+                    )
+                    .map(FileTransferOutcome::Message),
                 };
                 let _ = std::fs::remove_file(&src);
                 let _ = std::fs::remove_file(&name_path);
@@ -685,10 +700,7 @@ impl Host {
             });
         match job {
             Ok(job) => {
-                self.file_transfer = Some(FileTransferJob {
-                    kind: FileTransferKind::Import,
-                    job,
-                });
+                self.file_transfer = Some(FileTransferJob { job });
             }
             Err(error) => {
                 self.screen.file_transfer_finished(Some(Err(format!(
@@ -704,12 +716,14 @@ impl Host {
             self.screen.file_transfer_finished(None);
             return;
         };
-        let profile_dir = profile_dir(&self.root, &self.screen.backend().selected_profile());
+        let profile_id = self.screen.import_profile(staged.kind);
+        let profile_dir = profile_dir(&self.root, &profile_id);
         let name_path = self.root.join("pending-open.name");
         self.spawn_import_job(
             staged.kind,
             bin_path,
             name_path,
+            profile_id,
             profile_dir,
             staged.display_name,
         );
@@ -731,6 +745,19 @@ impl Host {
                 self.dirty = true;
                 return;
             }
+            let err_file = self.root.join(format!("{}.error", pending.dest));
+            if err_file.is_file() {
+                let msg = std::fs::read_to_string(&err_file)
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "Could not read the selected file.".to_owned());
+                let _ = std::fs::remove_file(&err_file);
+                self.pending_import = None;
+                self.screen.file_transfer_finished(Some(Err(msg)));
+                self.dirty = true;
+                return;
+            }
             let picked = self.root.join(pending.dest);
             if picked.is_file() {
                 let pending = self.pending_import.take().unwrap();
@@ -740,6 +767,7 @@ impl Host {
                     pending.kind,
                     picked,
                     name_path,
+                    pending.profile_id,
                     pending.profile_dir,
                     display_name,
                 );
@@ -780,7 +808,7 @@ impl Host {
             if bin.is_file() {
                 let name_path = self.root.join("pending-open.name");
                 let profile_home =
-                    profile_dir(&self.root, &self.screen.backend().selected_profile());
+                    profile_dir(&self.root, &self.screen.import_profile(ImportKind::Mod));
                 match std::thread::Builder::new()
                     .name("Meridian stage probe".into())
                     .spawn(move || {
@@ -813,9 +841,18 @@ impl Host {
             .job
             .join()
             .unwrap_or_else(|_| Err("File transfer stopped unexpectedly.".into()));
-        let outcome = match (ft.kind, res) {
-            (FileTransferKind::Import, res) => res,
-            (FileTransferKind::Export, Ok(path_str)) => {
+        let outcome = match res {
+            Ok(FileTransferOutcome::Message(msg)) => Ok(msg),
+            Ok(FileTransferOutcome::ImportedMod {
+                profile_id,
+                mod_id,
+                message,
+            }) => {
+                self.screen.local_mod_imported(&profile_id, &mod_id);
+                self.mod_warmed_profile = None;
+                Ok(message)
+            }
+            Ok(FileTransferOutcome::ExportedWorld(path_str)) => {
                 let name = std::path::Path::new(&path_str)
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -827,7 +864,7 @@ impl Host {
                         .into())
                 }
             }
-            (FileTransferKind::Export, Err(e)) => Err(e),
+            Err(e) => Err(e),
         };
         self.screen.file_transfer_finished(Some(outcome));
         self.dirty = true;

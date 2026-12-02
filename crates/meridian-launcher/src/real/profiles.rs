@@ -668,6 +668,33 @@ impl Store {
         })
     }
 
+    pub(super) fn local_mod_imported(&self, profile: &str, mod_id: &str) {
+        let mut state = self.state.lock().unwrap();
+        if profile != VANILLA
+            && state.library.entries.iter().any(|entry| {
+                entry.id == profile
+                    && (entry.mods.iter().any(|c| c.shown.info.id == mod_id)
+                        || entry.installed_mods.contains_key(mod_id))
+            })
+        {
+            let mut library = state.library.clone();
+            if let Some(entry) = library.entries.iter_mut().find(|e| e.id == profile) {
+                entry.mods.retain(|c| c.shown.info.id != mod_id);
+                entry.installed_mods.remove(mod_id);
+            }
+            let _ = self.save(&mut state, library);
+        }
+        self.scans.lock().unwrap().remove(profile);
+        drop(state);
+        let store = self.clone();
+        let id = profile.to_owned();
+        let _ = std::thread::Builder::new()
+            .name("launcher-profile-size".into())
+            .spawn(move || {
+                store.refresh_usage(&id);
+            });
+    }
+
     pub(super) fn search(&self, query: &str) {
         let mut state = self.catalog.lock().unwrap();
         let query = query.trim().to_lowercase();
@@ -1372,5 +1399,56 @@ capabilities = [\"registries\"]
         assert!(resolve(&catalog, &requirement, Kind::Mod).is_ok());
         requirement.sha256 = "b".repeat(64);
         assert!(resolve(&catalog, &requirement, Kind::Mod).is_err());
+    }
+
+    #[test]
+    fn local_mod_import_clears_stale_scan_and_conflicting_registry_entry() {
+        let root = scratch();
+        let catalog = Index::parse(include_str!(
+            "../../../horizon-mod-package/tests/index/index-v1.json"
+        ))
+        .unwrap();
+        let store = Store::new(root.clone());
+        store.catalog.lock().unwrap().index = Some(catalog.clone());
+        let id = store.create("Conflicted", None, &["coords_hud".into()]).unwrap();
+        let home = profile_dir(&root, &id);
+        let cache = home.join(".meridian-downloads");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(
+            cache.join("coords_hud-0.1.0.hmod"),
+            include_bytes!("../../../horizon-mod-package/tests/index/coords_hud-0.1.0.hmod"),
+        )
+        .unwrap();
+        let entry = store.begin(&id).unwrap().unwrap();
+        let setup = Mutex::new(Setup::Needed);
+        let res = store.install(entry, &setup, &AtomicBool::new(false), |_, _| Ok(catalog));
+        assert!(res.is_ok(), "{res:?}");
+        store.finish(&id, &res, true);
+
+        // Prime the scan cache first, then replace with a locally imported version of coords_hud.
+        assert_eq!(store.mods(&id).len(), 1);
+        assert!(!store.mods(&id)[0].local);
+        let staged = root.join("local_coords.hmod");
+        let local_manifest = "id = \"coords_hud\"
+name = \"Coordinates HUD Local\"
+version = \"9.9.9\"
+api = \"0.2\"
+capabilities = [\"registries\"]
+";
+        fs::write(
+            &staged,
+            horizon_mod_package::Package::write_files(local_manifest, &[]).unwrap(),
+        )
+        .unwrap();
+        let imported = crate::files::import_mod(&staged, &home, "local_coords.hmod").unwrap();
+        assert_eq!(imported.id, "coords_hud");
+        store.local_mod_imported(&id, &imported.id);
+
+        let mods = store.mods(&id);
+        assert_eq!(mods.len(), 1);
+        assert!(mods[0].local);
+        assert_eq!(mods[0].info.name, "Coordinates HUD Local");
+        assert_eq!(mods[0].info.version, "9.9.9");
+        let _ = fs::remove_dir_all(root);
     }
 }

@@ -631,6 +631,9 @@ pub trait Backend: Send {
     fn remove_mod(&mut self, _profile: &str, _id: &str) -> Result<(), String> {
         Err("Mods are unavailable in this launcher.".into())
     }
+    /// Called after a local `.hmod` is imported into `profile` so cached scans and conflicting
+    /// catalogue entries stay in sync.
+    fn local_mod_imported(&mut self, _profile: &str, _mod_id: &str) {}
 
     /// The selected profile's Horizon game feature switches (Settings -> Game).
     fn game_options(&self, _profile: &str) -> GameOptions {

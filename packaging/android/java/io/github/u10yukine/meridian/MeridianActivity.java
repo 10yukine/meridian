@@ -77,12 +77,18 @@ public class MeridianActivity extends NativeActivity {
     private static final int MAX_DISPLAY_NAME = 96;
     /** One copy at a time: two stagings would share the same .part and .name files. */
     private static final ExecutorService importCopier = Executors.newSingleThreadExecutor();
+    private static final String STATE_IMPORT_DEST = "meridian.pendingImportDest";
+    private static final String STATE_IMPORT_MAX_BYTES = "meridian.pendingImportMaxBytes";
     private volatile String pendingImportDest;
     private volatile long pendingImportMaxBytes;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (savedInstanceState != null) {
+            pendingImportDest = savedInstanceState.getString(STATE_IMPORT_DEST);
+            pendingImportMaxBytes = savedInstanceState.getLong(STATE_IMPORT_MAX_BYTES, 0L);
+        }
         hideSystemBars();
         // ponytail: Android 8 to 10 don't report the keyboard's height this way (0 there); read
         // getWindowVisibleDisplayFrame if players on them need the fields lifted.
@@ -103,6 +109,15 @@ public class MeridianActivity extends NativeActivity {
         // that would stage the same file again.
         if (savedInstanceState == null) {
             handleIncomingIntent(getIntent());
+        }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        if (pendingImportDest != null) {
+            outState.putString(STATE_IMPORT_DEST, pendingImportDest);
+            outState.putLong(STATE_IMPORT_MAX_BYTES, pendingImportMaxBytes);
         }
     }
 
@@ -150,6 +165,33 @@ public class MeridianActivity extends NativeActivity {
         void onStaged(String displayName);
     }
 
+    private void writeImportErrorNow(final String dest, final String message) {
+        File errFile = new File(getFilesDir(), dest + ".error");
+        File errPart = new File(getFilesDir(), dest + ".error.part");
+        try (OutputStream out = new FileOutputStream(errPart)) {
+            out.write(message.getBytes(StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            Log.w("Meridian", "Could not write import error", e);
+            errPart.delete();
+            try {
+                new File(getFilesDir(), dest + ".cancelled").createNewFile();
+            } catch (Exception ignored) {
+            }
+            return;
+        }
+        if (!errPart.renameTo(errFile)) {
+            errPart.delete();
+            try {
+                new File(getFilesDir(), dest + ".cancelled").createNewFile();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void writeImportError(final String dest, final String message) {
+        runCopy(dest, () -> writeImportErrorNow(dest, message));
+    }
+
     private void copyUriToFiles(
             final Uri uri,
             final String dest,
@@ -161,12 +203,9 @@ public class MeridianActivity extends NativeActivity {
         if (!"content".equals(uri.getScheme())) {
             Log.w("Meridian", "Ignoring a non-content import URI");
             if (writeCancelMarker) {
-                runCopy(dest, () -> {
-                    try {
-                        new File(getFilesDir(), dest + ".cancelled").createNewFile();
-                    } catch (Exception ignored) {
-                    }
-                });
+                writeImportError(
+                        dest,
+                        "File manager returned an unsupported URI. Try Android's built-in Files app.");
             }
             return;
         }
@@ -197,24 +236,29 @@ public class MeridianActivity extends NativeActivity {
                 if (in == null) {
                     part.delete();
                     if (writeCancelMarker) {
-                        new File(getFilesDir(), dest + ".cancelled").createNewFile();
+                        writeImportErrorNow(dest, "Could not open the selected file.");
                     }
                     return;
                 }
                 byte[] buffer = new byte[64 * 1024];
                 long total = 0;
-                for (int n; total <= maxBytes && (n = in.read(buffer)) > 0; total += n) {
+                for (int n; total <= maxBytes && (n = in.read(buffer)) != -1; ) {
+                    if (n == 0) {
+                        continue;
+                    }
                     int chunk = (int) Math.min(n, maxBytes + 1 - total);
                     out.write(buffer, 0, chunk);
+                    total += chunk;
                 }
             } catch (Exception e) {
                 Log.w("Meridian", "Could not copy chosen import", e);
                 part.delete();
                 if (writeCancelMarker) {
-                    try {
-                        new File(getFilesDir(), dest + ".cancelled").createNewFile();
-                    } catch (Exception ignored) {
+                    String reason = e.getMessage();
+                    if (reason == null || reason.isEmpty()) {
+                        reason = e.getClass().getSimpleName();
                     }
+                    writeImportErrorNow(dest, "Could not read the selected file: " + reason);
                 }
                 return;
             }
@@ -225,6 +269,9 @@ public class MeridianActivity extends NativeActivity {
             }
             if (!part.renameTo(target)) {
                 part.delete();
+                if (writeCancelMarker) {
+                    writeImportErrorNow(dest, "Could not save the selected file.");
+                }
                 return;
             }
             if (onDone != null) {
@@ -463,6 +510,7 @@ public class MeridianActivity extends NativeActivity {
                 startActivityForResult(pick, PICK_IMPORT);
             } catch (ActivityNotFoundException | SecurityException e) {
                 Log.w("Meridian", "No file picker opened", e);
+                writeImportError(destName, "No file picker could be opened on this device.");
             }
         });
         return true;
