@@ -5,6 +5,8 @@
 use std::{fs, path::Path};
 
 pub const FILE: &str = "horizon-graphics.txt";
+pub(crate) const MIN_RESOLUTION_SCALE: u32 = 25;
+pub(crate) const MAX_RESOLUTION_SCALE: u32 = 200;
 /// Written beside it before a window's HDR output is switched on, naming the graphics driver it
 /// starts on ([`hdr_marker_text`]), and removed once the first HDR frame is presented. Found at
 /// the next start, it means HDR output took the game down there: HDR output is held back on
@@ -892,7 +894,7 @@ pub struct Graphics {
     /// and no preset sets it.
     pub parallel_tick: ParallelTickMode,
     pub overlay: Overlay,
-    /// World resolution as a percentage of the window's (50..=200).
+    /// World resolution as a percentage of the window's (25..=200).
     pub resolution_scale: u32,
     /// Dynamic Resolution: below 100%, `resolution_scale` is the floor, and the scale rises
     /// toward 100% while the GPU keeps `target_fps` (`crate::dynamic_resolution`). Off by default.
@@ -1175,7 +1177,10 @@ impl Graphics {
                     }
                 }
                 "workers" => g.workers = number(g.workers).min(64),
-                "resolutionScale" => g.resolution_scale = number(g.resolution_scale).clamp(50, 200),
+                "resolutionScale" => {
+                    g.resolution_scale =
+                        number(g.resolution_scale).clamp(MIN_RESOLUTION_SCALE, MAX_RESOLUTION_SCALE)
+                }
                 "dynamicResolution" => g.dynamic_resolution = flag(g.dynamic_resolution),
                 "targetFps" => g.target_fps = number(g.target_fps).clamp(30, 240),
                 "fxaa" => g.fxaa = flag(g.fxaa),
@@ -1637,6 +1642,18 @@ mod tests {
         assert!(g.settle_failed_start("Vulkan 10de:2684 GPU; NVIDIA; 582.02"));
         assert_eq!((g.hdr, g.hdr_failed_start), (HdrMode::On, None));
         assert!(!Graphics::default().hdr_held(held));
+    }
+
+    #[test]
+    fn resolution_scale_parses_and_clamps_to_supported_range() {
+        assert_eq!(Graphics::parse("resolutionScale:25").resolution_scale, 25);
+        assert_eq!(Graphics::parse("resolutionScale:1").resolution_scale, 25);
+        assert_eq!(Graphics::parse("resolutionScale:201").resolution_scale, 200);
+        let g = Graphics {
+            resolution_scale: 25,
+            ..Graphics::default()
+        };
+        assert_eq!(Graphics::parse(&g.serialize()).resolution_scale, 25);
     }
 
     #[test]

@@ -162,7 +162,7 @@ pub struct Post {
     shader: wgpu::ShaderModule,
     pipeline_layout: wgpu::PipelineLayout,
     format: wgpu::TextureFormat,
-    /// World resolution relative to the window (0.5..=2.0).
+    /// World resolution relative to the window (0.25..=2.0).
     pub scale: f32,
     pub antialias: bool,
     pub taa: bool,

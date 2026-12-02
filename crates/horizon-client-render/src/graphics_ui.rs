@@ -8,8 +8,8 @@ use crate::{
     gfx::EffectiveOutput,
     graphics::{
         EntityCullingMode, FarDetail, FrameGeneration, GpuCullingMode, GraphicsApi, HdrLook,
-        HdrMode, HdrSetup as Setup, LeafCullingMode, Overlay, Pacing, ParallelTickMode,
-        ParticleCullingMode, PresentMode, Preset, Upscaling,
+        HdrMode, HdrSetup as Setup, LeafCullingMode, MAX_RESOLUTION_SCALE, MIN_RESOLUTION_SCALE,
+        Overlay, Pacing, ParallelTickMode, ParticleCullingMode, PresentMode, Preset, Upscaling,
     },
     graphics_style::Cost,
     lang,
@@ -828,6 +828,9 @@ fn labelled_percent(caption: &str, percent: u32) -> Text {
 
 /// Peak Brightness's slider: Auto, then each step of the peak's scale.
 const PEAK_POSITIONS: u32 = crate::graphics::PEAK_STEPS + 1;
+const RESOLUTION_SCALE_STEP: u32 = 5;
+const RESOLUTION_SCALE_RANGE: u32 = MAX_RESOLUTION_SCALE - MIN_RESOLUTION_SCALE;
+const RESOLUTION_SCALE_STEPS: u32 = RESOLUTION_SCALE_RANGE / RESOLUTION_SCALE_STEP;
 
 impl H {
     fn slider(self, s: &Settings) -> Option<f32> {
@@ -850,7 +853,10 @@ impl H {
                 Some(i as f32 / (LOD_STEPS.len() - 1) as f32)
             }
             H::Workers => Some(g.workers as f32 / max_workers() as f32),
-            H::ResolutionScale => Some((g.resolution_scale as f32 - 50.0) / 150.0),
+            H::ResolutionScale => Some(
+                (g.resolution_scale as f32 - MIN_RESOLUTION_SCALE as f32)
+                    / RESOLUTION_SCALE_RANGE as f32,
+            ),
             H::TargetFps => Some((g.target_fps as f32 - 30.0) / 210.0),
             H::UpscalingSharpness => Some(g.upscaling_sharpness as f32 / 100.0),
             // Auto, then 10..480 by 10.
@@ -872,7 +878,7 @@ impl H {
             H::EntityCullingPrecheck => Some(32),
             H::UploadBudget => Some((UPLOAD_STEPS.len() - 1) as u32),
             H::Workers => Some(max_workers()),
-            H::ResolutionScale => Some(30),
+            H::ResolutionScale => Some(RESOLUTION_SCALE_STEPS),
             H::TargetFps => Some(42),
             H::UpscalingSharpness => Some(20),
             H::HdrPaperWhite | H::HdrUiBrightness => Some(crate::graphics::NITS_STEPS),
@@ -1058,7 +1064,10 @@ impl H {
                 g.lod_distance = LOD_STEPS[(v * (LOD_STEPS.len() - 1) as f32).round() as usize]
             }
             H::Workers => g.workers = (v * max_workers() as f32).round() as u32,
-            H::ResolutionScale => g.resolution_scale = (50.0 + (v * 30.0).round() * 5.0) as u32,
+            H::ResolutionScale => {
+                let step = (v.clamp(0.0, 1.0) * RESOLUTION_SCALE_STEPS as f32).round() as u32;
+                g.resolution_scale = MIN_RESOLUTION_SCALE + step * RESOLUTION_SCALE_STEP;
+            }
             H::TargetFps => g.target_fps = (30.0 + (v * 42.0).round() * 5.0) as u32,
             H::UpscalingSharpness => g.upscaling_sharpness = (v * 20.0).round() as u32 * 5,
             H::HdrPaperWhite => g.hdr_paper_white = crate::graphics::nits_at(v),
@@ -2383,6 +2392,20 @@ mod tests {
         Item::Horizon(H::ScreenshotQuality).cycle(&mut s, true, [854, 480], &NONE);
         assert_eq!(s.horizon.screenshot_quality, 8);
         assert_eq!(s.horizon.preset, Preset::FullPerformance);
+    }
+
+    #[test]
+    fn resolution_scale_slider_reaches_25_percent_in_five_point_steps() {
+        let mut s = Settings::default();
+        let slider = H::ResolutionScale;
+        let steps = slider.slider_steps().unwrap();
+        assert_eq!(steps, 35);
+        for step in 0..=steps {
+            let position = step as f32 / steps as f32;
+            slider.set_slider(&mut s, position);
+            assert_eq!(s.horizon.resolution_scale, 25 + step * 5);
+            assert!((slider.slider(&s).unwrap() - position).abs() < f32::EPSILON);
+        }
     }
 
     #[test]
