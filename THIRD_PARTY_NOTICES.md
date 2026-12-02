@@ -544,6 +544,16 @@ and thermal integration from Starling `v0.9.0` (`crates/horizon-client/src/andro
 entry points adapt mobile GPU optimization paths from Starling `v0.9.0` (`69b9e41d00`,
 `1658ff78ff`, `5bcaf00013`) and Vasysik's Horizon Android (`acfb2bae43`, `8c08d71508`, MIT).
 
+`crates/horizon-client-render/src/gfx/pack_post.rs` (`used_groups`),
+`crates/horizon-shaders/src/translate/shadowed_types.rs`, `hz_finite` in
+`crates/horizon-shaders/src/translate/{rewrite,mod}.rs`, `Screens::profiles_by_cost` and
+option caps in `crates/horizon-shaders/src/{screens,options,pack}.rs`, and mobile Auto shader
+profile/resolution cap helpers in `crates/horizon-client-render/src/phone_defaults.rs` and
+`crates/horizon-client/src/game/{interface/shader_packs,runtime/frame_autotune}.rs` adapt
+shader-pack compatibility and mobile auto-tuning fixes from Starling `v0.9.0` (MIT, Copyright (c)
+2026 Ludovic Marie and the Horizon contributors,
+[5432370d5736](https://github.com/starling-client/starling/tree/5432370d573642041585c69b40fb045b27133488)).
+
 ## PCG3D hash
 
 `hash3` in `crates/horizon-client-render/src/hdr.wgsl`, the noise HDR10 output's dither is made from, is the

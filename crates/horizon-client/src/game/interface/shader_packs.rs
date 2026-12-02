@@ -13,6 +13,7 @@ use horizon_shaders::{BlockIds, Macros, Pack, Properties, dimension_folder_named
 
 use super::native_shaders::{fingerprint, outcome, refused, remember};
 use super::{Dim, Game};
+use horizon_client_render::phone_defaults;
 use horizon_client_render::render_geometry::EntitySpan;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -23,6 +24,88 @@ fn chosen_shader_options(name: &str) -> BTreeMap<String, String> {
     std::fs::read_to_string(file)
         .map(|text| horizon_shaders::parse_chosen(&text))
         .unwrap_or_default()
+}
+
+/// Whether `name` has a saved options file (`shaderpacks/<name>.txt`).
+pub(super) fn has_saved_shader_options(name: &str) -> bool {
+    !name.is_empty()
+        && Game::shader_packs_dir()
+            .join(horizon_shaders::chosen_file(name))
+            .exists()
+}
+
+/// Whether Auto shader tuning runs for classic pack `name`: Android with no saved options file.
+pub(super) fn auto_shader_active(name: &str) -> bool {
+    cfg!(target_os = "android") && !name.is_empty() && !has_saved_shader_options(name)
+}
+
+/// Option choices, hard shadow caps, and picked profile name for Auto on `ram`.
+/// Adapted from Starling v0.9.0 (`5432370d5736`), Copyright (c) 2026 Ludovic Marie and the Horizon contributors, MIT.
+fn auto_pack_overrides(
+    pack: &Pack,
+    macros: &Macros,
+    ram: phone_defaults::RamClass,
+) -> (BTreeMap<String, String>, BTreeMap<String, f64>, Option<String>) {
+    let options = horizon_shaders::options(pack);
+    let text = pack.read_text("shaders.properties").unwrap_or_default();
+    let properties = Properties::parse(&text, &horizon_shaders::properties_macros(pack, macros));
+    let screens = horizon_shaders::Screens::parse(&properties, &options);
+    let (rank, shadow_res, shadow_dist) = phone_defaults::auto_shader_profile(ram);
+    let ranked = screens.profiles_by_cost(&options);
+    let at = if ranked.len() > 2 { rank } else { 0 };
+    let mut chosen = BTreeMap::new();
+    let picked_profile = ranked.get(at).map(|(name, _)| (*name).to_owned());
+    if let Some(target) = picked_profile.as_deref()
+        && let Some((_, values)) = screens.profiles.iter().find(|(n, _)| n == target)
+    {
+        for (option, value) in values {
+            if let Some(opt) = options.get(option)
+                && opt.values.contains(value)
+                && value != &opt.default
+            {
+                chosen.insert(option.clone(), value.clone());
+            }
+        }
+    }
+    let caps = BTreeMap::from([
+        ("shadowMapResolution".to_owned(), shadow_res),
+        ("shadowDistance".to_owned(), shadow_dist),
+    ]);
+    for (key, &cap) in &caps {
+        let Some(opt) = options.get(key) else {
+            continue;
+        };
+        let current = chosen.get(key).unwrap_or(&opt.default);
+        let exceeds = current
+            .trim()
+            .trim_end_matches(['f', 'F'])
+            .parse::<f64>()
+            .is_ok_and(|v| v > cap);
+        if !exceeds {
+            continue;
+        }
+        if let Some(best) = opt
+            .values
+            .iter()
+            .filter_map(|v| {
+                v.trim()
+                    .trim_end_matches(['f', 'F'])
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|&n| n <= cap)
+                    .map(|n| (n, v))
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, v)| v.clone())
+        {
+            if best == opt.default {
+                chosen.remove(key);
+            } else {
+                chosen.insert(key.clone(), best);
+            }
+        }
+    }
+    (chosen, caps, picked_profile)
 }
 
 /// Pack `name`'s options, screens and names in `language`, with the values the player chose.
@@ -44,7 +127,11 @@ pub(super) fn read_shader_options(
     };
     let options = horizon_shaders::options(&pack);
     let lang = horizon_shaders::Lang::load(&pack, language);
-    let chosen = chosen_shader_options(name);
+    let chosen = if auto_shader_active(name) {
+        auto_pack_overrides(&pack, macros, phone_defaults::this_device_ram_class()).0
+    } else {
+        chosen_shader_options(name)
+    };
     let pack = pack.with_chosen(chosen.clone());
     let text = pack.read_text("shaders.properties").unwrap_or_default();
     let properties = Properties::parse(&text, &horizon_shaders::properties_macros(&pack, macros));
@@ -58,14 +145,19 @@ pub(super) fn read_shader_options(
     ))
 }
 
-/// Saves the values chosen on the Shader Options page; none chosen removes the file.
+/// Saves the values chosen on the Shader Options page; none chosen removes the file on desktop,
+/// or keeps a marker file on Android so Reset stays manual instead of re-entering Auto.
 pub(super) fn write_shader_options(options: &ShaderOptions) {
     let file = Game::shader_packs_dir().join(horizon_shaders::chosen_file(&options.pack));
     let saved = if options.chosen.is_empty() {
-        std::fs::remove_file(&file).or_else(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => Ok(()),
-            _ => Err(e),
-        })
+        if cfg!(target_os = "android") {
+            std::fs::write(&file, "# pack defaults\n")
+        } else {
+            std::fs::remove_file(&file).or_else(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => Ok(()),
+                _ => Err(e),
+            })
+        }
     } else {
         std::fs::write(&file, horizon_shaders::chosen_text(&options.chosen))
     };
@@ -326,6 +418,8 @@ pub(super) struct PackIds {
     old_lighting: bool,
     /// `separateAo`: `true` passes AO factor in vertex alpha and keeps pure tint in RGB.
     pub(super) separate_ao: bool,
+    /// Resolution scale cap cached when loading a classic `shaders/` pack under Android Auto.
+    pub(super) auto_scale_cap: Option<u32>,
 }
 
 impl Game<'_> {
@@ -389,6 +483,16 @@ impl Game<'_> {
             self.pack_ids = None;
             if let Some(renderer) = &mut self.renderer {
                 renderer.drop_shader_packs();
+                let scale = super::frame_autotune::world_scale(
+                    &self.settings.horizon,
+                    &self.dynamic_resolution,
+                    None,
+                );
+                super::frame_autotune::apply_world_post(
+                    renderer,
+                    &self.settings.horizon,
+                    scale,
+                );
             }
         }
         // A pack whose pipelines were building runs once they are built, or is turned off.
@@ -398,6 +502,19 @@ impl Game<'_> {
             match report {
                 Ok(Some((programs, notes))) => {
                     remember(&path, fingerprint(&path), true);
+                    let cap = self.active_shader_scale_cap();
+                    if let Some(renderer) = &mut self.renderer {
+                        let scale = super::frame_autotune::world_scale(
+                            &self.settings.horizon,
+                            &self.dynamic_resolution,
+                            cap,
+                        );
+                        super::frame_autotune::apply_world_post(
+                            renderer,
+                            &self.settings.horizon,
+                            scale,
+                        );
+                    }
                     for note in notes {
                         log::warn!("shader pack {name}: {note}");
                     }
@@ -447,10 +564,31 @@ impl Game<'_> {
             // A pack is not the game's own code: one that makes the shader compiler (or our
             // translation of it) panic is turned off instead of crashing every world load (#3525).
             let loaded = horizon_client::crash::contain(|| {
-                match Pack::open(&path).map(|p| p.with_chosen(chosen_shader_options(name))) {
+                match Pack::open(&path) {
                     Ok(pack) => {
                         let mut macros = Macros::standard();
                         renderer.define_pack_macros(&mut macros);
+                        let auto_active = auto_shader_active(name);
+                        let auto_scale_cap = super::frame_autotune::shader_scale_cap(
+                            name,
+                            true,
+                            auto_active,
+                            phone_defaults::this_device_ram_class(),
+                        );
+                        let pack = if auto_active {
+                            let ram = phone_defaults::this_device_ram_class();
+                            let (chosen, caps, profile) =
+                                auto_pack_overrides(&pack, &macros, ram);
+                            let (_, shadow_res, shadow_dist) =
+                                phone_defaults::auto_shader_profile(ram);
+                            log::info!(
+                                "Meridian: shader pack {name}: Auto ({ram:?}): profile {:?}, shadow <= {shadow_res:.0} px / {shadow_dist:.0} m",
+                                profile.as_deref().unwrap_or("none"),
+                            );
+                            pack.with_chosen(chosen).with_caps(caps)
+                        } else {
+                            pack.with_chosen(chosen_shader_options(name))
+                        };
                         // Its conditionals test the pack's options too.
                         let (properties, notes) =
                             horizon_shaders::read_properties(&pack, &mut macros);
@@ -536,6 +674,7 @@ impl Game<'_> {
                                 .get("oldLighting")
                                 .is_some_and(|v| v.trim() == "true"),
                             separate_ao,
+                            auto_scale_cap,
                             entities: entities.plain(),
                             missing_entity: if text.is_some() { 65535 } else { 0 },
                             missing_block: if ids.is_empty() { 0 } else { 65535 },
@@ -708,6 +847,12 @@ impl Game<'_> {
         self.pack_ids = None;
         if let Some(renderer) = &mut self.renderer {
             renderer.drop_shader_packs();
+            let scale = super::frame_autotune::world_scale(
+                &self.settings.horizon,
+                &self.dynamic_resolution,
+                None,
+            );
+            super::frame_autotune::apply_world_post(renderer, &self.settings.horizon, scale);
         }
     }
 
@@ -723,6 +868,12 @@ impl Game<'_> {
             // Marks this dimension as loaded, without a pack, so it is not tried again (without
             // a pack this can't fail).
             let _ = renderer.set_shader_pack(dimension, None, &[]);
+            let scale = super::frame_autotune::world_scale(
+                &self.settings.horizon,
+                &self.dynamic_resolution,
+                None,
+            );
+            super::frame_autotune::apply_world_post(renderer, &self.settings.horizon, scale);
         }
         if self.settings.horizon.shader_pack == name {
             self.settings.horizon.shader_pack.clear();
@@ -732,6 +883,16 @@ impl Game<'_> {
             format!("Shader pack {name} could not be loaded and was turned off"),
             0xFF5555,
         ));
+    }
+
+    /// Cached Android Auto resolution scale cap when a classic `shaders/` pack is running.
+    pub(super) fn active_shader_scale_cap(&self) -> Option<u32> {
+        let iris = self
+            .renderer
+            .as_ref()
+            .is_some_and(|r| r.shader_pack_kind() == Some("iris"));
+        iris.then(|| self.pack_ids.as_ref().and_then(|ids| ids.auto_scale_cap))
+            .flatten()
     }
 
     /// Whether the game's vignette draws: the option, unless the loaded pack turns it off.
@@ -1485,5 +1646,75 @@ mod native_pack_tests {
         assert_eq!(active_pack("golden_hour", &mods), "golden_hour");
         mods.installed[0].native = None;
         assert_eq!(active_pack(owned, &mods), owned);
+    }
+
+    #[test]
+    fn auto_pack_overrides_picks_light_profile_and_caps_shadows() {
+        use super::{Macros, Pack, auto_pack_overrides, phone_defaults::RamClass};
+
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-auto-shader-overrides-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("shaders")).unwrap();
+        std::fs::write(
+            dir.join("shaders/shaders.properties"),
+            "profile.LOW = !BLOOM shadowMapResolution=1024 shadowDistance=64.0\n\
+             profile.MEDIUM = BLOOM shadowMapResolution=2048 shadowDistance=128.0\n\
+             profile.HIGH = BLOOM shadowMapResolution=4096 shadowDistance=192.0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("shaders/final.fsh"),
+            "#version 120\n\
+             #define BLOOM\n\
+             const int shadowMapResolution = 2048; // [512 1024 2048 4096]\n\
+             const float shadowDistance = 128.0; // [64.0 128.0 192.0]\n\
+             #ifdef BLOOM\n#endif\n\
+             void main() { gl_FragColor = vec4(1.0); }\n",
+        )
+        .unwrap();
+        let pack = Pack::open(&dir).unwrap();
+        let macros = Macros::standard();
+
+        // Low/Mid pick lightest (LOW); Low also lowers 1024 -> 512.
+        let (low_chosen, low_caps, low_prof) = auto_pack_overrides(&pack, &macros, RamClass::Low);
+        assert_eq!(low_prof.as_deref(), Some("LOW"));
+        assert_eq!(low_caps.get("shadowMapResolution"), Some(&512.0));
+        assert_eq!(low_caps.get("shadowDistance"), Some(&64.0));
+        assert_eq!(low_chosen.get("BLOOM").map(String::as_str), Some("false"));
+        assert_eq!(
+            low_chosen.get("shadowMapResolution").map(String::as_str),
+            Some("512")
+        );
+        assert_eq!(
+            low_chosen.get("shadowDistance").map(String::as_str),
+            Some("64.0")
+        );
+
+        let (mid_chosen, mid_caps, mid_prof) = auto_pack_overrides(&pack, &macros, RamClass::Mid);
+        assert_eq!(mid_prof.as_deref(), Some("LOW"));
+        assert_eq!(mid_caps.get("shadowMapResolution"), Some(&1024.0));
+        assert_eq!(
+            mid_chosen.get("shadowMapResolution").map(String::as_str),
+            Some("1024")
+        );
+
+        // High with >= 3 profiles picks rank 1 (MEDIUM) and caps its 2048/128.0 down to 1024/64.0.
+        let (high_chosen, high_caps, high_prof) =
+            auto_pack_overrides(&pack, &macros, RamClass::High);
+        assert_eq!(high_prof.as_deref(), Some("MEDIUM"));
+        assert_eq!(high_caps.get("shadowMapResolution"), Some(&1024.0));
+        assert_eq!(
+            high_chosen.get("shadowMapResolution").map(String::as_str),
+            Some("1024")
+        );
+        assert_eq!(
+            high_chosen.get("shadowDistance").map(String::as_str),
+            Some("64.0")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

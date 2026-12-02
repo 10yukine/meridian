@@ -10326,9 +10326,17 @@ impl Game<'_> {
                             }
                             let settled =
                                 self.screen == Screen::Playing && !self.streaming.terrain_loading();
+                            let shader_scale_cap = (r.shader_pack_kind() == Some("iris"))
+                                .then(|| {
+                                    self.pack_ids
+                                        .as_ref()
+                                        .and_then(|ids| ids.auto_scale_cap)
+                                })
+                                .flatten();
                             frame_autotune::observe(
                                 &self.settings.horizon,
                                 settled,
+                                shader_scale_cap,
                                 (&mut self.gpu_culling_auto, &mut self.dynamic_resolution),
                                 &mut self.frame_graph,
                                 r,

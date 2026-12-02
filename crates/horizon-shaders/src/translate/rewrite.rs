@@ -111,6 +111,13 @@ impl Stage<'_> {
                 writeln!(p, "{decl}").unwrap();
             }
             p.push_str("vec4 hz_FragCoord;\n");
+            // Adapted from Starling v0.9.0 (5432370d5736), Copyright (c) 2026 Ludovic Marie and the Horizon contributors, MIT.
+            p.push_str(
+                "float hz_finite(float x) { return isnan(x) || isinf(x) ? 0.0 : x; }\n\
+                 vec2 hz_finite(vec2 v) { return vec2(hz_finite(v.x), hz_finite(v.y)); }\n\
+                 vec3 hz_finite(vec3 v) { return vec3(hz_finite(v.x), hz_finite(v.y), hz_finite(v.z)); }\n\
+                 vec4 hz_finite(vec4 v) { return vec4(hz_finite(v.x), hz_finite(v.y), hz_finite(v.z), hz_finite(v.w)); }\n",
+            );
         }
         p
     }

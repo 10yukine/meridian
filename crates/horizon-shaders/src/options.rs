@@ -310,38 +310,132 @@ fn defined_names(line: &str) -> Vec<String> {
 /// `text` with the options in `chosen` at their chosen values: switches commented out or in,
 /// values replaced. Lines keep their place.
 pub fn apply(text: &str, chosen: &BTreeMap<String, String>) -> String {
+    apply_with_caps(text, chosen, &BTreeMap::new())
+}
+
+/// `text` with the options in `chosen` at their chosen values and any numeric option/declaration
+/// in `caps` limited to its maximum (`shadowMapResolution`, `shadowDistance`), even if it has
+/// no `[...]` value list.
+/// Adapted from Starling v0.9.0 (`5432370d5736`), Copyright (c) 2026 Ludovic Marie and the Horizon contributors, MIT.
+pub(crate) fn apply_with_caps(
+    text: &str,
+    chosen: &BTreeMap<String, String>,
+    caps: &BTreeMap<String, f64>,
+) -> String {
     let mut out = String::with_capacity(text.len() + 64);
     for line in text.split_inclusive('\n') {
         let content = line.trim_end_matches(['\r', '\n']);
         let end = &line[content.len()..];
-        let replaced = declaration(content).and_then(|d| {
-            let want = chosen.get(d.name)?;
-            match (d.value, d.values) {
-                (None, _) => {
-                    let on = want == "true";
-                    if on != d.commented {
-                        return None;
+        let replaced = declaration(content)
+            .and_then(|d| {
+                let want = chosen.get(d.name);
+                match (d.value, d.values) {
+                    (None, _) => {
+                        let want = want?;
+                        let on = want == "true";
+                        if on != d.commented {
+                            return None;
+                        }
+                        let body = content.trim_start();
+                        let indent = &content[..content.len() - body.len()];
+                        Some(if on {
+                            format!("{indent}{}", body.trim_start_matches('/').trim_start())
+                        } else {
+                            format!("{indent}//{body}")
+                        })
                     }
-                    let body = content.trim_start();
-                    let indent = &content[..content.len() - body.len()];
-                    Some(if on {
-                        format!("{indent}{}", body.trim_start_matches('/').trim_start())
-                    } else {
-                        format!("{indent}//{body}")
-                    })
+                    (Some((value, at)), Some(_)) if !d.commented => {
+                        let candidate = want.map(String::as_str).unwrap_or(value);
+                        let capped = caps
+                            .get(d.name)
+                            .and_then(|&cap| capped_value(candidate, cap));
+                        let replacement = capped
+                            .as_deref()
+                            .or_else(|| want.map(String::as_str))?;
+                        if replacement == value {
+                            return None;
+                        }
+                        Some(format!(
+                            "{}{replacement}{}",
+                            &content[..at],
+                            &content[at + value.len()..]
+                        ))
+                    }
+                    _ => None,
                 }
-                (Some((value, at)), Some(_)) if !d.commented => Some(format!(
-                    "{}{want}{}",
-                    &content[..at],
-                    &content[at + value.len()..]
-                )),
-                _ => None,
-            }
-        });
+            })
+            .or_else(|| {
+                if caps.is_empty() {
+                    None
+                } else {
+                    apply_cap_line(content, caps)
+                }
+            });
         out.push_str(replaced.as_deref().unwrap_or(content));
         out.push_str(end);
     }
     out
+}
+
+fn capped_value(now: &str, cap: f64) -> Option<String> {
+    let value = now.trim().trim_end_matches(['f', 'F']).parse::<f64>().ok()?;
+    (value > cap).then(|| {
+        if now.contains('.') {
+            format!("{cap:?}")
+        } else {
+            format!("{}", cap as i64)
+        }
+    })
+}
+
+fn apply_cap_line(line: &str, caps: &BTreeMap<String, f64>) -> Option<String> {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with("//") {
+        return None;
+    }
+    let offset = |part: &str| part.as_ptr() as usize - line.as_ptr() as usize;
+    if let Some(after) = trimmed.strip_prefix("#define") {
+        if !after.starts_with(char::is_whitespace) {
+            return None;
+        }
+        let (code, _) = after.split_once("//").unwrap_or((after, ""));
+        let mut words = code.split_whitespace();
+        let name = words.next()?;
+        let value = words.next()?;
+        if words.next().is_some() {
+            return None;
+        }
+        let cap = *caps.get(name)?;
+        let replacement = capped_value(value, cap)?;
+        let at = offset(value);
+        return Some(format!(
+            "{}{replacement}{}",
+            &line[..at],
+            &line[at + value.len()..]
+        ));
+    }
+    let rest = trimmed.strip_prefix("const")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let (decl, _) = rest.split_once("//").unwrap_or((rest, ""));
+    let (left, right) = decl.split_once('=')?;
+    let mut words = left.split_whitespace();
+    let (_ty, name, None) = (words.next()?, words.next()?, words.next()) else {
+        return None;
+    };
+    let value = right.trim().strip_suffix(';')?.trim();
+    if value.is_empty() || value.contains(char::is_whitespace) {
+        return None;
+    }
+    let cap = *caps.get(name)?;
+    let replacement = capped_value(value, cap)?;
+    let at = offset(value);
+    Some(format!(
+        "{}{replacement}{}",
+        &line[..at],
+        &line[at + value.len()..]
+    ))
 }
 
 /// The file the player's choices for pack `name` are kept in, beside it in `shaderpacks/`.
@@ -644,5 +738,29 @@ iris.features.required = NOT_A_FEATURE
             assert_eq!(names, ["p0", "p1", "p2", "p3", "p4", "p5"]);
             assert!(custom.notes.is_empty(), "{:?}", custom.notes);
         }
+    }
+
+    #[test]
+    fn caps_lower_plain_and_option_declarations_without_raising_smaller_values() {
+        let source = "\
+            const int shadowMapResolution = 2048;\n\
+            const float shadowDistance = 192.0;\n\
+            #define SHADOW_QUALITY 2 // [0 1 2 3]\n\
+            #define SMALL_RES 512\n";
+        let chosen = BTreeMap::from([("SHADOW_QUALITY".into(), "3".into())]);
+        let caps = BTreeMap::from([
+            ("shadowMapResolution".into(), 1024.0),
+            ("shadowDistance".into(), 64.0),
+            ("SHADOW_QUALITY".into(), 1.0),
+            ("SMALL_RES".into(), 1024.0),
+        ]);
+        assert_eq!(
+            apply_with_caps(source, &chosen, &caps),
+            "\
+            const int shadowMapResolution = 1024;\n\
+            const float shadowDistance = 64.0;\n\
+            #define SHADOW_QUALITY 1 // [0 1 2 3]\n\
+            #define SMALL_RES 512\n"
+        );
     }
 }

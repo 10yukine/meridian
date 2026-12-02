@@ -40,6 +40,7 @@ mod ordering;
 mod reachability;
 mod rewrite;
 mod scan;
+mod shadowed_types;
 mod varyings;
 
 pub use geometry::{GeometryInputs, translate_geometry};
@@ -710,6 +711,21 @@ fn translate(
             None => fragment_main.push_str(&alpha_test(g.alpha_test)),
         }
     }
+    // Guard against NaN/Inf spreading through TAA/history buffers on mobile GPUs.
+    // Adapted from Starling v0.9.0 (`5432370d5736`), Copyright (c) 2026 Ludovic Marie and the Horizon contributors, MIT.
+    for n in &f.outputs {
+        let name = if let Some((wide, _)) = f.wide_outs.get(n) {
+            (*wide == "vec4").then(|| format!("hz_out{n}"))
+        } else {
+            match f.frag_outs.iter().find(|(at, _)| at == n) {
+                Some((_, decl)) => float_output(decl),
+                None => Some(format!("hz_out{n}")),
+            }
+        };
+        if let Some(name) = name {
+            writeln!(fragment_main, "    {name} = hz_finite({name});").unwrap();
+        }
+    }
     fragment_main.push_str("}\n");
 
     let v_text = format!(
@@ -861,6 +877,18 @@ fn resources(
     h
 }
 
+/// The name of a pack's own fragment output (`layout(location = 0) out vec4 color;`) when it
+/// holds floats that `hz_finite` takes: not integers, not arrays.
+/// Adapted from Starling v0.9.0 (`5432370d5736`), Copyright (c) 2026 Ludovic Marie and the Horizon contributors, MIT.
+fn float_output(decl: &str) -> Option<String> {
+    let mut words = decl.trim_end_matches(';').split_whitespace().rev();
+    let name = words.next()?;
+    let ty = words.next()?;
+    let plain =
+        scan::is_ident(name) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    (matches!(ty, "float" | "vec2" | "vec3" | "vec4") && plain).then(|| name.to_owned())
+}
+
 /// Translates a compute program (`.csh`).
 pub fn translate_compute(compute: &Preprocessed) -> Result<ComputeProgram, Vec<Error>> {
     translate_compute_dispatch(compute, None)
@@ -870,10 +898,13 @@ pub(crate) fn translate_compute_dispatch(
     compute: &Preprocessed,
     indirect: Option<crate::IndirectDispatch>,
 ) -> Result<ComputeProgram, Vec<Error>> {
-    let named = anonymous_structs::name(&compute.code).map(|code| Preprocessed {
-        code,
-        ..compute.clone()
-    });
+    let named = anonymous_structs::name(&compute.code);
+    let named = shadowed_types::rename(named.as_deref().unwrap_or(&compute.code))
+        .or(named)
+        .map(|code| Preprocessed {
+            code,
+            ..compute.clone()
+        });
     let compute = named.as_ref().unwrap_or(compute);
     let split = atomic_vectors::rewrite(compute);
     let compute = split.as_ref().unwrap_or(compute);
@@ -4196,6 +4227,65 @@ in VertexData {{ {member} }} vIn;
             Target::Window,
         );
         assert!(result.is_ok(), "{:?}", result.err());
+    }
+
+    #[test]
+    fn variables_shadowing_struct_types_translate_end_to_end() {
+        let fragment = "#version 120\n\
+            struct Face { vec4 bounds; };\n\
+            void main() {\n\
+                Face Face = Face(vec4(0.2, 0.4, 0.6, 1.0));\n\
+                gl_FragData[0] = Face.bounds;\n\
+            }\n";
+        let result = program(
+            &[("composite.vsh", VSH_120), ("composite.fsh", fragment)],
+            Target::Buffers,
+        );
+        assert!(result.is_ok(), "{:?}", result.err());
+    }
+
+    #[test]
+    fn float_outputs_are_kept_finite() {
+        // 1. gl_FragData[0] gets hz_finite in main
+        let frag_legacy = "#version 120\nvoid main() { gl_FragData[0] = vec4(1.0); }\n";
+        let p_legacy = program(
+            &[("composite.vsh", VSH_120), ("composite.fsh", frag_legacy)],
+            Target::Buffers,
+        )
+        .unwrap();
+        let has_hz_finite = |m: &naga::Module| {
+            m.functions
+                .iter()
+                .any(|(_, f)| f.name.as_deref() == Some("hz_finite"))
+        };
+        assert!(has_hz_finite(&p_legacy.fragment));
+
+        // 2. layout(location = 0) out vec4 color; gets hz_finite
+        let frag_out = "#version 330\nlayout(location = 0) out vec4 color;\nvoid main() { color = vec4(1.0); }\n";
+        let p_out = program(
+            &[("composite.vsh", VSH_120), ("composite.fsh", frag_out)],
+            Target::Buffers,
+        )
+        .unwrap();
+        assert!(has_hz_finite(&p_out.fragment));
+
+        // 3. widened layout(location = 0) out vec3 color; sanitizes hz_out0 after out_copies and compiles cleanly
+        let frag_wide = "#version 330\nlayout(location = 0) out vec3 color;\nvoid main() { color = vec3(1.0, 0.5, 0.25); }\n";
+        let p_wide = program(
+            &[("composite.vsh", VSH_120), ("composite.fsh", frag_wide)],
+            Target::Buffers,
+        )
+        .unwrap();
+        assert!(has_hz_finite(&p_wide.fragment));
+
+        // 4. layout(location = 1) out uvec4 ids; is NOT passed to hz_finite and compiles cleanly
+        let frag_uint = "#version 330\nlayout(location = 0) out vec4 color;\nlayout(location = 1) out uvec4 ids;\nvoid main() { color = vec4(1.0); ids = uvec4(1u, 2u, 3u, 4u); }\n";
+        let p_uint = program(
+            &[("composite.vsh", VSH_120), ("composite.fsh", frag_uint)],
+            Target::Buffers,
+        )
+        .unwrap();
+        assert!(has_hz_finite(&p_uint.fragment));
     }
 }
 

@@ -517,6 +517,7 @@ impl Game<'_> {
                 let scale = super::frame_autotune::world_scale(
                     &self.settings.horizon,
                     &self.dynamic_resolution,
+                    self.active_shader_scale_cap(),
                 );
                 d.group("system", [format!("Resolution Scale: {scale}% (dynamic)")]);
             }

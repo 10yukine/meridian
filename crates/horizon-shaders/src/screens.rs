@@ -123,6 +123,79 @@ impl Screens {
             .find(|(_, values)| values.iter().all(|(n, v)| value(n).as_deref() == Some(v)))
             .map(|(name, _)| name.as_str())
     }
+
+    /// The pack's profiles, lightest first, each with its cost against the pack defaults.
+    /// A profile that sets none of the pack's options, or only choice words, is left out.
+    /// Adapted from Starling v0.9.0 (`5432370d5736`), Copyright (c) 2026 Ludovic Marie and the Horizon contributors, MIT.
+    pub fn profiles_by_cost(&self, options: &BTreeMap<String, PackOption>) -> Vec<(&str, f64)> {
+        let mut out = Vec::new();
+        for (name, values) in &self.profiles {
+            let (mut cost, mut known) = (0.0, 0);
+            for (option, value) in values {
+                let Some(o) = options.get(option) else {
+                    continue;
+                };
+                known += usize::from(is_scale(o));
+                cost += option_cost(o, value);
+            }
+            if known > 0 {
+                out.push((name.as_str(), cost));
+            }
+        }
+        out.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+        out.dedup_by(|a, b| a.0 == b.0);
+        out
+    }
+}
+
+/// Whether option `o` runs along a scale of work: a switch, values that are all numbers, or
+/// words of quality (`LOW MEDIUM HIGH`) in their order.
+/// Adapted from Starling v0.9.0 (`5432370d5736`), Copyright (c) 2026 Ludovic Marie and the Horizon contributors, MIT.
+fn is_scale(o: &PackOption) -> bool {
+    const LEVELS: [&str; 16] = [
+        "off", "none", "potato", "minimal", "low", "lowest", "medium", "mid", "normal", "high",
+        "highest", "ultra", "extreme", "max", "fast", "fancy",
+    ];
+    let number = |v: &str| v.trim().trim_end_matches(['f', 'F']).parse::<f64>().is_ok();
+    let level = |v: &str| {
+        let plain: String = v
+            .chars()
+            .filter(|c| c.is_ascii_alphabetic())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        LEVELS.contains(&plain.as_str())
+    };
+    o.switch
+        || (o.values.len() >= 2 && o.values.iter().all(|v| number(v)))
+        || o.values.iter().filter(|v| level(v)).count() >= 2
+}
+
+/// What setting option `o` to `value` costs against its default, see `Screens::profiles_by_cost`.
+fn option_cost(o: &PackOption, value: &str) -> f64 {
+    let on = |v: &str| f64::from(u8::from(v.trim() == "true"));
+    if o.switch {
+        return on(value) - on(&o.default);
+    }
+    let number = |v: &str| v.trim().trim_end_matches(['f', 'F']).parse::<f64>().ok();
+    let numbers: Vec<f64> = o.values.iter().filter_map(|v| number(v)).collect();
+    if numbers.len() >= 2 && numbers.len() == o.values.len() {
+        let (lo, hi) = numbers
+            .iter()
+            .fold((f64::MAX, f64::MIN), |(l, h), &n| (l.min(n), h.max(n)));
+        if let (Some(v), Some(d)) = (number(value), number(&o.default))
+            && hi > lo
+        {
+            return (v - d) / (hi - lo);
+        }
+        return 0.0;
+    }
+    let place = |v: &str| o.values.iter().position(|x| x.trim() == v.trim());
+    match (place(value), place(&o.default)) {
+        (Some(v), Some(d)) if o.values.len() > 1 => {
+            (v as f64 - d as f64) / (o.values.len() - 1) as f64
+        }
+        _ => 0.0,
+    }
 }
 
 /// The values profile `name` sets: `NAME=VALUE` or `NAME:VALUE`, `NAME` and `!NAME` for a
@@ -228,5 +301,32 @@ mod tests {
             screens.current_profile(|n| values.get(n).map(|v| (*v).to_owned())),
             Some("low")
         );
+    }
+
+    #[test]
+    fn profiles_rank_lightest_first_and_skip_choice_only_profiles() {
+        let mut tonemap = PackOption {
+            name: "TONEMAP".into(),
+            default: "Hejl".into(),
+            values: vec!["Hejl".into(), "ACES".into()],
+            switch: false,
+            tested: true,
+        };
+        tonemap.name = "TONEMAP".into();
+        let options = BTreeMap::from([
+            option("AO", "true", true),
+            option("BLOOM", "false", true),
+            option("LEVEL", "2", false),
+            ("TONEMAP".into(), tonemap),
+        ]);
+        let text = "profile.HIGH = AO BLOOM LEVEL=2\n\
+                    profile.TONEMAP_ONLY = TONEMAP=ACES\n\
+                    profile.LOW = !AO !BLOOM LEVEL=1\n\
+                    profile.MED = AO !BLOOM LEVEL=1\n";
+        let screens = Screens::parse(&Properties::parse(text, &Macros::standard()), &options);
+        let ranked = screens.profiles_by_cost(&options);
+        let names: Vec<_> = ranked.iter().map(|(n, _)| *n).collect();
+        assert_eq!(names, ["LOW", "MED", "HIGH"]);
+        assert!(ranked[0].1 < ranked[1].1 && ranked[1].1 < ranked[2].1);
     }
 }

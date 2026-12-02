@@ -631,6 +631,7 @@ impl Game<'_> {
             self.settings.horizon.save(dir);
         }
         self.sync_fullbright();
+        let cap = self.active_shader_scale_cap();
         let s = &self.settings;
         if let Some(r) = self.renderer.as_mut() {
             r.set_msaa4x(s.horizon.msaa4x);
@@ -648,7 +649,11 @@ impl Game<'_> {
             if !s.horizon.dynamic_resolution {
                 self.dynamic_resolution.reset();
             }
-            let scale = super::frame_autotune::world_scale(&s.horizon, &self.dynamic_resolution);
+            let scale = super::frame_autotune::world_scale(
+                &s.horizon,
+                &self.dynamic_resolution,
+                cap,
+            );
             super::frame_autotune::apply_world_post(r, &s.horizon, scale);
             r.set_frame_generation(
                 s.horizon.frame_generation != horizon_client::graphics::FrameGeneration::Off,

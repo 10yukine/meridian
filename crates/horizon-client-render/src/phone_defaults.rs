@@ -83,6 +83,44 @@ pub fn apply_for_this_device(s: &mut Settings) {
     );
 }
 
+/// This device's RAM class cached from `/proc/meminfo` (`Mid` when unreadable).
+pub fn this_device_ram_class() -> RamClass {
+    static RAM: std::sync::OnceLock<RamClass> = std::sync::OnceLock::new();
+    *RAM.get_or_init(|| {
+        let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        ram_class(&meminfo)
+    })
+}
+
+/// The most of the screen's resolution Auto draws the world at under a heavy shader pack on `ram`
+/// (percent, 30 / 40 / 50).
+/// Adapted from Starling v0.9.0 (`5432370d5736`), Copyright (c) 2026 Ludovic Marie and the Horizon contributors, MIT.
+pub fn auto_shader_scale(ram: RamClass) -> u32 {
+    match ram {
+        RamClass::High => 50,
+        RamClass::Mid => 40,
+        RamClass::Low => 30,
+    }
+}
+
+/// Auto shader profile rank (in `Screens::profiles_by_cost`) and shadow limits for `ram`:
+/// `(rank, shadowMapResolution, shadowDistance)`.
+/// Adapted from Starling v0.9.0 (`5432370d5736`), Copyright (c) 2026 Ludovic Marie and the Horizon contributors, MIT.
+pub fn auto_shader_profile(ram: RamClass) -> (usize, f64, f64) {
+    match ram {
+        RamClass::High => (1, 1024.0, 64.0),
+        RamClass::Mid => (0, 1024.0, 64.0),
+        RamClass::Low => (0, 512.0, 64.0),
+    }
+}
+
+/// A pack made to be cheap, which keeps the player's resolution under Auto.
+/// Adapted from Starling v0.9.0 (`5432370d5736`), Copyright (c) 2026 Ludovic Marie and the Horizon contributors, MIT.
+pub fn light_shader_pack(name: &str) -> bool {
+    let plain = name.replace(['-', '_', ' '], "").to_ascii_lowercase();
+    plain.starts_with("starlingvisuals") || plain.starts_with("makeup")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,5 +204,18 @@ mod tests {
         assert_eq!((again.render_distance, again.simulation_distance), (8, 6));
         assert_eq!(again.max_fps, 60);
         assert!(again.auto_jump);
+    }
+
+    #[test]
+    fn auto_shader_helpers_scale_with_ram_and_recognize_light_packs() {
+        assert_eq!(auto_shader_scale(RamClass::Low), 30);
+        assert_eq!(auto_shader_scale(RamClass::Mid), 40);
+        assert_eq!(auto_shader_scale(RamClass::High), 50);
+        assert_eq!(auto_shader_profile(RamClass::Low), (0, 512.0, 64.0));
+        assert_eq!(auto_shader_profile(RamClass::Mid), (0, 1024.0, 64.0));
+        assert_eq!(auto_shader_profile(RamClass::High), (1, 1024.0, 64.0));
+        assert!(light_shader_pack("MakeUp-UltraFast-5.12.zip"));
+        assert!(light_shader_pack("starling_visuals"));
+        assert!(!light_shader_pack("BSL_v8.4.zip"));
     }
 }

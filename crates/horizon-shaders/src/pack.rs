@@ -23,6 +23,8 @@ pub struct Pack {
     /// The values the player chose for the pack's options, applied to its sources as they are
     /// read (`options::apply`).
     chosen: BTreeMap<String, String>,
+    /// Numeric maximums for declared constants or `#define` values (`options::apply_with_caps`).
+    caps: BTreeMap<String, f64>,
 }
 
 enum Files {
@@ -80,6 +82,7 @@ impl Pack {
             name,
             files,
             chosen: BTreeMap::new(),
+            caps: BTreeMap::new(),
         })
     }
 
@@ -90,6 +93,7 @@ impl Pack {
             name: name.to_owned(),
             files,
             chosen: BTreeMap::new(),
+            caps: BTreeMap::new(),
         })
     }
 
@@ -126,6 +130,13 @@ impl Pack {
             .into_iter()
             .filter(|(name, value)| options.get(name).is_some_and(|o| o.values.contains(value)))
             .collect();
+        self
+    }
+
+    /// Numeric maximums for declared shader constants or `#define` values (e.g. shadow map
+    /// resolution and distance on mobile Auto).
+    pub fn with_caps(mut self, caps: BTreeMap<String, f64>) -> Self {
+        self.caps = caps;
         self
     }
 
@@ -169,8 +180,8 @@ impl Pack {
         let text = String::from_utf8_lossy(&bytes);
         let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
         let source = !path.ends_with(".properties") && !path.ends_with(".lang");
-        Some(if source && !self.chosen.is_empty() {
-            crate::options::apply(text, &self.chosen)
+        Some(if source && (!self.chosen.is_empty() || !self.caps.is_empty()) {
+            crate::options::apply_with_caps(text, &self.chosen, &self.caps)
         } else {
             text.to_owned()
         })

@@ -1573,7 +1573,8 @@ impl Game<'_> {
                 // The world's resolution scale in percent, Dynamic Resolution's where it is on.
                 "resolution_scale": super::frame_autotune::world_scale(
                     &self.settings.horizon,
-                    &self.dynamic_resolution
+                    &self.dynamic_resolution,
+                    self.active_shader_scale_cap(),
                 ),
                 "dynamic_resolution": self.settings.horizon.dynamic_resolution,
                 "gpu_frame": r.gpu_frame(),

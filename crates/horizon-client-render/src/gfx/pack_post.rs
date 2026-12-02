@@ -2061,16 +2061,17 @@ fn build_pass(
             label: Some(&p.name),
             entries: &entries,
         });
+        let groups = [
+            Some(&layout),
+            geometry.and_then(|g| g.table),
+            draw.then_some(draws),
+            geometry.and_then(|g| g.ids),
+            (!interface.buffers.is_empty()).then_some(&pack.buffers.layout),
+            pack.indices.filter(|_| reads_indices),
+        ];
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(&p.name),
-            bind_group_layouts: &[
-                Some(&layout),
-                geometry.and_then(|g| g.table),
-                draw.then_some(draws),
-                geometry.and_then(|g| g.ids),
-                (!interface.buffers.is_empty()).then_some(&pack.buffers.layout),
-                pack.indices.filter(|_| reads_indices),
-            ],
+            bind_group_layouts: used_groups(&groups),
             ..Default::default()
         });
         let module = |mut m: naga::Module| {
@@ -2305,15 +2306,16 @@ fn build_compute(
             label: Some(&name),
             entries: &entries,
         });
+        let groups = [
+            Some(&layout),
+            None,
+            None,
+            None,
+            (!interface.buffers.is_empty()).then_some(&pack.buffers.layout),
+        ];
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(&name),
-            bind_group_layouts: &[
-                Some(&layout),
-                None,
-                None,
-                None,
-                (!interface.buffers.is_empty()).then_some(&pack.buffers.layout),
-            ],
+            bind_group_layouts: used_groups(&groups),
             ..Default::default()
         });
         let mut module = c.module;
@@ -5908,6 +5910,14 @@ mod snorm_tests;
 #[path = "pack_post/depth_test.rs"]
 mod depth_test;
 
+/// Trailing empty slots of a bind-group array dropped so a pipeline layout
+/// does not claim more bind groups than its passes use (4-set mobile GPUs).
+/// Adapted from Starling v0.9.0 (`5432370d5736`), Copyright (c) 2026 Ludovic Marie and the Horizon contributors, MIT.
+fn used_groups<T>(groups: &[Option<T>]) -> &[Option<T>] {
+    let len = groups.iter().rposition(Option::is_some).map_or(0, |i| i + 1);
+    &groups[..len]
+}
+
 #[cfg(test)]
 #[path = "pack_post/terrain_parts_tests.rs"]
 mod terrain_parts_tests;
@@ -5916,6 +5926,17 @@ mod terrain_parts_tests;
 mod tests {
     use super::*;
     use wgpu::TextureFormat as T;
+
+    #[test]
+    fn trailing_empty_bind_groups_are_left_out_of_the_layout() {
+        let terrain = [Some(0), Some(1), Some(2), Some(3), None, None];
+        assert_eq!(used_groups(&terrain).len(), 4);
+        let post = [Some(0), None, None, None, None, None];
+        assert_eq!(used_groups(&post).len(), 1);
+        let buffers = [Some(0), None, None, None, Some(4), None];
+        assert_eq!(used_groups(&buffers), &buffers[..5]);
+        assert!(used_groups::<u8>(&[None, None]).is_empty());
+    }
 
     #[test]
     fn shadow_cache_key_tracks_world_and_time_changes() {
