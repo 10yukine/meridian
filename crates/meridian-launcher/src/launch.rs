@@ -125,7 +125,7 @@ pub fn session_file(root: &Path) -> PathBuf {
 
 /// The prepared resources, which every profile's game shares.
 pub fn resources_dir(root: &Path) -> PathBuf {
-    horizon_prepare::resources_dir(root, "26.3", None)
+    horizon_prepare::resources_dir(root, horizon_core::VANILLA_VERSION, None)
 }
 
 /// Removes what only preparing used and the next preparation rebuilds without a download: the
