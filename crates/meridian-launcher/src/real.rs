@@ -146,7 +146,7 @@ impl Real {
 
     fn with_store(root: PathBuf, account_file: Option<PathBuf>) -> Self {
         let profiles = profiles::Store::new(root.clone());
-        let resources = horizon_prepare::resources_dir(&root, "26.3", None);
+        let resources = horizon_prepare::resources_dir(&root, horizon_core::VANILLA_VERSION, None);
         let ready =
             horizon_prepare::check(&root, &resources).is_ok_and(|missing| missing.is_empty());
         let saved_lang = i18n::saved_language(&root);

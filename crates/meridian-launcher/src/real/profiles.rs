@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 const INDEX: &str = "https://10yukine.github.io/meridian-mods/index.json";
-const GAME: &str = "26.3";
+const GAME: &str = horizon_core::VANILLA_VERSION;
 
 fn fetch(
     agent: &ureq::Agent,
