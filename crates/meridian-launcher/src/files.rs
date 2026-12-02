@@ -318,8 +318,15 @@ pub fn import_resource_pack(
         .into_owned())
 }
 
-/// Validates a shader pack ZIP (`shaders/` or `horizon-shader.toml`) and copies it atomically
-/// into `<profile_home>/shaderpacks/<unique_name>.zip`.
+// Native pack discovery requires this exact root path and the .hshader extension.
+const NATIVE_SHADER_MANIFEST: &str = "horizon-shaders.toml";
+const ERR_SHADER_MANIFEST: &str = "Native shader pack is missing horizon-shaders.toml at its root.";
+
+fn native_shader_manifest(name: &str, is_dir: bool) -> bool {
+    !is_dir && name == NATIVE_SHADER_MANIFEST
+}
+
+/// Copies a native `.hshader` or classic shader ZIP into the profile's shaderpacks folder.
 pub fn import_shader_pack(
     zip_path: &Path,
     profile_home: &Path,
@@ -334,6 +341,7 @@ pub fn import_shader_pack(
         .map_err(|e| format!("Invalid shader pack ZIP: {e}"))?;
 
     let mut valid_shader = false;
+    let mut native_shader = false;
     for i in 0..archive.len() {
         let entry = archive
             .by_index(i)
@@ -342,28 +350,37 @@ pub fn import_shader_pack(
             .name()
             .map_err(|e| format!("Invalid ZIP entry name: {e}"))?;
         let parts = validate_zip_path(&name)?;
+        native_shader |= native_shader_manifest(&name, entry.is_dir());
         if parts.first().map(String::as_str) == Some("shaders")
             || parts.get(1).map(String::as_str) == Some("shaders")
             || (parts.len() == 1 && parts[0] == "horizon-shader.toml")
             || (parts.len() == 2 && parts[1] == "horizon-shader.toml")
         {
             valid_shader = true;
-            break;
         }
     }
-    if !valid_shader {
+    let lower = display_name.trim().to_ascii_lowercase();
+    if lower.ends_with(".hshader") && !native_shader {
+        return Err(ERR_SHADER_MANIFEST.into());
+    }
+    if !native_shader && !valid_shader {
         return Err(
-            "That ZIP is not a shader pack (missing shaders/ or horizon-shader.toml).".into(),
+            "That ZIP is not a shader pack (missing shaders/ or horizon-shaders.toml).".into(),
         );
     }
 
-    let stem = display_name
-        .strip_suffix(".zip")
-        .or_else(|| display_name.strip_suffix(".ZIP"))
-        .unwrap_or(display_name);
+    let display_name = display_name.trim();
+    let stem = if lower.ends_with(".hshader") {
+        &display_name[..display_name.len() - ".hshader".len()]
+    } else if lower.ends_with(".zip") {
+        &display_name[..display_name.len() - ".zip".len()]
+    } else {
+        display_name
+    };
     let dir = profile_home.join("shaderpacks");
     fs::create_dir_all(&dir).map_err(|e| format!("Could not create shaderpacks folder: {e}"))?;
-    let dest = unique_child(&dir, &slugify(stem, "shader-pack"), ".zip");
+    let ext = if native_shader { ".hshader" } else { ".zip" };
+    let dest = unique_child(&dir, &slugify(stem, "shader-pack"), ext);
     copy_zip_atomically(zip_path, &dest)?;
     Ok(dest
         .file_name()
@@ -920,6 +937,7 @@ pub fn classify_staged_file(
     let mut has_sunrise_manifest = false;
     let mut has_world = false;
     let mut has_shader = false;
+    let mut has_native_shader = false;
     let mut has_resource_pack = false;
 
     for i in 0..archive.len() {
@@ -930,6 +948,7 @@ pub fn classify_staged_file(
             .name()
             .map_err(|e| format!("Invalid ZIP entry name: {e}"))?;
         let parts = validate_zip_path(&name)?;
+        has_native_shader |= native_shader_manifest(&name, entry.is_dir());
         if parts.is_empty() {
             continue;
         }
@@ -972,10 +991,14 @@ pub fn classify_staged_file(
     }
     drop(archive);
 
+    let is_hshader = lower.ends_with(".hshader");
+    if is_hshader && !has_native_shader {
+        return Err(ERR_SHADER_MANIFEST.into());
+    }
     if lower.ends_with(".smod") && !has_manifest && !has_sunrise_manifest {
         return Err("Archive is missing sunrise-mod.toml.".into());
     }
-    if has_manifest || has_sunrise_manifest {
+    if !is_hshader && (has_manifest || has_sunrise_manifest) {
         let manifest = if has_sunrise_manifest {
             let dir = path.parent().ok_or("Invalid staged file path.")?;
             with_prepared_mod(path, display_name, dir, |_, manifest| Ok(manifest.clone()))?
@@ -994,7 +1017,7 @@ pub fn classify_staged_file(
                 .exists(),
         });
     }
-    if has_world {
+    if !is_hshader && has_world {
         return Ok(StagedFile {
             kind: crate::ImportKind::World,
             display_name: display_name.to_owned(),
@@ -1002,7 +1025,7 @@ pub fn classify_staged_file(
             replaces: false,
         });
     }
-    if has_shader {
+    if has_shader || has_native_shader {
         return Ok(StagedFile {
             kind: crate::ImportKind::ShaderPack,
             display_name: display_name.to_owned(),
@@ -1215,6 +1238,102 @@ mod tests {
         let hsp_name = import_shader_pack(&horizon_sp, &root, "Horizon Shader.zip").unwrap();
         assert_eq!(hsp_name, "horizon-shader.zip");
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn native_shader_import_and_classification() {
+        let root = scratch();
+        let native = root.join("native.zip");
+        make_zip(&native, &[("horizon-shaders.toml", b"schema = 1")]);
+        for name in ["Proton-1.7.1.HSHADER", "Proton.zip", "Proton"] {
+            assert_eq!(
+                classify_staged_file(&native, name, &root).unwrap().kind,
+                crate::ImportKind::ShaderPack
+            );
+            let imported = import_shader_pack(&native, &root, name).unwrap();
+            assert!(imported.ends_with(".hshader"));
+            assert_eq!(
+                fs::read(root.join("shaderpacks").join(imported)).unwrap(),
+                fs::read(&native).unwrap()
+            );
+        }
+
+        let classic = root.join("classic.zip");
+        make_zip(&classic, &[("shaders/main.fsh", b"void main(){}")]);
+        let imported = import_shader_pack(&classic, &root, "Classic.zip").unwrap();
+        assert_eq!(imported, "classic.zip");
+        assert_eq!(
+            fs::read(root.join("shaderpacks").join(imported)).unwrap(),
+            fs::read(&classic).unwrap()
+        );
+        for path in [&classic, &root.join("world.zip")] {
+            if path != &classic {
+                make_zip(path, &[("level.dat", b"world")]);
+            }
+            assert!(
+                classify_staged_file(path, "bad.hshader", &root)
+                    .unwrap_err()
+                    .contains(ERR_SHADER_MANIFEST)
+            );
+            assert!(
+                import_shader_pack(path, &root, "bad.hshader")
+                    .unwrap_err()
+                    .contains(ERR_SHADER_MANIFEST)
+            );
+        }
+
+        let nested = root.join("nested.zip");
+        make_zip(&nested, &[("pack/horizon-shaders.toml", b"schema = 1")]);
+        assert!(classify_staged_file(&nested, "nested.hshader", &root).is_err());
+        assert!(import_shader_pack(&nested, &root, "nested.hshader").is_err());
+        let unsafe_pack = root.join("unsafe.zip");
+        make_zip(
+            &unsafe_pack,
+            &[("horizon-shaders.toml", b"schema = 1"), ("../bad", b"x")],
+        );
+        assert!(classify_staged_file(&unsafe_pack, "unsafe.hshader", &root).is_err());
+        assert!(import_shader_pack(&unsafe_pack, &root, "unsafe.hshader").is_err());
+        let mixed_world = root.join("mixed-world.zip");
+        make_zip(
+            &mixed_world,
+            &[
+                ("horizon-shaders.toml", b"schema = 1"),
+                ("level.dat", b"world"),
+            ],
+        );
+        assert_eq!(
+            classify_staged_file(&mixed_world, "mixed.zip", &root)
+                .unwrap()
+                .kind,
+            crate::ImportKind::World
+        );
+        assert_eq!(
+            classify_staged_file(&mixed_world, "mixed.hshader", &root)
+                .unwrap()
+                .kind,
+            crate::ImportKind::ShaderPack
+        );
+        let mixed_mod = root.join("mixed-mod.zip");
+        make_zip(
+            &mixed_mod,
+            &[
+                ("horizon-shaders.toml", b"schema = 1"),
+                ("horizon-mod.toml", SAMPLE_WASM_MOD.as_bytes()),
+            ],
+        );
+        assert_eq!(
+            classify_staged_file(&mixed_mod, "mixed.zip", &root)
+                .unwrap()
+                .kind,
+            crate::ImportKind::Mod
+        );
+        assert_eq!(
+            classify_staged_file(&mixed_mod, "mixed.hshader", &root)
+                .unwrap()
+                .kind,
+            crate::ImportKind::ShaderPack
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
