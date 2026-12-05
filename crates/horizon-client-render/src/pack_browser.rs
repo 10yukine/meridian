@@ -18,6 +18,80 @@ const AGENT: &str = concat!(
     " (in-game resource pack browser)"
 );
 const API: &str = "https://api.modrinth.com/v2";
+const MIRROR_GAME: &str = "26.3";
+
+// ponytail: two pinned mirror entries cover outages; expand the catalogue only
+// when a maintained, verified pack index is available.
+struct MirrorPack {
+    id: &'static str,
+    kind: ProjectType,
+    title: &'static str,
+    author: &'static str,
+    description: &'static str,
+    file: &'static str,
+    size: usize,
+    sha256: &'static str,
+}
+
+static MIRROR_PACKS: [MirrorPack; 2] = [
+    MirrorPack {
+        id: "horizon-mirror:abelha_skull",
+        kind: ProjectType::ResourcePack,
+        title: "Abelha skull",
+        author: "MoonSkull_tutoriais",
+        description: "Replaces the bee model and textures.",
+        file: "abelha_skull-1.0.0-fix.zip",
+        size: 214429,
+        sha256: "eac1312f9a61a91a1d2b9e490793f88877dcede2aa89f444ddc1628ee97bdb77",
+    },
+    MirrorPack {
+        id: "horizon-mirror:zenith",
+        kind: ProjectType::Shader,
+        title: "Zenith",
+        author: "Zenith Contributors",
+        description: "PBR shader pack for Horizon with shadows, volumetric light and custom skies.",
+        file: "zenith-0.2.0.hshader",
+        size: 133259,
+        sha256: "25d02d9388c8d6789b8136b08e925da98830cdac89009a18d56a4dd581f27df3",
+    },
+];
+
+fn search_result(
+    result: Result<Vec<Hit>, String>,
+    kind: ProjectType,
+    query: &str,
+    filters: &std::collections::BTreeSet<usize>,
+) -> Message {
+    match result {
+        Ok(hits) => Message::Results(hits),
+        Err(reason) if filters.iter().any(|i| *i < kind.filters().len()) => Message::Failed(reason),
+        Err(reason) => {
+            let query = query.trim().to_lowercase();
+            let hits: Vec<_> = MIRROR_PACKS
+                .iter()
+                .filter(|pack| {
+                    pack.kind == kind
+                        && format!("{} {} {}", pack.title, pack.author, pack.description)
+                            .to_lowercase()
+                            .contains(&query)
+                })
+                .map(|pack| Hit {
+                    id: pack.id.into(),
+                    title: format!("{} · Horizon mirror", pack.title),
+                    author: pack.author.into(),
+                    description: pack.description.into(),
+                    downloads: 0,
+                    icon_url: String::new(),
+                })
+                .collect();
+            if hits.is_empty() {
+                Message::Failed(reason)
+            } else {
+                Message::Results(hits)
+            }
+        }
+    }
+}
 /// Hits one search asks for. The list shows them all; Modrinth's own cap is
 /// 100.
 pub const LIMIT: usize = 20;
@@ -381,15 +455,17 @@ impl Browser {
         self.busy = true;
         self.status = None;
         let url = search_url(self.project_type, &self.query, &self.filters);
+        let kind = self.project_type;
+        let query = self.query.clone();
+        let filters = self.filters.clone();
         let sender = self.sender.clone();
         spawn("pack-browser-search", move || {
-            let message = match get_text(&url) {
-                Ok(body) => match parse_search(&body) {
-                    Ok(hits) => Message::Results(hits),
-                    Err(reason) => Message::Failed(reason),
-                },
-                Err(reason) => Message::Failed(reason),
-            };
+            let message = search_result(
+                get_text(&url).and_then(|body| parse_search(&body)),
+                kind,
+                &query,
+                &filters,
+            );
             let _ = sender.send(message);
         });
     }
@@ -433,11 +509,20 @@ impl Browser {
         self.installing = Some(index);
         self.busy = true;
         self.status = None;
+        let mirror = MIRROR_PACKS.iter().find(|pack| pack.id == hit.id);
         let url = versions_url(&hit.id, game_version);
+        let compatible = game_version == MIRROR_GAME;
         let dir = dir.to_path_buf();
         let sender = self.sender.clone();
         spawn("pack-browser-download", move || {
-            let _ = sender.send(download_pack(&url, &dir));
+            let message = match mirror {
+                Some(pack) if compatible => download_mirror_pack(pack, &dir),
+                Some(_) => {
+                    Message::Failed("this Horizon mirror pack is for game version 26.3".into())
+                }
+                None => download_pack(&url, &dir),
+            };
+            let _ = sender.send(message);
         });
     }
 }
@@ -466,24 +551,47 @@ fn download_pack(versions: &str, dir: &Path) -> Message {
             ));
         }
     }
-    let name = safe_file_name(&name);
+    write_pack(dir, &safe_file_name(&name), &body)
+}
+
+fn mirror_verified(pack: &MirrorPack, body: &[u8]) -> bool {
+    use sha2::{Digest, Sha256};
+    body.len() == pack.size && format!("{:x}", Sha256::digest(body)) == pack.sha256
+}
+
+fn download_mirror_pack(pack: &MirrorPack, dir: &Path) -> Message {
+    let url = format!("https://dl.playhorizon.dev/mods/files/{}", pack.file);
+    let body = match get_bytes(&url, pack.size.min(MAX_PACK_BYTES)) {
+        Ok(body) => body,
+        Err(reason) => return Message::Failed(reason),
+    };
+    if !mirror_verified(pack, &body) {
+        return Message::Failed(
+            "the Horizon mirror download did not match its size or SHA-256".into(),
+        );
+    }
+    // The names are pinned above, never taken from a server response.
+    write_pack(dir, pack.file, &body)
+}
+
+fn write_pack(dir: &Path, name: &str, body: &[u8]) -> Message {
     if let Err(e) = std::fs::create_dir_all(dir) {
         return Message::Failed(e.to_string());
     }
     // Serialize path selection and installation across browser workers.
     static INSTALL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = INSTALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(path) = free_path(dir, &name) else {
+    let Some(path) = free_path(dir, name) else {
         return Message::Failed(format!("{name}: every numbered name is taken"));
     };
     // Written beside the pack and renamed, so a pack list never sees a
     // half-written zip.
     let partial = path.with_extension("partial");
-    match std::fs::write(&partial, &body).and_then(|()| std::fs::rename(&partial, &path)) {
+    match std::fs::write(&partial, body).and_then(|()| std::fs::rename(&partial, &path)) {
         Ok(()) => Message::Downloaded(
             path.file_name()
                 .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or(name),
+                .unwrap_or_else(|| name.to_owned()),
         ),
         Err(e) => {
             let _ = std::fs::remove_file(&partial);
@@ -511,6 +619,7 @@ fn https_only(url: &str) -> Result<(), String> {
 
 fn get_text(url: &str) -> Result<String, String> {
     ureq::get(url)
+        .timeout(std::time::Duration::from_secs(15))
         .set("User-Agent", AGENT)
         .call()
         .map_err(|e| e.to_string())?
@@ -549,6 +658,58 @@ fn sha1_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mirror_fallback_only_on_failure_and_respects_query_and_filters() {
+        let none = Default::default();
+        assert!(
+            matches!(search_result(Ok(vec![]), ProjectType::Shader, "", &none), Message::Results(hits) if hits.is_empty())
+        );
+        assert!(
+            matches!(search_result(Err("offline".into()), ProjectType::Shader, "zEnItH", &none), Message::Results(hits) if hits.len() == 1 && hits[0].id == "horizon-mirror:zenith" && hits[0].title.contains("Horizon mirror"))
+        );
+        assert!(
+            matches!(search_result(Err("offline".into()), ProjectType::ResourcePack, "missing", &none), Message::Failed(reason) if reason == "offline")
+        );
+        assert!(matches!(
+            search_result(
+                Err("offline".into()),
+                ProjectType::ResourcePack,
+                "",
+                &[0].into_iter().collect()
+            ),
+            Message::Failed(_)
+        ));
+        assert!(
+            matches!(search_result(Err("offline".into()), ProjectType::ResourcePack, "abelha", &none), Message::Results(hits) if hits.len() == 1)
+        );
+    }
+
+    #[test]
+    fn mirror_requires_exact_size_and_sha256_and_preserves_shader_extension() {
+        let pack = MirrorPack {
+            id: "test",
+            kind: ProjectType::Shader,
+            title: "",
+            author: "",
+            description: "",
+            file: "test.hshader",
+            size: 3,
+            sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        };
+        assert!(mirror_verified(&pack, b"abc"));
+        assert!(!mirror_verified(&pack, b"abd"));
+        assert!(!mirror_verified(&pack, b"abcd"));
+        assert_eq!(safe_file_name(pack.file), "test.hshader.zip");
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            matches!(write_pack(dir.path(), pack.file, b"abc"), Message::Downloaded(name) if name == "test.hshader")
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("test.hshader")).unwrap(),
+            b"abc"
+        );
+    }
 
     #[test]
     fn sha1_matches_the_published_vectors() {
