@@ -634,7 +634,9 @@ impl Host {
             ImportKind::World | ImportKind::ResourcePack => {
                 ("application/zip", files::MAX_PACK_BYTES)
             }
-            ImportKind::ShaderPack | ImportKind::Mod => ("*/*", files::MAX_PACK_BYTES),
+            ImportKind::ShaderPack | ImportKind::Mod | ImportKind::NativeBundle => {
+                ("*/*", files::MAX_PACK_BYTES)
+            }
             ImportKind::TouchLayout => ("*/*", files::MAX_TOUCH_LAYOUT_BYTES),
         };
         if android_runtime::pick_import(mime, DEST, max_bytes) {
@@ -707,6 +709,7 @@ impl Host {
         } else {
             None
         };
+        let app_root = self.root.clone();
         let job = std::thread::Builder::new()
             .name("Meridian file import".into())
             .spawn(move || {
@@ -732,6 +735,21 @@ impl Host {
                             message: format!("Imported mod: {}", imported.name),
                         }
                     }),
+                    ImportKind::NativeBundle => {
+                        let apk_stamp = std::env::var("MERIDIAN_APK_STAMP").ok();
+                        meridian_launcher::native_mods::import_native_bundle(
+                            &src,
+                            &app_root,
+                            &profile_dir,
+                            meridian_launcher::VERSION,
+                            apk_stamp.as_deref(),
+                        )
+                        .map(|_| {
+                            FileTransferOutcome::Message(
+                                "Native build installed. Play this profile to use it.".into(),
+                            )
+                        })
+                    }
                     ImportKind::TouchLayout => horizon_client_render::touch::pojav::import_file(
                         &src,
                         &profile_dir,

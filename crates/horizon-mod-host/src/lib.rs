@@ -8,6 +8,8 @@ pub use native_libraries::{GAME_BUILD_ID, RUSTC_VERSION, load_from_dir, main, ru
 
 mod loading;
 pub use loading::{main_with, main_with_runtime};
+#[cfg(target_os = "android")]
+pub use loading::main_with_android_built_mods;
 
 /// Establish main-thread stack capacity before compiler-child handling.
 pub use horizon_guest_stack::prepare_main as prepare_main_stack;
@@ -23,3 +25,7 @@ pub fn exit_if_compile_child() {
 
 /// A typed API-point listener supplied by generated native startup.
 pub use mod_points::__private::SlotListener;
+
+/// Types consumed by generated Android native-mod startup.
+pub use mod_api::ModEntry;
+pub use mod_api::__private::native::BuiltMod;

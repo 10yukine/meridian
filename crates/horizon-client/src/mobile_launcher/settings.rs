@@ -903,6 +903,11 @@ impl MobileLauncher {
                     ImportKind::ShaderPack,
                 ),
                 (
+                    tr("Import Native Build"),
+                    tr("Import"),
+                    ImportKind::NativeBundle,
+                ),
+                (
                     tr("Import Touch Layout"),
                     tr("Pojav / Amethyst"),
                     ImportKind::TouchLayout,
@@ -1395,6 +1400,7 @@ impl MobileLauncher {
             ImportKind::ResourcePack => tr("Resource Pack"),
             ImportKind::ShaderPack => tr("Shader Pack"),
             ImportKind::Mod => tr("Mod"),
+            ImportKind::NativeBundle => tr("Native Build"),
             ImportKind::TouchLayout => tr("Touch Layout"),
         };
         let compact_v = avail_h < 280.0;

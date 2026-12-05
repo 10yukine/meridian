@@ -25,6 +25,34 @@ pub fn main_with(
     main_with_runtime(mods, slots, native, startup);
 }
 
+/// Load the packages beside the active Android library before installing its compiled entries.
+#[cfg(target_os = "android")]
+pub fn main_with_android_built_mods(
+    mods: Vec<mod_api::ModEntry>,
+    slots: &[crate::SlotListener],
+    built: &'static [mod_api::__private::native::BuiltMod],
+    startup: horizon_client::entry::Startup,
+) {
+    let library = std::env::var_os("MERIDIAN_GAME_LIBRARY")
+        .filter(|path| !path.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            eprintln!("Horizon: custom native library path is missing");
+            std::process::exit(1);
+        });
+    let Some(parent) = library.parent() else {
+        eprintln!("Horizon: custom native library has no parent directory");
+        std::process::exit(1);
+    };
+    let runtime =
+        horizon_mod_package::runtime::Runtime::load_from_roots(&[parent.join("mods")], built)
+            .unwrap_or_else(|error| {
+                eprintln!("Horizon: {error}");
+                std::process::exit(1);
+            });
+    main_with_runtime(mods, slots, runtime, startup);
+}
+
 /// Start the engine with an already validated native package [`Runtime`].
 pub fn main_with_runtime(
     mods: Vec<mod_api::ModEntry>,

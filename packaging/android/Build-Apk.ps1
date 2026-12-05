@@ -18,13 +18,14 @@ $cargoOutput = if ($env:CARGO_TARGET_DIR) {
 } else {
     Join-Path $root 'target'
 }
+$launcherToml = Join-Path $root 'crates/meridian-launcher/Cargo.toml'
+$crateVersion = [regex]::Match((Get-Content -LiteralPath $launcherToml -Raw), '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
+if (!$crateVersion) { throw 'Missing version in crates/meridian-launcher/Cargo.toml.' }
 
 if ($Release) {
     if ($VersionCode -lt 1 -or [string]::IsNullOrWhiteSpace($VersionName)) {
         throw 'Release builds require -VersionCode (a positive integer) and -VersionName.'
     }
-    $launcherToml = Join-Path $root 'crates/meridian-launcher/Cargo.toml'
-    $crateVersion = [regex]::Match((Get-Content -LiteralPath $launcherToml -Raw), '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
     if ($VersionName -ne $crateVersion) {
         throw "-VersionName $VersionName does not match the launcher version $crateVersion; bump version in crates/meridian-launcher/Cargo.toml first."
     }
@@ -77,6 +78,7 @@ if (!$LibraryPath) {
     $previousNdk = $env:ANDROID_NDK_HOME
     $previousClientId = $env:HORIZON_MSA_CLIENT_ID
     $previousRelease = $env:MERIDIAN_RELEASE
+    $previousGameBuildId = $env:MERIDIAN_GAME_BUILD_ID
     $previousWasmStd = $env:MERIDIAN_WASM_STD
     $previousLogicalZoom = $env:MERIDIAN_BUILTIN_LOGICAL_ZOOM
     $previousExportersZip = $env:MERIDIAN_EXPORTERS_ZIP
@@ -86,6 +88,13 @@ if (!$LibraryPath) {
         $env:ANDROID_NDK_HOME = $ndk
         # Release builds follow Minecraft's EULA (meridian-launcher RELEASE); dev builds stay open.
         $env:MERIDIAN_RELEASE = if ($Release) { '1' } else { $null }
+        # Native bundles are made from a committed source archive. A dirty APK cannot claim that identity.
+        $worktreeChanges = git status --porcelain
+        $env:MERIDIAN_GAME_BUILD_ID = if (!$worktreeChanges) {
+            (git rev-parse --verify HEAD).Trim()
+        } else {
+            $null
+        }
         if ($null -eq $previousClientId) {
             $env:HORIZON_MSA_CLIENT_ID = 'a3834636-8758-4bc7-9767-35c8ccc9d45d'
         } elseif ([string]::IsNullOrWhiteSpace($previousClientId)) {
@@ -189,6 +198,7 @@ if (!$LibraryPath) {
         $env:ANDROID_NDK_HOME = $previousNdk
         $env:HORIZON_MSA_CLIENT_ID = $previousClientId
         $env:MERIDIAN_RELEASE = $previousRelease
+        $env:MERIDIAN_GAME_BUILD_ID = $previousGameBuildId
         $env:MERIDIAN_WASM_STD = $previousWasmStd
         $env:MERIDIAN_BUILTIN_LOGICAL_ZOOM = $previousLogicalZoom
         $env:MERIDIAN_EXPORTERS_ZIP = $previousExportersZip
@@ -213,6 +223,9 @@ foreach ($segment in $segments) {
 }
 if (!((& $readelf --dyn-syms --wide $library) -match '\s+GLOBAL\s+DEFAULT\s+\d+\s+ANativeActivity_onCreate\s*$')) {
     throw 'The library does not export ANativeActivity_onCreate.'
+}
+if (!((& $readelf --dyn-syms --wide $library) -match '\s+GLOBAL\s+DEFAULT\s+\d+\s+meridian_on_create\s*$')) {
+    throw 'The library does not export meridian_on_create.'
 }
 
 if (!$OutputDirectory) { $OutputDirectory = Join-Path $cargoOutput 'android' }
@@ -256,19 +269,20 @@ try {
     javac --release 8 -nowarn '-Xlint:-options' -classpath $platform -d $classes $sources
     $compiled = (Get-ChildItem -LiteralPath $classes -Recurse -Filter *.class).FullName
     & $d8 --release --min-api 26 --lib $platform --output $work $compiled
-    $manifest = Join-Path $PSScriptRoot 'AndroidManifest.xml'
+    $manifest = Join-Path $work 'AndroidManifest.xml'
+    $xml = [xml](Get-Content -LiteralPath (Join-Path $PSScriptRoot 'AndroidManifest.xml') -Raw)
+    $android = 'http://schemas.android.com/apk/res/android'
+    $null = $xml.manifest.SetAttribute('versionName', $android, $crateVersion)
     if ($Release) {
-        $xml = [xml](Get-Content -LiteralPath $manifest -Raw)
-        $android = 'http://schemas.android.com/apk/res/android'
         $xml.manifest.SetAttribute('package', 'io.github.u10yukine.meridian')
         $null = $xml.manifest.SetAttribute('versionCode', $android, [string]$VersionCode)
-        $null = $xml.manifest.SetAttribute('versionName', $android, $VersionName)
         $null = $xml.manifest.application.SetAttribute('label', $android, 'Meridian')
         $null = $xml.manifest.application.SetAttribute('debuggable', $android, 'false')
         # The diagnostics provider's authority is the package's own (DiagnosticsProvider.java).
         $null = $xml.manifest.application.provider.SetAttribute('authorities', $android, 'io.github.u10yukine.meridian.diagnostics')
-        $manifest = Join-Path $work 'AndroidManifest.xml'
-        $xml.Save($manifest)
+    }
+    $xml.Save($manifest)
+    if ($Release) {
         if ((Get-Content -LiteralPath $manifest -Raw) -match '\.dev\b') { throw 'The release manifest still names the .dev package.' }
         $finalManifest = Get-Content -LiteralPath $manifest -Raw
         if ($finalManifest -match 'debuggable\s*=\s*"true"' -or $finalManifest -notmatch 'debuggable\s*=\s*"false"') { throw 'The release manifest is still debuggable.' }

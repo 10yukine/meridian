@@ -44,3 +44,20 @@ pub fn main() {
 pub use horizon_guest_stack::prepare_main as prepare_main_stack;
 /// Run an executable's whole `main` on a main thread stack the guest fits on.
 pub use horizon_guest_stack::run_main;
+
+/// Types used by the generated Android native-mod entry point.
+#[cfg(target_os = "android")]
+pub use horizon_mod_host::{BuiltMod, ModEntry, SlotListener};
+
+/// Start an Android game with the native inventory embedded in its custom library.
+#[cfg(target_os = "android")]
+pub fn main_with_android_built_mods(
+    mods: Vec<ModEntry>,
+    slots: &[SlotListener],
+    built: &'static [BuiltMod],
+) {
+    horizon_guest_stack::prepare_main();
+    horizon_mod_host::exit_if_compile_child();
+    let startup = horizon_client::entry::prepare();
+    horizon_mod_host::main_with_android_built_mods(mods, slots, built, startup);
+}

@@ -8,7 +8,6 @@
 
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
 
 /// `NativeActivity` entry point (`android.app.func_name = "meridian_on_create"`).
 ///
@@ -59,28 +58,11 @@ pub unsafe extern "C" fn meridian_on_create(
             return;
         }
         eprintln!(
-            "Meridian: MERIDIAN_GAME_LIBRARY lacked ANativeActivity_onCreate; falling back to bundled library"
+            "Meridian: MERIDIAN_GAME_LIBRARY lacked ANativeActivity_onCreate; refusing custom startup"
         );
+        std::process::exit(1);
     }
 
     // SAFETY: NativeActivity arguments passed directly through to bundled `ANativeActivity_onCreate`.
     unsafe { own(activity, saved_state, saved_state_size) };
-}
-
-/// Clears the crash-guard startup counter once `android_main` starts cleanly.
-pub fn mark_boot_healthy(home: &Path) {
-    let native_dir = home.join("native");
-    let Ok(current) = std::fs::read_to_string(native_dir.join("current")) else {
-        return;
-    };
-    let key = current.trim();
-    if key.is_empty()
-        || key == "."
-        || key == ".."
-        || key.contains('/')
-        || key.contains('\\')
-    {
-        return;
-    }
-    let _ = std::fs::remove_file(native_dir.join(key).join("tries"));
 }

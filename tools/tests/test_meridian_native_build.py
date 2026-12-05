@@ -476,8 +476,41 @@ class BundleAndStagingHelpersTests(unittest.TestCase):
             source_format="horizon",
         )
         rs = mnb.generate_native_mods_rs([(info, "meridian_native_mod_0")])
+        self.assertIn("pub(super) fn start()", rs)
+        self.assertIn("horizon_game::main_with_android_built_mods(entries(), &slots(), BUILT)", rs)
         self.assertIn('"alpha" => meridian_native_mod_0::hooks,', rs)
         self.assertIn('BuiltMod { id: "alpha", version: "0.1.0", side: mod_api::Side::Client }', rs)
+
+
+    def test_mixin_staging_and_crate_alias(self) -> None:
+        workspace = self.tmp / "workspace"
+        mod = self.tmp / "mod"
+        (mod / "src" / "mixins").mkdir(parents=True)
+        (mod / "src" / "mixins" / "hook.rs").write_text("mod_example::hook();", encoding="utf-8")
+        (mod / "icon.png").write_bytes(b"image")
+        (mod / "Cargo.toml").write_text('[package]\nname="mod-example"\nversion="1.0.0"\n', encoding="utf-8")
+        (mod / "horizon-mod.toml").write_text(
+            'id="example"\nversion="1.0.0"\n[native]\n'
+            '[[native.mixin]]\nid="hook"\ntarget="horizon_client::game::f"\nkind="HEAD"\nhelper="src/mixins/hook.rs"\n', encoding="utf-8")
+        info = mnb.inspect_path(mod)
+        staged = self.tmp / "mixins"
+        self.assertTrue(mnb._stage_mixins_inputs([(info, mod)], staged, "a" * 40))
+        self.assertEqual((staged / "example/src/mixins/hook.rs").read_text(), "mod_example::hook();")
+        self.assertFalse((staged / "example/icon.png").exists())
+        for name, lib in (("horizon-client", "src/lib.rs"), ("horizon-client-lib", "../horizon-client/src/client_lib.rs")):
+            crate = workspace / "crates" / name
+            crate.mkdir(parents=True)
+            (crate / "Cargo.toml").write_text(f'[package]\nname="{name}"\nversion="1.0.0"\n[lib]\npath="{lib}"\n', encoding="utf-8")
+        mnb._wire_mixin_dependencies(workspace, [(info, mod)])
+        for name in ("horizon-client", "horizon-client-lib"):
+            cargo = tomllib.loads((workspace / "crates" / name / "Cargo.toml").read_text())
+            self.assertEqual(cargo["dependencies"]["mod_example"]["package"], "mod-example")
+            self.assertEqual(cargo["dependencies"]["mod_example"]["path"], "../../native-mods/example")
+
+    def test_builtin_network_compiler_is_disabled(self) -> None:
+        self.assertEqual(mnb.DEFAULT_HOST, "127.0.0.1")
+        with self.assertRaisesRegex(mnb.ModBuildError, "Network compilation is disabled"):
+            mnb.create_server(host="0.0.0.0", meridian_commit="a" * 40)
 
 
 class ServeHTTPTests(unittest.TestCase):

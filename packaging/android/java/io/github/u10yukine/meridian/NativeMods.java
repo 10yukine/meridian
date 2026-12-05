@@ -13,12 +13,14 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import org.json.JSONException;
+import org.json.JSONObject;
 
 /**
  * Crash-guarded loader for a locally or LAN-compiled `libmeridian.so` installed under
  * {@code files/native/<key>/} and selected by {@code files/native/current}. A build is tied to
  * the app {@code version} and APK install {@code stamp}; if startup fails {@value #TRIES} times
- * before reaching {@code android_main}, it is set aside with a notice so the APK's bundled library
+ * before the first game frame is presented, it is set aside with a notice so the APK's bundled library
  * launches safely.
  */
 final class NativeMods {
@@ -66,6 +68,27 @@ final class NativeMods {
             return null;
         }
         File buildDir = new File(dir, key);
+        String buildProfile = read(new File(buildDir, "profile"));
+        String launch = read(new File(context.getFilesDir(), "launch.json"));
+        if (buildProfile == null || buildProfile.isEmpty() || launch == null) {
+            return null;
+        }
+        try {
+            JSONObject handoff = new JSONObject(launch);
+            Object profile = handoff.opt("profile");
+            Object session = handoff.opt("session");
+            Object name = handoff.opt("name");
+            if (!(profile instanceof String) || !buildProfile.equals(profile)
+                    || !buildProfile.matches("[a-z0-9-]{1,64}")
+                    || !(session instanceof Boolean)
+                    || (name != null && name != JSONObject.NULL
+                        && (!(name instanceof String)
+                            || !((String) name).matches("[A-Za-z0-9_]{1,16}")))) {
+                return null;
+            }
+        } catch (JSONException e) {
+            return null;
+        }
         File library = new File(buildDir, LIBRARY);
         try {
             File canonicalDir = buildDir.getCanonicalFile();
@@ -125,15 +148,6 @@ final class NativeMods {
             return Long.toString(info.lastUpdateTime) + ":" + Long.toString(versionCode);
         } catch (PackageManager.NameNotFoundException e) {
             return null;
-        }
-    }
-
-    /** Marks the active custom build as healthy once the native engine starts. */
-    static void started(Context context) {
-        File dir = nativeDir(context);
-        String key = read(new File(dir, "current"));
-        if (validKey(key)) {
-            new File(new File(dir, key), TRIES_FILE).delete();
         }
     }
 

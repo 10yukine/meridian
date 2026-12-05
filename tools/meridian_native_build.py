@@ -46,7 +46,7 @@ HORIZON_API_VERSION = "0.2"
 DEFAULT_GAME_VERSION = "26.3"
 DEFAULT_ABI = "arm64-v8a"
 DEFAULT_ANDROID_MIN_SDK = 26
-DEFAULT_HOST = "0.0.0.0"
+DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 7890
 
 MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
@@ -232,14 +232,18 @@ def _classify_mod(
     file_names: set[str],
 ) -> ModInfo:
     mod_id = str(table.get("id") or "")
-    if not mod_id:
-        raise ModBuildError("Manifest is missing `id`")
+    if not re.fullmatch(r"[a-z0-9_]{1,64}", mod_id) or re.fullmatch(
+        r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])", mod_id
+    ):
+        raise ModBuildError(f"Invalid manifest `id`: {mod_id!r}")
     name = str(table.get("name") or mod_id)
     raw_version = table.get("version")
     version = str(raw_version) if raw_version is not None else ""
-    if not version:
-        raise ModBuildError(f"{mod_id}: manifest is missing `version`")
+    if not re.fullmatch(r"[0-9][0-9A-Za-z.+-]*", version):
+        raise ModBuildError(f"{mod_id}: invalid manifest `version`: {version!r}")
     side = str(table.get("side") or "both")
+    if side not in ("client", "server", "both"):
+        raise ModBuildError(f"{mod_id}: invalid manifest `side`: {side!r}")
 
     issues: list[str] = []
     if source_format == "sunrise":
@@ -622,6 +626,8 @@ def normalize_mod_dir(
         source_format = "sunrise" if has_s else "horizon"
         files: dict[str, bytes] = {}
         for item in src_path.rglob("*"):
+            if item.is_symlink():
+                raise ModSecurityError(f"Symlink in mod directory: {item}")
             if not item.is_file():
                 continue
             rel = item.relative_to(src_path)
@@ -810,7 +816,16 @@ def _default_cache_dir(target_dir: Path) -> Path:
 def _cargo_target_dir(root: Path) -> Path:
     if env := os.environ.get("CARGO_TARGET_DIR"):
         return Path(env).resolve()
-    return (root / "target").resolve()
+    # A linked worktree shares the primary checkout's Cargo target directory.
+    try:
+        common = subprocess.check_output(
+            ["git", "-C", str(root), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return (root / "target").resolve()
+    return Path(common).resolve().parent / "target"
 
 
 def _head_commit(root: Path) -> str:
@@ -826,7 +841,7 @@ def _apk_version(root: Path) -> str:
     return str(data["package"]["version"])
 
 
-def ensure_horizon_mixins(root: Path, cache_dir: Path) -> Path:
+def ensure_horizon_mixins(root: Path, cache_dir: Path, target_dir: Path) -> Path:
     """Return path to patched horizon-mixins binary at MIXINS_REV, building from source if needed."""
     patch_file = root / MIXINS_PATCH_REL
     patch_text = patch_file.read_text(encoding="utf-8")
@@ -867,6 +882,7 @@ def ensure_horizon_mixins(root: Path, cache_dir: Path) -> Path:
         cli_dir = top / "crates" / "horizon-mixins-cli"
         subprocess.run(
             ["cargo", "install", "--locked", "--path", str(cli_dir), "--root", str(tool_dir)],
+            env={**os.environ, "CARGO_TARGET_DIR": str(target_dir)},
             check=True,
         )
 
@@ -910,6 +926,8 @@ def _stage_mixins_inputs(mod_dirs: list[tuple[ModInfo, Path]], mixins_dir: Path,
         native = manifest.get("native")
         if not isinstance(native, dict):
             continue
+        if native.get("loop") or manifest.get("inject"):
+            raise ModBuildError(f"{info.id}: loop and injection-point registrations require a different native build route")
         mixin_rows = native.get("mixin") or []
         bridge_rows = native.get("bridge") or []
         state_rows = native.get("state") or []
@@ -920,13 +938,21 @@ def _stage_mixins_inputs(mod_dirs: list[tuple[ModInfo, Path]], mixins_dir: Path,
         needs_apply = True
         dest = mixins_dir / info.id
         dest.mkdir(parents=True, exist_ok=True)
+        helpers = {row.get(key) for rows in (mixin_rows, module_rows, bridge_rows, state_rows)
+                   for row in rows if isinstance(row, dict) for key in ("helper", "source")}
         for item in mod_dir.rglob("*"):
+            if item.is_symlink():
+                raise ModSecurityError(f"Symlink in staged mod: {item}")
             if not item.is_file():
                 continue
             rel = item.relative_to(mod_dir)
             if set(rel.parts).intersection(IGNORED_MOD_DIRS):
                 continue
-            if rel.as_posix() == "horizon-mod.toml":
+            name = rel.as_posix()
+            source = (name in ("Cargo.toml", "Cargo.lock", "build.rs")
+                      or (name.startswith("src/") and name.endswith((".rs", ".toml")))
+                      or ("/" not in name and name.startswith(("README", "LICENSE", "LICENCE", "COPYING", "NOTICE"))))
+            if not source and name not in helpers:
                 continue
             out_file = dest / rel
             out_file.parent.mkdir(parents=True, exist_ok=True)
@@ -990,7 +1016,10 @@ def generate_native_mods_rs(
         "}\n\n"
         "pub static BUILT: &[mod_api::__private::native::BuiltMod] = &[\n"
         f"{built_lines}"
-        "];\n"
+        "];\n\n"
+        "pub(super) fn start() {\n"
+        "    horizon_game::main_with_android_built_mods(entries(), &slots(), BUILT);\n"
+        "}\n"
     )
 
 
@@ -1026,6 +1055,46 @@ def _rewrite_mod_cargo_for_workspace(mod_dir: Path, crates_rel_prefix: str) -> s
 
     cargo_path.write_text(dump_toml(cargo), encoding="utf-8", newline="\n")
     return pkg_name
+
+
+def _wire_mixin_dependencies(workspace: Path, mods: Sequence[tuple[ModInfo, Path]]) -> None:
+    """Expose each mod under its real Rust library name to patched game crates."""
+    manifests = list((workspace / "crates").glob("*/Cargo.toml"))
+    for info, mod_dir in mods:
+        manifest = tomllib.loads((mod_dir / "horizon-mod.toml").read_text(encoding="utf-8"))
+        native = manifest.get("native", {})
+        targets = {str(row.get("target", "")).split("::", 1)[0]
+                   for row in native.get("mixin", []) if isinstance(row, dict)}
+        if not targets:
+            continue
+        cargo = tomllib.loads((mod_dir / "Cargo.toml").read_text(encoding="utf-8"))
+        package = cargo["package"]["name"]
+        alias = cargo.get("lib", {}).get("name", package.replace("-", "_"))
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", alias):
+            raise ModBuildError(f"{info.id}: invalid Rust library name {alias!r}")
+        matched = set()
+        for path in manifests:
+            game_cargo = tomllib.loads(path.read_text(encoding="utf-8"))
+            game_package = game_cargo.get("package", {}).get("name", "")
+            lib_path = game_cargo.get("lib", {}).get("path", "")
+            changed = False
+            for target in targets:
+                source_dir = workspace / "crates" / target.replace("_", "-")
+                shared = lib_path and (path.parent / lib_path).resolve().is_relative_to(source_dir.resolve())
+                if game_package.replace("-", "_") != target and not shared:
+                    continue
+                matched.add(target)
+                deps = game_cargo.setdefault("dependencies", {})
+                rel = os.path.relpath(workspace / "native-mods" / info.id, path.parent).replace("\\", "/")
+                dep = {"package": package, "path": rel}
+                if alias in deps and deps[alias] != dep:
+                    raise ModBuildError(f"{info.id}: dependency alias {alias} conflicts in {path}")
+                deps[alias] = dep
+                changed = True
+            if changed:
+                path.write_text(dump_toml(game_cargo), encoding="utf-8", newline="\n")
+        if targets - matched:
+            raise ModBuildError(f"{info.id}: no workspace crate for mixin targets {sorted(targets - matched)}")
 
 
 def _package_hmod_from_dir(mod_dir: Path, out_hmod: Path) -> Path:
@@ -1200,10 +1269,9 @@ def _build_native(
     out_dir.mkdir(parents=True, exist_ok=True)
     cache_dir = _default_cache_dir(target_dir)
     commit = _head_commit(root)
-    apk_ver = _apk_version(root)
     repin_commit = commit if repin else None
 
-    mixins_tool = ensure_horizon_mixins(root, cache_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(dir=cache_dir if cache_dir.exists() else target_dir) as tmp:
         tmp_path = Path(tmp)
@@ -1223,6 +1291,10 @@ def _build_native(
                 repin_commit=repin_commit,
                 mixins_rev=MIXINS_REV,
             )
+            if info.kind not in ("native-api", "native-mixin", "native-state"):
+                raise ModBuildError(f"{info.id}: expected a native Rust source package, got {info.kind}")
+            if info.pinned_commit != commit or (info.has_mixins and info.pinned_mixins != MIXINS_REV):
+                raise ModBuildError(f"{info.id}: native source is pinned to a different game or mixin build")
             if info.id in seen_ids:
                 raise ModBuildError(f"Duplicate mod id: {info.id}")
             seen_ids.add(info.id)
@@ -1231,6 +1303,7 @@ def _build_native(
 
         clean_src = tmp_path / "source"
         _export_clean_source(root, clean_src, commit)
+        apk_ver = _apk_version(clean_src)
 
         # Stub crates/meridian-android/src/lib.rs during horizon-mixins planning to avoid E_TARGET_AMBIGUOUS.
         android_lib = clean_src / "crates" / "meridian-android" / "src" / "lib.rs"
@@ -1242,6 +1315,7 @@ def _build_native(
         applied_src = tmp_path / "applied"
         needs_apply = _stage_mixins_inputs(normalized_mods, mixins_in, commit)
         if needs_apply:
+            mixins_tool = ensure_horizon_mixins(clean_src, cache_dir, target_dir)
             subprocess.run(
                 [
                     str(mixins_tool),
@@ -1270,13 +1344,15 @@ def _build_native(
         rust_mods: list[tuple[ModInfo, str, str, str]] = []
         for idx, (info, mod_work) in enumerate(normalized_mods):
             if not (mod_work / "Cargo.toml").is_file():
-                continue
+                raise ModBuildError(f"{info.id}: native package is missing Cargo.toml")
             mod_dest = native_mods_root / info.id
             shutil.copytree(mod_work, mod_dest)
             pkg_name = _rewrite_mod_cargo_for_workspace(mod_dest, "../../crates")
             dep_alias = f"meridian_native_mod_{idx}"
             mods_meta.append((info, dep_alias))
             rust_mods.append((info, dep_alias, pkg_name, f"../../native-mods/{info.id}"))
+
+        _wire_mixin_dependencies(applied_src, normalized_mods)
 
         if mode == "android":
             gen_rs = generate_native_mods_rs(mods_meta)
@@ -1292,11 +1368,12 @@ def _build_native(
                 t_deps[dep_alias] = {"package": pkg_name, "path": rel_path}
             android_cargo_path.write_text(dump_toml(android_cargo), encoding="utf-8")
 
-        build_dir = cache_dir / f"stage-{mode}"
-        sync_tree_incremental(applied_src, build_dir, exclude_top=("target",))
+        build_dir = applied_src
 
         env = dict(os.environ)
         env["CARGO_TARGET_DIR"] = str(target_dir)
+        env["HORIZON_GAME_BUILD_ID"] = commit
+        env["MERIDIAN_GAME_BUILD_ID"] = commit
 
         mods_json = [
             {
@@ -1774,7 +1851,9 @@ def create_server(
     abi: str = DEFAULT_ABI,
     builder_fn: BuilderFn | None = None,
 ) -> NativeBuildHTTPServer:
-    """Create a configured LAN build server without starting its blocking loop."""
+    """Create a server with an explicitly supplied isolated/test builder."""
+    if builder_fn is None:
+        raise ModBuildError("Network compilation is disabled until an isolated executor is available; use the local build command")
     if meridian_commit is None:
         root = repo or repo_root()
         meridian_commit = _head_commit(root)

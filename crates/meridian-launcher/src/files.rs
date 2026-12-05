@@ -964,6 +964,19 @@ pub fn classify_staged_file(
     let mut archive = ZipArchive::new(BufReader::new(file))
         .map_err(|e| format!("Unsupported file (not a valid ZIP/archive): {e}"))?;
 
+    if lower.ends_with(".mnbundle") {
+        let mut has_file = |name| archive.by_name(name).is_ok_and(|entry| !entry.is_dir());
+        if !(has_file("build.json") || has_file("manifest.json")) || !has_file("libmeridian.so") {
+            return Err("Native build is missing its manifest or libmeridian.so.".into());
+        }
+        return Ok(StagedFile {
+            kind: crate::ImportKind::NativeBundle,
+            display_name: display_name.to_owned(),
+            detail: "Native mod build".into(),
+            replaces: false,
+        });
+    }
+
     let mut has_manifest = false;
     let mut has_nested_manifest = false;
     let mut has_legacy_native = false;
@@ -1404,6 +1417,23 @@ mod tests {
                 .unwrap()
                 .kind,
             crate::ImportKind::ShaderPack
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn native_build_open_with_requires_a_manifest_and_library() {
+        let root = scratch();
+        let bundle = root.join("incoming.zip");
+        make_zip(&bundle, &[("build.json", b"{}")]);
+        assert!(classify_staged_file(&bundle, "test.mnbundle", &root).is_err());
+        make_zip(
+            &bundle,
+            &[("build.json", b"{}"), ("libmeridian.so", b"stub")],
+        );
+        assert_eq!(
+            classify_staged_file(&bundle, "test.mnbundle", &root).unwrap().kind,
+            crate::ImportKind::NativeBundle
         );
         fs::remove_dir_all(root).unwrap();
     }

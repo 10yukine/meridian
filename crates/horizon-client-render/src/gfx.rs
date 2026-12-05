@@ -12440,6 +12440,17 @@ impl Renderer {
                 startup_step(format_args!("presenting the first frame"));
             }
             self.queue.present(surface_frame);
+            #[cfg(target_os = "android")]
+            {
+                static PRESENTED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !PRESENTED.swap(true, std::sync::atomic::Ordering::Relaxed)
+                    && let Some(library) = std::env::var_os("MERIDIAN_GAME_LIBRARY")
+                    && let Some(dir) = std::path::Path::new(&library).parent()
+                {
+                    let _ = std::fs::remove_file(dir.join("tries"));
+                }
+            }
             if self.hdr.is_some()
                 && let Some(marker) = self.hdr_marker.take()
             {

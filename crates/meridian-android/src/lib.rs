@@ -14,6 +14,7 @@ use winit::platform::android::activity::AndroidApp;
 
 mod activity;
 mod input;
+mod generated_native_mods;
 mod native_mods;
 mod perf;
 
@@ -77,7 +78,11 @@ fn carry_file(path: &Path, bytes: &[u8]) -> Option<std::path::PathBuf> {
 /// Writes [`WASM_STD`] into `home` when that folder's copy differs, and returns its path.
 /// `horizon-mod-wasm` reads it there: on Android there is no file beside the executable.
 fn carry_wasm_std(home: &Path) -> Option<std::path::PathBuf> {
-    carry_file(&home.join("horizon-wasm-std.wasm"), WASM_STD)
+    let path = home.join("horizon-wasm-std.wasm");
+    if WASM_STD.is_empty() && std::env::var_os("MERIDIAN_GAME_LIBRARY").is_some() {
+        return path.is_file().then_some(path);
+    }
+    carry_file(&path, WASM_STD)
 }
 
 /// Writes built-in mod packages into `<home>/builtin-mods` when missing or updated.
@@ -230,7 +235,6 @@ fn android_main(app: AndroidApp) {
         eprintln!("Meridian: Android gave the app no internal data folder");
         return;
     };
-    native_mods::mark_boot_healthy(&home);
     let tmp = home.join("tmp");
     if let Err(error) = std::fs::create_dir_all(&tmp).and_then(|()| std::env::set_current_dir(&home)) {
         eprintln!("Meridian: cannot use {}: {error}", home.display());
@@ -300,7 +304,7 @@ fn android_main(app: AndroidApp) {
                 GAME_RUNNING.store(true, Relaxed);
                 // SAFETY: registers a plain function, which libc calls as the process exits.
                 unsafe { atexit(back_to_launcher) };
-                horizon_game::main();
+                generated_native_mods::start();
                 GAME_RUNNING.store(false, Relaxed);
                 launch::game_ended(&home);
             }

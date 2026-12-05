@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{self, BufReader, Read, Write},
+    io::{self, BufReader, Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
 };
 use zip::ZipArchive;
@@ -28,6 +28,7 @@ fn default_entry_type() -> String {
 pub struct NativeModEntry {
     pub id: String,
     pub version: String,
+    pub side: String,
     #[serde(default = "default_mod_kind")]
     pub kind: String,
 }
@@ -95,7 +96,9 @@ pub fn validate_build_server_url(raw: &str) -> Result<String, String> {
         .ok_or_else(|| "Build server URL must start with http:// or https://.".to_owned())?;
     let host_port = rest.split('/').next().unwrap_or_default();
     if rest.contains('?') || rest.contains('#') || rest.contains('@') {
-        return Err("Build server URL must contain only scheme, host, and optional port/path.".into());
+        return Err(
+            "Build server URL must contain only scheme, host, and optional port/path.".into(),
+        );
     }
     let host = if let Some(after_bracket) = host_port.strip_prefix('[') {
         let Some((v6, rem)) = after_bracket.split_once(']') else {
@@ -277,10 +280,6 @@ fn write_atomic_file(dest: &Path, bytes: &[u8]) -> Result<(), String> {
         let _ = fs::remove_file(&part);
         return Err(format!("{}: {e}", dest.display()));
     }
-    #[cfg(windows)]
-    if dest.exists() {
-        let _ = fs::remove_file(dest);
-    }
     fs::rename(&part, dest).map_err(|e| {
         let _ = fs::remove_file(&part);
         format!("{}: {e}", dest.display())
@@ -290,26 +289,79 @@ fn write_atomic_file(dest: &Path, bytes: &[u8]) -> Result<(), String> {
 fn unique_staging_dir(parent: &Path, prefix: &str) -> Result<PathBuf, String> {
     fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     let mut nonce = [0u8; 8];
-    let _ = getrandom::fill(&mut nonce);
+    getrandom::fill(&mut nonce).map_err(|e| format!("Could not create staging name: {e}"))?;
     let dir = parent.join(format!("{prefix}-{:016x}", u64::from_ne_bytes(nonce)));
-    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     Ok(dir)
 }
 
-#[derive(Deserialize)]
-struct DynamicManifest {
-    libraries: Vec<DynamicLibraryRow>,
+fn profile_id(app_root: &Path, profile_home: &Path) -> Result<String, String> {
+    let root = fs::canonicalize(app_root).map_err(|e| format!("Invalid app root: {e}"))?;
+    let home = fs::canonicalize(profile_home).map_err(|e| format!("Invalid profile home: {e}"))?;
+    if home == root {
+        return Ok("vanilla".into());
+    }
+    let profiles = root.join("profiles");
+    let relative = home
+        .strip_prefix(&profiles)
+        .map_err(|_| "Profile is outside app profiles.".to_owned())?;
+    let id = relative
+        .to_str()
+        .filter(|id| {
+            !id.is_empty()
+                && id.len() <= 64
+                && *id != "vanilla"
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+        .ok_or_else(|| "Invalid profile directory.".to_owned())?;
+    Ok(id.to_owned())
 }
 
-#[derive(Deserialize)]
-struct DynamicLibraryRow {
-    file: String,
-    #[serde(default)]
-    sha256: String,
+fn trusted_bundle_digest(file: &mut File, app_root: &Path) -> Result<String, String> {
+    let mut hash = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut size = 0u64;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("Could not hash native bundle: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        size += n as u64;
+        if size > MAX_BUNDLE_BYTES {
+            return Err("Native bundle is larger than 512 MiB.".into());
+        }
+        hash.update(&buf[..n]);
+    }
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("Could not rewind native bundle: {e}"))?;
+    let digest = format!("{:x}", hash.finalize());
+    let path = app_root.join("native/trusted-sha256.txt");
+    let approvals = fs::read_to_string(&path).map_err(|_| {
+        format!(
+            "Native bundle must be independently approved by a developer: add its SHA-256 to {}.",
+            path.display()
+        )
+    })?;
+    if !approvals.lines().any(|line| {
+        line.len() == 64
+            && line
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && line == digest
+    }) {
+        return Err(format!(
+            "Native bundle SHA-256 {digest} is not independently approved. Add it to {} after verifying it through a trusted developer channel.",
+            path.display()
+        ));
+    }
+    Ok(digest)
 }
 
-/// Validates and installs a `.mnbundle` archive into `<app_root>/native/<key>/` (for
-/// `full_library`) or `<profile_home>/native-libs/` (for `dynamic_dir`).
+/// Validates and installs an independently approved full-library bundle.
 pub fn import_native_bundle(
     bundle_path: &Path,
     app_root: &Path,
@@ -317,13 +369,33 @@ pub fn import_native_bundle(
     current_version: &str,
     apk_stamp: Option<&str>,
 ) -> Result<NativeBuildRecord, String> {
+    import_native_bundle_for_build(
+        bundle_path,
+        app_root,
+        profile_home,
+        current_version,
+        apk_stamp,
+        option_env!("MERIDIAN_GAME_BUILD_ID"),
+    )
+}
+
+fn import_native_bundle_for_build(
+    bundle_path: &Path,
+    app_root: &Path,
+    profile_home: &Path,
+    current_version: &str,
+    apk_stamp: Option<&str>,
+    expected_engine_id: Option<&str>,
+) -> Result<NativeBuildRecord, String> {
     let meta =
         fs::metadata(bundle_path).map_err(|e| format!("Could not read native bundle: {e}"))?;
     if meta.len() > MAX_BUNDLE_BYTES {
         return Err("Native bundle is larger than 512 MiB.".into());
     }
-    let file =
+    let mut file =
         File::open(bundle_path).map_err(|e| format!("Could not open native bundle: {e}"))?;
+    let bundle_digest = trusted_bundle_digest(&mut file, app_root)?;
+    let profile_id = profile_id(app_root, profile_home)?;
     let mut archive = ZipArchive::new(BufReader::new(file))
         .map_err(|e| format!("Invalid native bundle ZIP: {e}"))?;
 
@@ -331,6 +403,7 @@ pub fn import_native_bundle(
         return Err("Native bundle contains too many entries.".into());
     }
 
+    let mut names = std::collections::HashSet::new();
     let mut total_unpacked = 0u64;
     for i in 0..archive.len() {
         let entry = archive
@@ -339,7 +412,11 @@ pub fn import_native_bundle(
         let name = entry
             .name()
             .map_err(|e| format!("Invalid bundle entry name: {e}"))?;
-        validate_bundle_entry_path(&name)?;
+        let parts = validate_bundle_entry_path(&name)?;
+        let canonical = parts.join("/");
+        if canonical != name || !names.insert(canonical.to_ascii_lowercase()) {
+            return Err(format!("Duplicate or non-canonical bundle path: {name}"));
+        }
         if entry.unix_mode().unwrap_or_default() & 0o170000 == 0o120000 {
             return Err(format!("Symbolic link in native bundle: {name}"));
         }
@@ -351,7 +428,8 @@ pub fn import_native_bundle(
         }
     }
 
-    let raw_manifest = match read_bounded_entry(&mut archive, "manifest.json", MAX_METADATA_BYTES)? {
+    let raw_manifest = match read_bounded_entry(&mut archive, "manifest.json", MAX_METADATA_BYTES)?
+    {
         Some(bytes) => bytes,
         None => read_bounded_entry(&mut archive, "build.json", MAX_METADATA_BYTES)?
             .ok_or_else(|| "Native bundle is missing manifest.json / build.json.".to_owned())?,
@@ -368,16 +446,54 @@ pub fn import_native_bundle(
         record.entry_type = "full_library".to_owned();
     }
 
+    if record.meridian_version != current_version || record.meridian_version.is_empty() {
+        return Err("Native bundle APK version does not match this APK.".into());
+    }
+    let engine_id = expected_engine_id
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "This APK has no engine build ID; native bundles cannot be verified.".to_owned()
+        })?;
+    if record.horizon_rev != engine_id {
+        return Err("Native bundle engine commit does not match this APK.".into());
+    }
+    if record.abi != "arm64-v8a" {
+        return Err("Native bundle ABI is not arm64-v8a.".into());
+    }
+
     match record.entry_type.as_str() {
         "full_library" => {
+            let stamp = apk_stamp
+                .filter(|stamp| !stamp.is_empty())
+                .ok_or("The APK installation stamp is unavailable.")?;
+            if record.mods.is_empty() {
+                return Err("Native bundle does not list any compiled mods.".into());
+            }
             let expected_sha = valid_sha256_hex(&record.library_sha256).ok_or_else(|| {
                 "Native bundle manifest has invalid library_sha256.".to_owned()
             })?;
             record.library_sha256 = expected_sha.clone();
-            let key = &expected_sha[..16];
+            let key = format!("{:x}", Sha256::digest(format!("{bundle_digest}\n{profile_id}\n{stamp}")));
+            let mut expected_paths = std::collections::HashSet::new();
+            expected_paths.insert("libmeridian.so".to_owned());
+            expected_paths.insert(if names.contains("manifest.json") { "manifest.json".to_owned() } else { "build.json".to_owned() });
+            for item in &record.mods {
+                if item.id.is_empty() || item.id.len() > 64 || !item.id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') {
+                    return Err(format!("Invalid native mod ID: {}", item.id));
+                }
+                if !matches!(item.side.as_str(), "client" | "server" | "both") {
+                    return Err(format!("Invalid side for native mod {}.", item.id));
+                }
+                if !expected_paths.insert(format!("mods/{}.hmod", item.id)) {
+                    return Err(format!("Duplicate native mod ID: {}", item.id));
+                }
+            }
+            if names != expected_paths {
+                return Err("Native bundle contains missing or unexpected files.".into());
+            }
             let native_root = app_root.join("native");
             let staging = unique_staging_dir(&native_root, ".staging")?;
-            let target_dir = native_root.join(key);
+            let target_dir = native_root.join(&key);
 
             let stage_res = (|| -> Result<(), String> {
                 extract_and_verify_sha256(
@@ -387,16 +503,37 @@ pub fn import_native_bundle(
                     &expected_sha,
                     MAX_UNPACKED_BYTES,
                 )?;
+                let mods_dir = staging.join("mods");
+                fs::create_dir_all(&mods_dir).map_err(|e| format!("Could not create mods directory: {e}"))?;
+                for item in &record.mods {
+                    let path = mods_dir.join(format!("{}.hmod", item.id));
+                    let name = format!("mods/{}.hmod", item.id);
+                    let bytes = read_bounded_entry(&mut archive, &name, MAX_UNPACKED_BYTES)?
+                        .ok_or_else(|| format!("Missing {name}."))?;
+                    fs::write(&path, bytes).map_err(|e| format!("Could not stage {name}: {e}"))?;
+                    let package = horizon_mod_package::manifest::Package::read(&path)
+                        .map_err(|e| format!("Invalid {name}: {e}"))?;
+                    let manifest = package.manifest;
+                    let side = match manifest.side {
+                        horizon_mod_package::manifest::Side::Client => "client",
+                        horizon_mod_package::manifest::Side::Server => "server",
+                        horizon_mod_package::manifest::Side::Both => "both",
+                        _ => return Err(format!("Unsupported side in {name}.")),
+                    };
+                    if manifest.id != item.id || manifest.version != item.version || side != item.side || manifest.native.is_none() {
+                        return Err(format!("Native mod package {name} does not match its build record."));
+                    }
+                }
+                fs::write(staging.join("profile"), profile_id.as_bytes())
+                    .map_err(|e| format!("Could not write profile marker: {e}"))?;
                 let canonical_manifest = serde_json::to_vec_pretty(&record)
                     .map_err(|e| format!("Could not encode manifest.json: {e}"))?;
                 fs::write(staging.join("manifest.json"), canonical_manifest)
                     .map_err(|e| format!("Could not write manifest.json: {e}"))?;
                 fs::write(staging.join("for"), current_version.as_bytes())
                     .map_err(|e| format!("Could not write build version marker: {e}"))?;
-                if let Some(stamp) = apk_stamp {
-                    fs::write(staging.join("apk"), stamp.as_bytes())
-                        .map_err(|e| format!("Could not write APK stamp marker: {e}"))?;
-                }
+                fs::write(staging.join("apk"), stamp.as_bytes())
+                    .map_err(|e| format!("Could not write APK stamp marker: {e}"))?;
                 Ok(())
             })();
             if let Err(e) = stage_res {
@@ -405,7 +542,8 @@ pub fn import_native_bundle(
             }
 
             if target_dir.exists() {
-                let _ = fs::remove_dir_all(&target_dir);
+                let _ = fs::remove_dir_all(&staging);
+                return Err("This native bundle is already installed; clear its directory before reinstalling.".into());
             }
             if let Err(e) = fs::rename(&staging, &target_dir) {
                 let _ = fs::remove_dir_all(&staging);
@@ -414,68 +552,15 @@ pub fn import_native_bundle(
                     target_dir.display()
                 ));
             }
-            write_atomic_file(&native_root.join("current"), key.as_bytes())?;
+            if let Err(error) = write_atomic_file(&native_root.join("current"), key.as_bytes()) {
+                let _ = fs::remove_dir_all(&target_dir);
+                return Err(error);
+            }
             let _ = fs::remove_file(native_root.join("notice"));
             Ok(record)
         }
-        "dynamic_dir" => {
-            let native_mods_bytes =
-                read_bounded_entry(&mut archive, "native-mods.json", MAX_METADATA_BYTES)?
-                    .ok_or_else(|| {
-                        "Dynamic native bundle is missing native-mods.json.".to_owned()
-                    })?;
-            let manifest: DynamicManifest = serde_json::from_slice(&native_mods_bytes)
-                .map_err(|e| format!("Invalid native-mods.json in bundle: {e}"))?;
-            let libs_dir = profile_home.join("native-libs");
-            let staging = unique_staging_dir(profile_home, ".native-libs-staging")?;
-
-            let stage_res = (|| -> Result<(), String> {
-                fs::write(staging.join("native-mods.json"), &native_mods_bytes)
-                    .map_err(|e| format!("Could not write native-mods.json: {e}"))?;
-                let canonical_manifest = serde_json::to_vec_pretty(&record)
-                    .map_err(|e| format!("Could not encode manifest.json: {e}"))?;
-                fs::write(staging.join("manifest.json"), canonical_manifest)
-                    .map_err(|e| format!("Could not write manifest.json: {e}"))?;
-                for lib in &manifest.libraries {
-                    if !valid_single_filename(&lib.file) {
-                        return Err(format!(
-                            "Invalid library filename in native-mods.json: {}",
-                            lib.file
-                        ));
-                    }
-                    let expected = valid_sha256_hex(&lib.sha256).ok_or_else(|| {
-                        format!(
-                            "Invalid SHA-256 for {} in native-mods.json.",
-                            lib.file
-                        )
-                    })?;
-                    extract_and_verify_sha256(
-                        &mut archive,
-                        &lib.file,
-                        &staging.join(&lib.file),
-                        &expected,
-                        MAX_UNPACKED_BYTES,
-                    )?;
-                }
-                Ok(())
-            })();
-            if let Err(e) = stage_res {
-                let _ = fs::remove_dir_all(&staging);
-                return Err(e);
-            }
-
-            if libs_dir.exists() {
-                let _ = fs::remove_dir_all(&libs_dir);
-            }
-            if let Err(e) = fs::rename(&staging, &libs_dir) {
-                let _ = fs::remove_dir_all(&staging);
-                return Err(format!(
-                    "Could not install dynamic native libraries into {}: {e}",
-                    libs_dir.display()
-                ));
-            }
-            Ok(record)
-        }
+        // ponytail: Dynamic libraries lack equivalent package/profile checks; enable after parity is implemented.
+        "dynamic_dir" => Err("Dynamic native bundles are not supported until package and profile verification is available.".into()),
         other => Err(format!("Unsupported native bundle entry_type {other:?}.")),
     }
 }
@@ -550,131 +635,100 @@ mod tests {
     }
 
     #[test]
-    fn imports_verifies_reads_and_clears_full_library_bundle() {
-        let root = scratch("valid");
-        let app_root = root.join("app");
-        let profile = root.join("profile");
-        let so_bytes = b"\x7fELFfake-arm64-meridian-binary";
-        let sha = sha256_hex(so_bytes);
-
-        let record = NativeBuildRecord {
-            format_version: 1,
-            target: "aarch64-linux-android".into(),
-            abi: "arm64-v8a".into(),
-            meridian_version: "0.1.4".into(),
-            horizon_rev: "deadbeef".into(),
-            mods: vec![NativeModEntry {
-                id: "universal_viewer".into(),
-                version: "0.2.2".into(),
-                kind: "native".into(),
-            }],
-            library_sha256: sha.clone(),
-            entry_type: "full_library".into(),
-        };
-        let manifest_json = serde_json::to_vec(&record).unwrap();
-        let bundle = root.join("test.mnbundle");
-        write_zip(
-            &bundle,
-            &[
-                ("manifest.json", &manifest_json),
-                ("libmeridian.so", so_bytes),
-            ],
+    fn bundle_requires_independent_approval_and_preserves_current() {
+        let root = scratch("approval");
+        let native = root.join("native");
+        fs::create_dir_all(&native).unwrap();
+        fs::write(native.join("current"), "existing").unwrap();
+        let bundle = root.join("bundle.mnbundle");
+        write_zip(&bundle, &[("build.json", b"{}")]);
+        let digest = sha256_hex(&fs::read(&bundle).unwrap());
+        let err = import_native_bundle(&bundle, &root, &root, "1", None).unwrap_err();
+        assert!(err.contains("independently approved"));
+        fs::write(native.join("trusted-sha256.txt"), digest.to_uppercase()).unwrap();
+        assert!(
+            import_native_bundle(&bundle, &root, &root, "1", None)
+                .unwrap_err()
+                .contains("independently approved")
         );
-
-        let installed =
-            import_native_bundle(&bundle, &app_root, &profile, "0.1.4", Some("123:4")).unwrap();
-        assert_eq!(installed, record);
-
-        let status = read_native_status(&app_root);
-        let expected_key = &sha[..16];
-        assert_eq!(status.active_key.as_deref(), Some(expected_key));
-        assert_eq!(status.record.as_ref(), Some(&record));
-        assert_eq!(status.notice, None);
-
-        let key_dir = app_root.join("native").join(expected_key);
-        assert_eq!(fs::read(key_dir.join("libmeridian.so")).unwrap(), so_bytes);
-        assert_eq!(fs::read_to_string(key_dir.join("for")).unwrap(), "0.1.4");
-        assert_eq!(fs::read_to_string(key_dir.join("apk")).unwrap(), "123:4");
-
-        clear_active_native_build(&app_root).unwrap();
-        let cleared = read_native_status(&app_root);
-        assert_eq!(cleared.active_key, None);
-        assert_eq!(cleared.record, None);
-
+        fs::write(native.join("trusted-sha256.txt"), digest).unwrap();
+        assert!(import_native_bundle(&bundle, &root, &root, "1", None).is_err());
+        assert_eq!(
+            fs::read_to_string(native.join("current")).unwrap(),
+            "existing"
+        );
+        assert_eq!(profile_id(&root, &root).unwrap(), "vanilla");
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn accepts_build_json_schema_from_meridian_native_build() {
-        let root = scratch("build-json");
-        let app_root = root.join("app");
-        let profile = root.join("profile");
-        let so_bytes = b"\x7fELFfrom-python-builder";
-        let sha = sha256_hex(so_bytes);
-        let build_json = format!(
-            r#"{{"schema":1,"meridian_commit":"9c2a1d14","apk_version":"0.1.4","abi":"arm64-v8a","library":"libmeridian.so","sha256":"{sha}","mods":[{{"id":"zoom","version":"1.0.0"}}]}}"#
+    fn approved_bundle_checks_identity_and_installs_atomically() {
+        let root = scratch("identity");
+        let native = root.join("native");
+        fs::create_dir_all(&native).unwrap();
+        fs::write(native.join("current"), "old").unwrap();
+        let library = b"library";
+        let revision = "a".repeat(40);
+        let mod_manifest = format!(
+            "id='fixture'\nname='Fixture'\nversion='1.0.0'\napi='0.2'\nside='client'\ncapabilities=['registries']\n[native]\ngame='26.3'\nhorizon='{revision}'\nmixins='{revision}'\n"
         );
-        let bundle = root.join("py.mnbundle");
+        let package = root.join("fixture.hmod");
+        write_zip(
+            &package,
+            &[
+                ("horizon-mod.toml", mod_manifest.as_bytes()),
+                (
+                    "Cargo.toml",
+                    b"[package]\nname='fixture'\nversion='1.0.0'\n",
+                ),
+                ("src/lib.rs", b"// native fixture"),
+            ],
+        );
+        let package = fs::read(package).unwrap();
+        let record = format!(
+            r#"{{"schema":1,"meridian_commit":"{revision}","apk_version":"1","abi":"arm64-v8a","sha256":"{}","mods":[{{"id":"fixture","version":"1.0.0","side":"client"}}]}}"#,
+            sha256_hex(library)
+        );
+        let bundle = root.join("bundle.mnbundle");
         write_zip(
             &bundle,
             &[
-                ("build.json", build_json.as_bytes()),
-                ("libmeridian.so", so_bytes),
+                ("build.json", record.as_bytes()),
+                ("libmeridian.so", library),
+                ("mods/fixture.hmod", &package),
             ],
         );
-        let installed =
-            import_native_bundle(&bundle, &app_root, &profile, "0.1.4", None).unwrap();
-        assert_eq!(installed.format_version, 1);
-        assert_eq!(installed.meridian_version, "0.1.4");
-        assert_eq!(installed.horizon_rev, "9c2a1d14");
-        assert_eq!(installed.entry_type, "full_library");
-        assert_eq!(installed.mods[0].kind, "native");
-
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn rejects_tampered_sha256_and_zip_slip_without_publishing() {
-        let root = scratch("tamper");
-        let app_root = root.join("app");
-        let profile = root.join("profile");
-        let so_bytes = b"\x7fELFreal-binary";
-        let record = NativeBuildRecord {
-            format_version: 1,
-            target: "aarch64-linux-android".into(),
-            abi: "arm64-v8a".into(),
-            meridian_version: "0.1.4".into(),
-            horizon_rev: "deadbeef".into(),
-            mods: Vec::new(),
-            library_sha256: "f".repeat(64),
-            entry_type: "full_library".into(),
-        };
-        let manifest_json = serde_json::to_vec(&record).unwrap();
-        let tampered = root.join("tampered.mnbundle");
-        write_zip(
-            &tampered,
-            &[
-                ("manifest.json", &manifest_json),
-                ("libmeridian.so", so_bytes),
-            ],
+        let digest = sha256_hex(&fs::read(&bundle).unwrap());
+        fs::write(native.join("trusted-sha256.txt"), &digest).unwrap();
+        for (version, engine) in [
+            ("2", Some(revision.as_str())),
+            ("1", Some("wrong")),
+            ("1", None),
+        ] {
+            assert!(
+                import_native_bundle_for_build(
+                    &bundle,
+                    &root,
+                    &root,
+                    version,
+                    Some("123:4"),
+                    engine
+                )
+                .is_err()
+            );
+            assert_eq!(fs::read_to_string(native.join("current")).unwrap(), "old");
+        }
+        import_native_bundle_for_build(&bundle, &root, &root, "1", Some("123:4"), Some(&revision))
+            .unwrap();
+        let key = fs::read_to_string(native.join("current")).unwrap();
+        assert_eq!(
+            fs::read_to_string(native.join(&key).join("profile")).unwrap(),
+            "vanilla"
         );
-
-        let err = import_native_bundle(&tampered, &app_root, &profile, "0.1.4", None).unwrap_err();
-        assert!(err.contains("SHA-256 mismatch"), "{err}");
-        assert!(!app_root.join("native/current").exists());
-        assert!(!app_root.join("native").join(&"f".repeat(16)).exists());
-
-        let slip = root.join("slip.mnbundle");
-        write_zip(
-            &slip,
-            &[
-                ("../evil.txt", b"no"),
-                ("manifest.json", &manifest_json),
-                ("libmeridian.so", so_bytes),
-            ],
+        assert_eq!(
+            fs::read(native.join(&key).join("mods/fixture.hmod")).unwrap(),
+            package
         );
-        assert!(import_native_bundle(&slip, &app_root, &profile, "0.1.4", None).is_err());
-
         fs::remove_dir_all(root).unwrap();
     }
 

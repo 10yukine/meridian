@@ -320,6 +320,7 @@ pub enum ImportKind {
     ResourcePack,
     ShaderPack,
     Mod,
+    NativeBundle,
     TouchLayout,
 }
 
