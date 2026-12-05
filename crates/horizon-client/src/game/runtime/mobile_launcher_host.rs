@@ -6,8 +6,8 @@
 //! that process plays.
 use super::*;
 use horizon_client::launcher_backend::{
-    Account, AppearanceSync, ImportKind, Real, Setup, Stage, VANILLA, VERSION, controls_art, diagnostics,
-    files,
+    Account, AppearanceSync, ImportKind, Real, Setup, Stage, VANILLA, VERSION, controls_art,
+    diagnostics, files,
     launch::{self, Launch},
     native_mods, profile_dir,
 };
@@ -150,6 +150,7 @@ pub fn run(root: &std::path::Path) -> Result<bool> {
         started.elapsed().as_millis()
     );
     let mut screen = MobileLauncher::new(Box::new(backend));
+    screen.set_pack_root(root.to_path_buf());
     if launch::closed_unexpectedly(root) {
         screen.note(horizon_client::launcher_backend::i18n::tr(
             "The game closed unexpectedly last time.",
@@ -930,6 +931,7 @@ impl Host {
             }
             Err(e) => Err(e),
         };
+        self.screen.refresh_profile_pack_files();
         self.screen.file_transfer_finished(Some(outcome));
         self.dirty = true;
     }

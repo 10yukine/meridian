@@ -1930,6 +1930,21 @@ fn profile_content_selector_stays_aligned_when_switching_profiles() {
     );
     assert_eq!(l.profile_content, ProfileContent::Packs);
     assert_eq!(selector(&l), vanilla);
+    let controls = shown(&l, size);
+    assert!(controls.contains(&ButtonId::ImportFile(ImportKind::ResourcePack)));
+    assert!(controls.contains(&ButtonId::FocusModSearch));
+    assert!(controls.contains(&ButtonId::SubmitModSearch));
+    assert_hits_fit_without_overlap(&l, size, "resource-pack-controls");
+    click_button(
+        &mut l,
+        size,
+        ButtonId::SelectProfileContent(ProfileContent::Shaders),
+    );
+    let controls = shown(&l, size);
+    assert!(controls.contains(&ButtonId::ImportFile(ImportKind::ShaderPack)));
+    assert!(controls.contains(&ButtonId::FocusModSearch));
+    assert!(controls.contains(&ButtonId::SubmitModSearch));
+    assert_hits_fit_without_overlap(&l, size, "shader-controls");
     click_button(
         &mut l,
         size,
@@ -3618,4 +3633,25 @@ fn mod_import_status_busy_and_pending_open_render_without_overlap() {
             assert!(!ui.batch.vertices.is_empty());
         });
     }
+}
+
+#[test]
+fn pack_files_follow_the_viewed_profile_and_kind() {
+    let root = tempfile::tempdir().unwrap();
+    let vanilla = root.path().join("resourcepacks");
+    let shader = root.path().join("profiles/example/shaderpacks");
+    std::fs::create_dir_all(&vanilla).unwrap();
+    std::fs::create_dir_all(&shader).unwrap();
+    std::fs::write(vanilla.join("vanilla.zip"), []).unwrap();
+    std::fs::write(vanilla.join("ignore.hshader"), []).unwrap();
+    std::fs::write(shader.join("shader.zip"), []).unwrap();
+    std::fs::write(shader.join("native.HSHADER"), []).unwrap();
+    let mut screen = MobileLauncher::new(Box::new(StubBackend::default()));
+    screen.pack_root = Some(root.path().to_owned());
+    screen.pack_view = Some((VANILLA.into(), ProfileContent::Packs));
+    screen.refresh_profile_pack_files();
+    assert_eq!(screen.profile_pack_files, ["vanilla.zip"]);
+    screen.pack_view = Some(("example".into(), ProfileContent::Shaders));
+    screen.refresh_profile_pack_files();
+    assert_eq!(screen.profile_pack_files, ["native.HSHADER", "shader.zip"]);
 }

@@ -15,6 +15,7 @@ mod home;
 mod install;
 mod mods;
 mod motion;
+mod pack_catalog;
 mod settings;
 #[cfg(test)]
 mod tests;
@@ -247,6 +248,7 @@ enum ButtonId {
     FocusModSearch,
     SubmitModSearch,
     AddRegistryMod(usize),
+    InstallProfilePack(usize),
     OpenProfileModDetails(usize),
     OpenRegistryModDetails(usize),
     CloseModDetails,
@@ -403,9 +405,16 @@ pub struct MobileLauncher {
     mods_profile_id: Option<String>,
     mods_list_page: usize,
     mod_search_query: String,
+    saved_mod_search_query: String,
     mod_search_focused: bool,
     mod_details: Option<ModInfo>,
     profile_content: ProfileContent,
+    profile_pack_browser: Option<horizon_client_render::pack_browser::Browser>,
+    profile_pack_files: Vec<String>,
+    pack_root: Option<PathBuf>,
+    pack_view: Option<(String, ProfileContent)>,
+    pack_download_profile: Option<String>,
+    background_pack_browsers: Vec<(horizon_client_render::pack_browser::Browser, Option<String>)>,
     mod_registry_page: usize,
     mods_error: Option<String>,
     // Modals: the profile to delete, its id and name.
@@ -488,7 +497,7 @@ impl MobileLauncher {
             .is_none_or(|value| value != "off");
         Self {
             backend,
-            prefs_dir,
+            prefs_dir: prefs_dir.clone(),
             route: Route::Home,
             profile_popup_open: false,
             language_popup_open: false,
@@ -560,9 +569,16 @@ impl MobileLauncher {
             mods_profile_id: None,
             mods_list_page: 0,
             mod_search_query: String::new(),
+            saved_mod_search_query: String::new(),
             mod_search_focused: false,
             mod_details: None,
             profile_content: ProfileContent::Mods,
+            profile_pack_browser: None,
+            profile_pack_files: Vec::new(),
+            pack_root: prefs_dir.clone(),
+            pack_view: None,
+            pack_download_profile: None,
+            background_pack_browsers: Vec::new(),
             mod_registry_page: 0,
             mods_error: None,
             confirm_remove_profile: None,
@@ -708,6 +724,7 @@ impl MobileLauncher {
                 changed = true;
             }
         }
+        changed |= self.poll_pack_catalog();
         changed
     }
 
@@ -715,7 +732,9 @@ impl MobileLauncher {
     /// diagnostics export or a language download under way. The host draws ten frames a second
     /// then, and one otherwise.
     pub fn moving(&self) -> bool {
-        matches!(self.backend.setup(), Setup::Running(_))
+        self.profile_pack_browser.as_ref().is_some_and(|b| b.busy)
+            || !self.background_pack_browsers.is_empty()
+            || matches!(self.backend.setup(), Setup::Running(_))
             || matches!(
                 self.backend.sign_in(),
                 SignIn::Starting | SignIn::Code { .. }
@@ -1467,6 +1486,9 @@ impl MobileLauncher {
                 }
             }
             ButtonId::OpenMods => {
+                if self.profile_content != ProfileContent::Mods {
+                    self.mod_search_query = self.saved_mod_search_query.clone();
+                }
                 self.profile_content = ProfileContent::Mods;
                 self.profile_popup_open = false;
                 self.confirm_remove_profile = None;
@@ -1748,6 +1770,7 @@ impl MobileLauncher {
             ButtonId::ModManagerPickProfile(idx) => {
                 if let Some(p) = self.backend.profiles().get(idx) {
                     self.mods_profile_id = Some(p.id.clone());
+                    self.refresh_pack_view();
                     self.mods_list_page = 0;
                     self.mod_registry_page = 0;
                     self.mods_error = None;
@@ -1757,7 +1780,18 @@ impl MobileLauncher {
                 }
             }
             ButtonId::SelectProfileContent(content) => {
+                if self.profile_content == ProfileContent::Mods && content != ProfileContent::Mods {
+                    self.saved_mod_search_query = self.mod_search_query.clone();
+                }
                 self.profile_content = content;
+                if content == ProfileContent::Mods {
+                    self.mod_search_query = self.saved_mod_search_query.clone();
+                } else {
+                    self.refresh_pack_view();
+                    if let Some(browser) = &self.profile_pack_browser {
+                        self.mod_search_query = browser.query.clone();
+                    }
+                }
                 self.mods_list_page = 0;
                 self.mod_registry_page = 0;
                 self.mod_search_focused = false;
@@ -1811,8 +1845,16 @@ impl MobileLauncher {
             ButtonId::SubmitModSearch => {
                 self.mod_search_focused = false;
                 self.mod_registry_page = 0;
-                self.backend.search_mods(self.mod_search_query.trim());
+                if self.profile_content == ProfileContent::Mods {
+                    self.backend.search_mods(self.mod_search_query.trim());
+                } else if let Some(browser) = &mut self.profile_pack_browser
+                    && !browser.busy
+                {
+                    browser.query = self.mod_search_query.trim().to_owned();
+                    browser.search();
+                }
             }
+            ButtonId::InstallProfilePack(idx) => self.install_profile_pack(idx),
             ButtonId::AddRegistryMod(idx) => {
                 if !self.file_busy {
                     self.file_status = None;
@@ -1870,8 +1912,21 @@ impl MobileLauncher {
             }
             ButtonId::ConfirmRemoveProfile => {
                 if let Some((id, name)) = self.confirm_remove_profile.take() {
+                    if self.pack_download_profile.as_deref() == Some(id.as_str())
+                        || self
+                            .background_pack_browsers
+                            .iter()
+                            .any(|(_, profile)| profile.as_deref() == Some(id.as_str()))
+                    {
+                        self.status_note = Some(
+                            tr("Wait for the pack download to finish before deleting this profile.")
+                                .into(),
+                        );
+                        return None;
+                    }
                     match self.backend.remove_profile(&id) {
                         Ok(()) => {
+                            self.refresh_pack_view();
                             self.status_note = Some(trf(
                                 "Removed {name} and its saved worlds.",
                                 &[("name", &name)],

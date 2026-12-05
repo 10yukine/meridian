@@ -1,11 +1,11 @@
-//! Mod Manager: profile name tabs, per-mod ON/OFF + Remove controls, and mod catalogue browser.
+//! Profile tabs, installed content and catalogue browsers.
 
 use super::widgets::{
     Canvas, HitRect, Tone, draw_button, draw_icon_box, draw_icon_check, draw_icon_trash_button,
     draw_input_box, draw_m3_switch, draw_plate, draw_segmented, draw_tab_with_tools, format_size,
     palette, truncate_to_fit, wrap_lines,
 };
-use super::{ButtonId, MobileLauncher, ProfileContent};
+use super::{ButtonId, MobileLauncher, ProfileContent, Route};
 use crate::launcher_backend::{
     ImportKind, ModInfo, ModSearch, Profile, ProfileMod, VANILLA, i18n::tr,
 };
@@ -13,15 +13,21 @@ use crate::ui_theme::{self, Face, color};
 use std::time::Instant;
 
 impl MobileLauncher {
-    /// The profile an import lands in: a mod (Add from file) goes to the profile whose mods are
-    /// on screen, anything else to the selected profile.
+    /// Imports started in a profile tab target the profile shown on that tab.
     pub fn import_profile(&self, kind: ImportKind) -> String {
-        match kind {
-            ImportKind::Mod => self.effective_mods_profile_id(&self.backend.profiles()),
-            _ => self.backend.selected_profile(),
+        if kind == ImportKind::Mod
+            || self.route == Route::Mods
+                && matches!(
+                    (self.profile_content, kind),
+                    (ProfileContent::Packs, ImportKind::ResourcePack)
+                        | (ProfileContent::Shaders, ImportKind::ShaderPack)
+                )
+        {
+            self.effective_mods_profile_id(&self.backend.profiles())
+        } else {
+            self.backend.selected_profile()
         }
     }
-
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_mod_details(
@@ -385,27 +391,7 @@ impl MobileLauncher {
 
         let pane_h = (y + avail_h - cy).max(0.0);
         if self.profile_content != ProfileContent::Mods {
-            let notice = match self.profile_content {
-                ProfileContent::Packs => tr("Resource packs are currently unavailable."),
-                ProfileContent::Shaders => tr("Shaders are currently unavailable."),
-                ProfileContent::Mods => unreachable!(),
-            };
-            if pane_h >= 22.0
-                && let Some(p) = ui.paint()
-            {
-                let size = ui_theme::small();
-                let label = truncate_to_fit(p, Face::Regular, size, notice, iw - 16.0);
-                let text_w = p.measure(Face::Regular, size, &label);
-                p.text_line(
-                    Face::Regular,
-                    size,
-                    22.0,
-                    ix + ((iw - text_w) * 0.5).round(),
-                    cy + ((pane_h - 22.0) * 0.5).round(),
-                    palette::muted(),
-                    &label,
-                );
-            }
+            self.draw_pack_panes(ui, hits, ix, right_x, cy, pane_w, pane_h, col_danger);
             return;
         }
         if pid == VANILLA {
@@ -714,6 +700,192 @@ impl MobileLauncher {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn draw_pack_panes(
+        &self,
+        ui: &mut Canvas<'_, '_>,
+        hits: &mut Vec<HitRect>,
+        x: f32,
+        right_x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        error_ink: u32,
+    ) {
+        let control_h = 30.0;
+        if h < control_h || w < 90.0 {
+            return;
+        }
+        let kind = match self.profile_content {
+            ProfileContent::Packs => ImportKind::ResourcePack,
+            ProfileContent::Shaders => ImportKind::ShaderPack,
+            ProfileContent::Mods => return,
+        };
+        if let Some(p) = ui.paint() {
+            let separator = (x + w + right_x) * 0.5;
+            p.rounded(separator, y, 1.0, h, 0.0, palette::border_subtle());
+        }
+        if !self.file_busy {
+            draw_button(
+                ui,
+                hits,
+                ButtonId::ImportFile(kind),
+                x,
+                y,
+                w.min(120.0),
+                control_h,
+                Tone::Secondary,
+                tr("Add from file"),
+            );
+        }
+        let find_w = 54.0;
+        draw_input_box(
+            ui,
+            hits,
+            ButtonId::FocusModSearch,
+            right_x,
+            y,
+            w - find_w - 6.0,
+            control_h,
+            if self.mod_search_query.is_empty() && !self.mod_search_focused {
+                tr("Search")
+            } else {
+                ""
+            },
+            &self.mod_search_query,
+            false,
+            self.mod_search_focused,
+        );
+        draw_button(
+            ui,
+            hits,
+            ButtonId::SubmitModSearch,
+            right_x + w - find_w,
+            y,
+            find_w,
+            control_h,
+            Tone::Secondary,
+            tr("Find"),
+        );
+
+        let top = y + control_h + 6.0;
+        let bottom = y + h;
+        if bottom - top < 22.0 {
+            return;
+        }
+        self.mod_lists.set(Some((top, (x + w + right_x) * 0.5)));
+        let files = &self.profile_pack_files;
+        let local_rows = 28.0;
+        let (per_page, local_pages, local_end) = pages(files.len(), top, bottom, local_rows);
+        let local_page = self.mods_list_page.min(local_pages - 1);
+        self.mod_pages.set([local_pages, 1]);
+        if files.is_empty() {
+            draw_pack_text(ui, x, top, w, tr("No packs installed."), palette::muted());
+        }
+        for (row, file) in files
+            .iter()
+            .skip(local_page * per_page)
+            .take(per_page)
+            .enumerate()
+        {
+            let row_y = top + row as f32 * local_rows;
+            if row_y + local_rows > local_end {
+                break;
+            }
+            draw_pack_text(ui, x, row_y, w, file, palette::text());
+        }
+        draw_page_dots(
+            ui,
+            hits,
+            ButtonId::ProfileModsNext,
+            x,
+            local_end,
+            bottom,
+            w,
+            self.dots_at(0, local_page),
+            local_pages,
+        );
+
+        let Some(browser) = &self.profile_pack_browser else {
+            return;
+        };
+        let mut catalog_top = top;
+        if let Some(status) = &browser.status {
+            catalog_top += draw_wrapped_status(ui, right_x, catalog_top, w, status, error_ink, 1);
+        }
+        if browser.hits.is_empty() {
+            if catalog_top + 22.0 <= bottom && browser.status.is_none() {
+                let message = if browser.busy {
+                    tr("Searching the catalogue...")
+                } else {
+                    tr("No packs matched.")
+                };
+                draw_pack_text(ui, right_x, catalog_top, w, message, palette::muted());
+            }
+            return;
+        }
+        let row_h = 32.0;
+        let (per_page, catalog_pages, catalog_end) =
+            pages(browser.hits.len(), catalog_top, bottom, row_h);
+        let page = self.mod_registry_page.min(catalog_pages - 1);
+        self.mod_pages.set([local_pages, catalog_pages]);
+        let start = page * per_page;
+        for (row, hit) in browser.hits.iter().skip(start).take(per_page).enumerate() {
+            let row_y = catalog_top + row as f32 * row_h;
+            if row_y + row_h > catalog_end {
+                break;
+            }
+            let index = start + row;
+            let button_w = 68.0_f32.min(w * 0.45);
+            draw_pack_text(
+                ui,
+                right_x,
+                row_y + 3.0,
+                w - button_w - 6.0,
+                &hit.title,
+                palette::text(),
+            );
+            if browser.installed.contains(&index) || browser.installing == Some(index) {
+                let status = if browser.installing == Some(index) {
+                    tr("Installing...")
+                } else {
+                    tr("Installed")
+                };
+                draw_pack_text(
+                    ui,
+                    right_x + w - button_w,
+                    row_y + 3.0,
+                    button_w,
+                    status,
+                    palette::muted(),
+                );
+            } else if !browser.busy {
+                draw_button(
+                    ui,
+                    hits,
+                    ButtonId::InstallProfilePack(index),
+                    right_x + w - button_w,
+                    row_y,
+                    button_w,
+                    28.0,
+                    Tone::Primary,
+                    tr("Install"),
+                );
+            }
+        }
+        draw_page_dots(
+            ui,
+            hits,
+            ButtonId::RegistryModsNext,
+            right_x,
+            catalog_end,
+            bottom,
+            w,
+            self.dots_at(1, page),
+            catalog_pages,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn draw_registry_pane(
         &self,
         ui: &mut Canvas<'_, '_>,
@@ -966,6 +1138,14 @@ impl MobileLauncher {
                 );
             }
         }
+    }
+}
+
+fn draw_pack_text(ui: &mut Canvas<'_, '_>, x: f32, y: f32, w: f32, text: &str, ink: u32) {
+    if let Some(p) = ui.paint() {
+        let size = ui_theme::small();
+        let text = truncate_to_fit(p, Face::Regular, size, text, w);
+        p.text_line(Face::Regular, size, 22.0, x, y, ink, &text);
     }
 }
 
