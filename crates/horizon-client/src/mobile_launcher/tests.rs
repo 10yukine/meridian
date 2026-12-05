@@ -3658,6 +3658,8 @@ fn pack_files_follow_the_viewed_profile_and_kind() {
 
 #[test]
 fn pack_view_follows_new_profile_and_fits_small_landscape() {
+    use horizon_client_render::pack_browser::{Browser, ProjectType};
+
     let root = tempfile::tempdir().unwrap();
     let vanilla = root.path().join("resourcepacks");
     let profile_packs = root.path().join("profiles/profile-1/resourcepacks");
@@ -3678,10 +3680,23 @@ fn pack_view_follows_new_profile_and_fits_small_landscape() {
         ..StubBackend::default()
     }));
     screen.pack_root = Some(root.path().to_owned());
+
+    let mut fg_browser = Browser::for_project(ProjectType::ResourcePack);
     assert!(!screen.pack_download_busy());
-    screen.packs.busy = true;
+    fg_browser.installing = Some(0);
+    screen.profile_pack_browser = Some(fg_browser);
     assert!(screen.pack_download_busy());
-    screen.packs.busy = false;
+    if let Some(browser) = &mut screen.profile_pack_browser {
+        browser.installing = None;
+    }
+    assert!(!screen.pack_download_busy());
+
+    let mut bg_browser = Browser::for_project(ProjectType::Shader);
+    bg_browser.installing = Some(0);
+    screen.background_pack_browsers.push((bg_browser, None));
+    assert!(screen.pack_download_busy());
+    screen.background_pack_browsers.clear();
+    assert!(!screen.pack_download_busy());
 
     let phone = [914, 411];
     click_button(&mut screen, phone, ButtonId::OpenMods);
@@ -3702,6 +3717,7 @@ fn pack_view_follows_new_profile_and_fits_small_landscape() {
     assert_hits_fit_without_overlap(&screen, phone, "packs-new-profile");
 
     click_button(&mut screen, phone, ButtonId::SaveRenameProfile);
+    screen.profile_pack_browser = Some(Browser::for_project(ProjectType::Shader));
     click_button(
         &mut screen,
         phone,

@@ -236,12 +236,16 @@ impl Store {
         std::iter::once(vanilla)
             .chain(state.library.entries.iter().map(|entry| {
                 let (bytes, worlds) = state.usage.get(&entry.id).copied().unwrap_or_default();
-                let local_mods = self.local_mods(&state, &entry.id, Some(entry));
+                let local_count = self
+                    .local_mods(&state, &entry.id, Some(entry))
+                    .iter()
+                    .filter(|m| !m.builtin)
+                    .count();
                 Profile {
                     id: entry.id.clone(),
                     name: entry.name.clone(),
                     description: String::new(),
-                    mods: entry.mods.len() + local_mods.len(),
+                    mods: entry.mods.len() + local_count,
                     worlds,
                     size: if entry.installed {
                         bytes
@@ -1707,6 +1711,8 @@ capabilities = [\"registries\"]
         assert!(mods[0].local);
         assert_eq!(mods[0].info.name, "Coordinates HUD Local");
         assert_eq!(mods[0].info.version, "9.9.9");
+        let listed = store.list(true, Setup::Ready);
+        assert_eq!(listed.iter().find(|p| p.id == id).unwrap().mods, 1);
         let _ = fs::remove_dir_all(root);
     }
 }

@@ -135,6 +135,12 @@ impl MobileLauncher {
     }
 
     pub fn pack_download_busy(&self) -> bool {
-        self.packs.busy || self.shaders.busy
+        self.profile_pack_browser
+            .as_ref()
+            .is_some_and(|b| b.installing.is_some())
+            || self
+                .background_pack_browsers
+                .iter()
+                .any(|(b, _)| b.installing.is_some())
     }
 }

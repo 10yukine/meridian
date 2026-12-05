@@ -1496,9 +1496,8 @@ mixins = "0123456789abcdef0123456789abcdef01234567"
                 ("src/lib.rs", b"pub fn init() {}"),
             ],
         );
-        let staged_native = classify_staged_file(&native_hmod, "Native.hmod", &root).unwrap();
-        assert_eq!(staged_native.kind, crate::ImportKind::Mod);
-        assert_eq!(staged_native.detail, "Native Mod 1.0.0");
+        let staged_native_err = classify_staged_file(&native_hmod, "Native.hmod", &root).unwrap_err();
+        assert_eq!(staged_native_err, ERR_NATIVE_UNBUILT);
 
         let world = root.join("world.zip");
         make_zip(&world, &[("MyWorld/level.dat", b"nbt")]);
