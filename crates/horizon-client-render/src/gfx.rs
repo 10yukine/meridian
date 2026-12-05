@@ -1226,6 +1226,8 @@ pub struct Frame<'a> {
     pub skybox: bool,
     /// The End: clear to black and draw the resident sky box behind the world.
     pub end_sky: bool,
+    /// OptiFine lightmap world number, independent of sky visibility.
+    pub lightmap_world: Option<i32>,
     /// End sky atlas bounds (u0, v0, u1, v1); absent when the sprite is missing.
     pub end_sky_sprite: Option<[f32; 4]>,
     /// A boss bar makes world fog (`BossHealthOverlay.shouldCreateWorldFog`: the Ender Dragon's).
@@ -1419,7 +1421,7 @@ struct LightmapKey {
     night_vision: u32,
     flicker: u32,
     boss_darken: u32,
-    world_id: i32,
+    world_id: Option<i32>,
     custom_lightmap_generation: u64,
     fullbright: bool,
 }
@@ -1443,7 +1445,7 @@ impl LightmapKey {
             flicker,
             boss_darken,
             fullbright,
-            0,
+            Some(0),
             0,
         )
     }
@@ -1457,7 +1459,7 @@ impl LightmapKey {
         flicker: f32,
         boss_darken: f32,
         fullbright: bool,
-        world_id: i32,
+        world_id: Option<i32>,
         custom_lightmap_generation: u64,
     ) -> Self {
         if fullbright {
@@ -1471,7 +1473,7 @@ impl LightmapKey {
                 night_vision: 0,
                 flicker: 0,
                 boss_darken: 0,
-                world_id: 0,
+                world_id: None,
                 custom_lightmap_generation: 0,
                 fullbright: true,
             };
@@ -7656,7 +7658,7 @@ impl Renderer {
         night_vision: f32,
         flicker: f32,
         boss_darken: f32,
-        world_id: i32,
+        world_id: Option<i32>,
         thunder_flash: f32,
     ) {
         let key = LightmapKey::for_frame(
@@ -7677,7 +7679,7 @@ impl Renderer {
         if !self.fullbright {
             if let Some(custom) = self.custom_lightmap.as_ref().and_then(|lm| {
                 lm.sample(
-                    world_id,
+                    world_id?,
                     &crate::custom_lightmap::LightmapFrameParams {
                         sky_factor: sky.sky_light_factor,
                         thunder_flash,
@@ -8268,13 +8270,6 @@ impl Renderer {
                 self.last_hud_animated_tick = Some(frame.ticks);
             }
         }
-        let world_id = if frame.end_sky {
-            1
-        } else if !frame.skybox {
-            -1
-        } else {
-            0
-        };
         self.update_lightmap(
             &mut encoder,
             &frame.sky,
@@ -8283,7 +8278,7 @@ impl Renderer {
             frame.night_vision,
             frame.block_flicker,
             frame.boss_darken,
-            world_id,
+            frame.lightmap_world,
             0.0,
         );
         let views = self.views(frame);
@@ -14810,14 +14805,14 @@ mod tests {
         );
         // Custom lightmap world_id and generation invalidate non-fullbright frames.
         let frame_base =
-            super::LightmapKey::for_frame(&sky, 0.1, 0.5, 0.2, 0.05, 0.3, false, 0, 1);
+            super::LightmapKey::for_frame(&sky, 0.1, 0.5, 0.2, 0.05, 0.3, false, Some(0), 1);
         assert_ne!(
             frame_base,
-            super::LightmapKey::for_frame(&sky, 0.1, 0.5, 0.2, 0.05, 0.3, false, -1, 1)
+            super::LightmapKey::for_frame(&sky, 0.1, 0.5, 0.2, 0.05, 0.3, false, Some(-1), 1)
         );
         assert_ne!(
             frame_base,
-            super::LightmapKey::for_frame(&sky, 0.1, 0.5, 0.2, 0.05, 0.3, false, 0, 2)
+            super::LightmapKey::for_frame(&sky, 0.1, 0.5, 0.2, 0.05, 0.3, false, Some(0), 2)
         );
     }
     #[test]

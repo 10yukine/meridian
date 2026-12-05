@@ -208,6 +208,8 @@ pub struct FrameInputs {
     pub sky_blocked: bool,
     pub skybox: bool,
     pub end_sky: bool,
+    #[serde(default)]
+    pub lightmap_world: Option<i32>,
     pub end_sky_sprite: Option<[f32; 4]>,
     #[serde(default)]
     pub boss_world_fog: bool,
@@ -425,6 +427,7 @@ impl Renderer {
                 sky_blocked: frame.sky_blocked,
                 skybox: frame.skybox,
                 end_sky: frame.end_sky,
+                lightmap_world: frame.lightmap_world,
                 end_sky_sprite: frame.end_sky_sprite,
                 boss_world_fog: frame.boss_world_fog,
                 environment_fog: frame.environment_fog,
@@ -522,6 +525,7 @@ impl Scene {
             sky_blocked: f.sky_blocked,
             skybox: f.skybox,
             end_sky: f.end_sky,
+            lightmap_world: f.lightmap_world,
             end_sky_sprite: f.end_sky_sprite,
             boss_world_fog: f.boss_world_fog,
             environment_fog: f.environment_fog,

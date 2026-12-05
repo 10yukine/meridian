@@ -31,3 +31,26 @@ pub trait CustomLightmap: Send + Sync {
 pub fn load(root: &ResourceSource) -> Option<Arc<dyn CustomLightmap>> {
     crate::pack_hooks::formats().custom_lightmap(root)
 }
+
+/// OptiFine's built-in world numbers; other levels have no corresponding table.
+pub fn world_id(level: &str) -> Option<i32> {
+    match level {
+        "minecraft:overworld" => Some(0),
+        "minecraft:the_nether" => Some(-1),
+        "minecraft:the_end" => Some(1),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::world_id;
+
+    #[test]
+    fn lightmap_world_uses_level_identity() {
+        assert_eq!(world_id("minecraft:overworld"), Some(0));
+        assert_eq!(world_id("minecraft:the_nether"), Some(-1));
+        assert_eq!(world_id("minecraft:the_end"), Some(1));
+        assert_eq!(world_id("example:other"), None);
+    }
+}

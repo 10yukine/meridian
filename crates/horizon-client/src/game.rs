@@ -8774,6 +8774,13 @@ impl Game<'_> {
             ),
             skybox: self.overworld_skybox() && self.settings.horizon.sky,
             end_sky: self.end_skybox() && self.settings.horizon.sky,
+            lightmap_world: horizon_client::custom_lightmap::world_id(
+                self.remote
+                    .as_ref()
+                    .map(|r| r.level.as_str())
+                    .filter(|level| !level.is_empty())
+                    .unwrap_or_else(|| self.dim.id()),
+            ),
             end_sky_sprite: self
                 .gui
                 .atlas

@@ -433,6 +433,7 @@ fn fixture_frame(hud: &HudBatch) -> Frame<'_> {
         sky_blocked: false,
         skybox: false,
         end_sky: false,
+        lightmap_world: None,
         end_sky_sprite: None,
         boss_world_fog: false,
         environment_fog: None,

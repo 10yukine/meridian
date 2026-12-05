@@ -630,6 +630,7 @@ fn probe_frame(hud: &HudBatch) -> super::Frame<'_> {
         sky_blocked: false,
         skybox: false,
         end_sky: false,
+        lightmap_world: Some(0),
         end_sky_sprite: None,
         boss_world_fog: false,
         environment_fog: None,
