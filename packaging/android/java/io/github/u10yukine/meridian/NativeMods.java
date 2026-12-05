@@ -13,6 +13,9 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.HashSet;
+import java.util.Set;
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -113,6 +116,9 @@ final class NativeMods {
         if (apkStamp == null || !apkStamp.equals(read(new File(buildDir, APK)))) {
             return null;
         }
+        if (!profileAllowsBuild(context.getFilesDir(), buildDir, buildProfile)) {
+            return null;
+        }
 
         File triesFile = new File(buildDir, TRIES_FILE);
         int count = 0;
@@ -131,6 +137,40 @@ final class NativeMods {
         }
         write(triesFile, Integer.toString(count + 1));
         return library;
+    }
+
+    // Mixins are compiled into the library, so a disabled mod requires the bundled game.
+    private static boolean profileAllowsBuild(File files, File buildDir, String profile) {
+        File home = "vanilla".equals(profile) ? files : new File(new File(files, "profiles"), profile);
+        Set<String> disabled = new HashSet<>();
+        String settings = read(new File(home, "horizon-mods.txt"));
+        if (settings != null) {
+            for (String line : settings.split("\\r?\\n")) {
+                int colon = line.indexOf(':');
+                if (colon < 0 || !"false".equals(line.substring(colon + 1).trim())) {
+                    continue;
+                }
+                String key = line.substring(0, colon).trim();
+                if (key.startsWith("mod.")) {
+                    disabled.add(key.substring(4));
+                }
+            }
+        }
+        String manifest = read(new File(buildDir, "manifest.json"));
+        if (manifest == null) {
+            return false;
+        }
+        try {
+            JSONArray mods = new JSONObject(manifest).getJSONArray("mods");
+            for (int i = 0; i < mods.length(); i++) {
+                if (disabled.contains(mods.getJSONObject(i).getString("id"))) {
+                    return false;
+                }
+            }
+            return mods.length() > 0;
+        } catch (JSONException e) {
+            return false;
+        }
     }
 
     /**
