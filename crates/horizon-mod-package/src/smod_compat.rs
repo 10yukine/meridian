@@ -441,13 +441,12 @@ fn remap_data_path(name: &str, manifest: &crate::Manifest) -> Result<String, Str
         && let Some(after_sunrise) = rest.strip_prefix("sunrise/")
     {
         let kind = after_sunrise.split('/').next().unwrap_or("");
-        if matches!(kind, "block" | "item") {
+        if matches!(kind, "block" | "item" | "menu" | "creative_tab") {
             return Ok(format!("data/{namespace}/horizon/{after_sunrise}"));
         }
-        // ponytail: only `block` and `item` data directories are mapped from Sunrise; extend when
-        // additional Sunrise registry schemas are supported.
+        // ponytail: only confirmed registry schemas are mapped; extend when additional schemas are supported.
         return Err(format!(
-            "{name}: unsupported Sunrise registry data path `{kind}` (only `block` and `item` are supported)"
+            "{name}: unsupported Sunrise registry data path `{kind}` (only `block`, `item`, `menu` and `creative_tab` are supported)"
         ));
     }
     Ok(name.to_owned())
@@ -590,7 +589,7 @@ sunrise-internals = { path = ".sunrise/sdk/crates/sunrise-internals" }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn converts_content_smod_and_remaps_blocks_and_items() {
+    fn converts_content_smod_and_remaps_registry_paths() {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("gem_content.smod");
         let dst = dir.path().join("gem_content.hmod");
@@ -608,6 +607,14 @@ sunrise-internals = { path = ".sunrise/sdk/crates/sunrise-internals" }
                 (
                     "data/gem_content/sunrise/item/ruby.json",
                     br#"{"template":"minecraft:apple"}"#,
+                ),
+                (
+                    "data/gem_content/sunrise/menu/gems.json",
+                    br#"{"slots":9,"data_slots":2}"#,
+                ),
+                (
+                    "data/gem_content/sunrise/creative_tab/gems.json",
+                    br#"{"title":"Gems","icon":"gem_content:ruby","items":["gem_content:ruby"]}"#,
                 ),
                 ("README.md", b"# Gem Content\n"),
                 ("LICENSE", b"MIT\n"),
@@ -627,6 +634,11 @@ sunrise-internals = { path = ".sunrise/sdk/crates/sunrise-internals" }
         assert_eq!(content.blocks[0].id, "gem_content:ruby_ore");
         assert_eq!(content.items.len(), 1);
         assert_eq!(content.items[0].id, "gem_content:ruby");
+        assert_eq!(content.menu_types.len(), 1);
+        assert_eq!(content.menu_types[0].id, "gem_content:gems");
+        assert_eq!(content.menu_types[0].data_slots, 2);
+        assert_eq!(content.creative_tabs.len(), 1);
+        assert_eq!(content.creative_tabs[0].id, "gem_content:gems");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
