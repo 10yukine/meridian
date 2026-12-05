@@ -6,10 +6,10 @@
 //! that process plays.
 use super::*;
 use horizon_client::launcher_backend::{
-    Account, AppearanceSync, ImportKind, Real, Setup, Stage, VANILLA, controls_art, diagnostics,
+    Account, AppearanceSync, ImportKind, Real, Setup, Stage, VANILLA, VERSION, controls_art, diagnostics,
     files,
     launch::{self, Launch},
-    profile_dir,
+    native_mods, profile_dir,
 };
 use horizon_client::mobile_launcher::{Action, MobileLauncher, PendingOpenPrompt, SafeInsets};
 use horizon_client::ui_theme::Ui;
@@ -737,11 +737,11 @@ impl Host {
                     }),
                     ImportKind::NativeBundle => {
                         let apk_stamp = std::env::var("MERIDIAN_APK_STAMP").ok();
-                        meridian_launcher::native_mods::import_native_bundle(
+                        native_mods::import_native_bundle(
                             &src,
                             &app_root,
                             &profile_dir,
-                            meridian_launcher::VERSION,
+                            VERSION,
                             apk_stamp.as_deref(),
                         )
                         .map(|_| {
