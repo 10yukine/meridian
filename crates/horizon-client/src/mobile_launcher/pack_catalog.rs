@@ -9,7 +9,7 @@ impl MobileLauncher {
         self.refresh_pack_view();
     }
 
-    fn refresh_pack_view(&mut self) {
+    pub(super) fn refresh_pack_view(&mut self) {
         let kind = self.profile_content;
         let project = match kind {
             ProfileContent::Mods => return,
@@ -77,7 +77,7 @@ impl MobileLauncher {
         }
     }
 
-    fn install_profile_pack(&mut self, index: usize) {
+    pub(super) fn install_profile_pack(&mut self, index: usize) {
         let (Some(root), Some((profile, kind)), Some(browser)) = (
             &self.pack_root,
             &self.pack_view,
@@ -98,7 +98,7 @@ impl MobileLauncher {
         browser.download(index, &dir, horizon_core::VANILLA_VERSION);
     }
 
-    fn poll_pack_catalog(&mut self) -> bool {
+    pub(super) fn poll_pack_catalog(&mut self) -> bool {
         let mut changed = false;
         let mut refresh = false;
         if let Some(browser) = &mut self.profile_pack_browser {
