@@ -47,6 +47,7 @@
             android:exported="true"
             android:screenOrientation="sensorLandscape">
             <meta-data android:name="android.app.lib_name" android:value="meridian" />
+            <meta-data android:name="android.app.func_name" android:value="meridian_on_create" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -75,6 +76,9 @@
                 <data android:pathPattern=".*\\.smod" />
                 <data android:pathPattern=".*\\..*\\.smod" />
                 <data android:pathPattern=".*\\..*\\..*\\.smod" />
+                <data android:pathPattern=".*\\.mnbundle" />
+                <data android:pathPattern=".*\\..*\\.mnbundle" />
+                <data android:pathPattern=".*\\..*\\..*\\.mnbundle" />
             </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />

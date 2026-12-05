@@ -471,6 +471,22 @@ impl RenderAssets {
         // overlays skip shared layers.
         if draws {
             emissive = crate::native_emissive::load_optifine(root.source(), &mut sprites);
+            let max_pack_emissive = crate::native_emissive::MAX - 32;
+            if emissive.len() < max_pack_emissive {
+                let fusion_emissive = crate::native_emissive::load_fusion_emissive(
+                    root.source(),
+                    &sprites,
+                    max_pack_emissive - emissive.len(),
+                );
+                for pair in fusion_emissive {
+                    if emissive.len() >= max_pack_emissive {
+                        break;
+                    }
+                    if !emissive.iter().any(|(base, _)| base == &pair.0) {
+                        emissive.push(pair);
+                    }
+                }
+            }
         }
         sprites.save_disk_cache();
         if draws {

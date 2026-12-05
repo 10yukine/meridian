@@ -31,7 +31,13 @@ pub fn main() {
     let startup = horizon_client::entry::prepare();
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     std::hint::black_box(&horizon_mod_package::holder::CAPABILITY);
-    horizon_mod_host::main_with(Vec::new(), &[], &[], startup);
+    if let Some(dir) = std::env::var_os("HORIZON_NATIVE_MODS_DIR").map(std::path::PathBuf::from)
+        && dir.join("native-mods.json").is_file()
+    {
+        horizon_mod_host::run_with_native_dir(&dir, startup);
+    } else {
+        horizon_mod_host::main_with(Vec::new(), &[], &[], startup);
+    }
 }
 
 /// Establish the executable main thread stack before initialization.

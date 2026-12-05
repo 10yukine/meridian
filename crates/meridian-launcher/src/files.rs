@@ -95,6 +95,106 @@ fn validate_zip_path(raw: &str) -> Result<Vec<String>, String> {
     Ok(parts)
 }
 
+/// Validates a resource pack ZIP entry path, normalizing Windows `\` separators to `/`.
+/// Rejects empty paths, leading slashes, drive letters, and `..` traversal.
+fn validate_resource_pack_zip_path(raw: &str) -> Result<Vec<String>, String> {
+    if raw.is_empty() {
+        return Err("Empty path in ZIP archive.".into());
+    }
+    let normalized = raw.replace('\\', "/");
+    validate_zip_path(&normalized)
+}
+
+fn repack_resource_pack_zip(
+    zip_path: &Path,
+    dest: &Path,
+    strip_top: Option<&str>,
+) -> Result<(), String> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| "Invalid destination".to_owned())?;
+    fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    let part = dest.with_file_name(format!(
+        "{}.part",
+        dest.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    let file = File::open(zip_path).map_err(|e| format!("Could not open resource pack: {e}"))?;
+    let mut archive = ZipArchive::new(BufReader::new(file))
+        .map_err(|e| format!("Invalid resource pack ZIP: {e}"))?;
+
+    let write_res = (|| -> Result<(), String> {
+        let out_file = File::create(&part).map_err(|e| format!("{}: {e}", dest.display()))?;
+        let mut writer = ZipWriter::new(out_file);
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let mut written_bytes: u64 = 0;
+        let mut seen = std::collections::HashSet::new();
+        for i in 0..archive.len() {
+            let mut entry = archive
+                .by_index(i)
+                .map_err(|e| format!("Could not read ZIP entry: {e}"))?;
+            if entry.unix_mode().unwrap_or_default() & 0o170000 == 0o120000 {
+                return Err("Symbolic links are not allowed in resource packs.".into());
+            }
+            let raw = entry
+                .name()
+                .map_err(|e| format!("Invalid ZIP entry name: {e}"))?
+                .into_owned();
+            let parts = validate_resource_pack_zip_path(&raw)?;
+            if parts.first().map(String::as_str) == Some("__MACOSX") {
+                continue;
+            }
+            let rel_parts: &[String] = match strip_top {
+                Some(top) => {
+                    if parts.first().map(String::as_str) != Some(top) {
+                        continue;
+                    }
+                    &parts[1..]
+                }
+                None => &parts,
+            };
+            if rel_parts.is_empty() || entry.is_dir() {
+                continue;
+            }
+            let rel = rel_parts.join("/");
+            if !seen.insert(rel.clone()) {
+                return Err(format!("Duplicate resource pack path: {rel}"));
+            }
+            writer
+                .start_file(&rel, options)
+                .map_err(|e| format!("Could not write resource pack entry: {e}"))?;
+            let remaining = MAX_UNPACKED_BYTES.saturating_sub(written_bytes);
+            let mut limited = (&mut entry).take(remaining + 1);
+            let copied = io::copy(&mut limited, &mut writer)
+                .map_err(|e| format!("Could not repack resource pack entry: {e}"))?;
+            written_bytes = written_bytes.saturating_add(copied);
+            if written_bytes > MAX_UNPACKED_BYTES {
+                return Err("Resource pack ZIP unpacks to more than 512 MiB.".into());
+            }
+        }
+        writer
+            .finish()
+            .map_err(|e| format!("Could not finalize resource pack ZIP: {e}"))?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&part);
+        return Err(e);
+    }
+    #[cfg(windows)]
+    if dest.exists() {
+        let _ = fs::remove_file(dest);
+    }
+    #[cfg(windows)]
+    if dest.exists() {
+        let _ = fs::remove_file(dest);
+    }
+    fs::rename(&part, dest).map_err(|e| {
+        let _ = fs::remove_file(&part);
+        format!("{}: {e}", dest.display())
+    })
+}
+
 pub(crate) fn copy_zip_atomically(zip_path: &Path, dest: &Path) -> Result<(), String> {
     let parent = dest
         .parent()
@@ -114,6 +214,10 @@ pub(crate) fn copy_zip_atomically(zip_path: &Path, dest: &Path) -> Result<(), St
     if let Err(e) = copy_res {
         let _ = fs::remove_file(&part);
         return Err(format!("{}: {e}", dest.display()));
+    }
+    #[cfg(windows)]
+    if dest.exists() {
+        let _ = fs::remove_file(dest);
     }
     fs::rename(&part, dest).map_err(|e| {
         let _ = fs::remove_file(&part);
@@ -285,23 +389,65 @@ pub fn import_resource_pack(
     let mut archive = ZipArchive::new(BufReader::new(file))
         .map_err(|e| format!("Invalid resource pack ZIP: {e}"))?;
 
-    let mut has_pack_mcmeta = false;
+    let mut has_root_mcmeta = false;
+    let mut nested_top: Option<String> = None;
+    let mut top_folders = std::collections::HashSet::new();
+    let mut has_backslash = false;
+    let mut total_unpacked: u64 = 0;
+
     for i in 0..archive.len() {
         let entry = archive
             .by_index(i)
             .map_err(|e| format!("Could not read ZIP entry: {e}"))?;
         let name = entry
             .name()
-            .map_err(|e| format!("Invalid ZIP entry name: {e}"))?;
-        let parts = validate_zip_path(&name)?;
-        if !entry.is_dir() && parts.len() == 1 && parts[0] == "pack.mcmeta" {
-            has_pack_mcmeta = true;
-            break;
+            .map_err(|e| format!("Invalid ZIP entry name: {e}"))?
+            .into_owned();
+        if name.contains('\\') {
+            has_backslash = true;
+        }
+        if entry.unix_mode().unwrap_or_default() & 0o170000 == 0o120000 {
+            return Err("Symbolic links are not allowed in resource packs.".into());
+        }
+        let parts = validate_resource_pack_zip_path(&name)?;
+        if parts.is_empty() || parts.first().map(String::as_str) == Some("__MACOSX") {
+            continue;
+        }
+        if !entry.is_dir() {
+            total_unpacked = total_unpacked
+                .checked_add(entry.size())
+                .ok_or_else(|| "Resource pack ZIP is too large to unpack.".to_owned())?;
+            if total_unpacked > MAX_UNPACKED_BYTES {
+                return Err("Resource pack ZIP unpacks to more than 512 MiB.".into());
+            }
+            top_folders.insert(parts[0].clone());
+            if parts.len() == 1 && parts[0] == "pack.mcmeta" {
+                has_root_mcmeta = true;
+            } else if parts.len() == 2 && parts[1] == "pack.mcmeta" {
+                match nested_top.as_deref() {
+                    None => nested_top = Some(parts[0].clone()),
+                    Some(existing) if existing == parts[0] => {}
+                    Some(_) => {
+                        return Err("Resource pack ZIP contains multiple packs.".into());
+                    }
+                }
+            }
+        } else {
+            top_folders.insert(parts[0].clone());
         }
     }
-    if !has_pack_mcmeta {
+    drop(archive);
+
+    let strip_top = if has_root_mcmeta {
+        None
+    } else if let Some(top) = nested_top {
+        if top_folders.len() > 1 {
+            return Err("Resource pack ZIP contains extra folders beside the pack root.".into());
+        }
+        Some(top)
+    } else {
         return Err("That ZIP is not a resource pack (missing pack.mcmeta).".into());
-    }
+    };
 
     let stem = display_name
         .strip_suffix(".zip")
@@ -310,7 +456,11 @@ pub fn import_resource_pack(
     let dir = profile_home.join("resourcepacks");
     fs::create_dir_all(&dir).map_err(|e| format!("Could not create resourcepacks folder: {e}"))?;
     let dest = unique_child(&dir, &slugify(stem, "resource-pack"), ".zip");
-    copy_zip_atomically(zip_path, &dest)?;
+    if strip_top.is_none() && !has_backslash {
+        copy_zip_atomically(zip_path, &dest)?;
+    } else {
+        repack_resource_pack_zip(zip_path, &dest, strip_top.as_deref())?;
+    }
     Ok(dest
         .file_name()
         .unwrap_or_default()
@@ -508,11 +658,9 @@ pub fn export_world(
     Ok(dest)
 }
 
-const ERR_HNMOD: &str = "The .hnmod format is retired. Use a compatible Horizon .hmod or Sunrise content .smod instead.";
-const ERR_NATIVE_HMOD: &str = "Native-code mods aren't supported on Android — they require desktop Rust compilation. Only WebAssembly and content .hmod mods run on phones.";
-const ERR_SMOD: &str = "This Sunrise mod uses features Meridian does not support.";
+const ERR_HNMOD: &str = "The .hnmod format is retired. Use a compatible Horizon .hmod or Sunrise .smod instead.";
 const ERR_JAR: &str =
-    "Java mods (.jar) aren't supported — Meridian runs Horizon WebAssembly and content .hmod mods.";
+    "Java mods (.jar) aren't supported — Meridian runs Horizon WebAssembly, native, and content .hmod mods.";
 const ERR_NESTED_MANIFEST: &str = "Invalid .hmod layout: horizon-mod.toml must be at the root of the archive, not inside a subfolder.";
 
 /// Identity of a locally imported `.hmod` (for syncing launcher profile state and UI).
@@ -532,7 +680,7 @@ fn manifest_declares_native(text: &str) -> bool {
     })
 }
 
-/// Write a validated package to a private staging file, converting compatible Sunrise content.
+/// Write a validated package to a private staging file, converting compatible Sunrise mods.
 pub(crate) fn prepare_mod(
     path: &Path,
     name: &str,
@@ -558,6 +706,7 @@ pub(crate) fn prepare_mod(
         sunrise |= !entry.is_dir() && name == "sunrise-mod.toml";
         horizon |= !entry.is_dir() && name == "horizon-mod.toml";
     }
+    drop(zip);
     if sunrise && horizon {
         return Err("Archive contains both Sunrise and Horizon manifests.".into());
     }
@@ -569,135 +718,22 @@ pub(crate) fn prepare_mod(
         check_prepared_size(dest)?;
         return read_hmod_manifest(dest, name);
     }
-    let mut names = std::collections::HashSet::new();
-    let mut total = 0u64;
-    for i in 0..zip.len() {
-        let entry = zip.by_index(i).map_err(|e| e.to_string())?;
-        let raw = entry.name().map_err(|e| e.to_string())?.into_owned();
-        let parts = validate_zip_path(&raw)?;
-        let canonical = parts.join("/");
-        if canonical.is_empty()
-            || raw.trim_end_matches('/') != canonical
-            || !names.insert(canonical.to_ascii_lowercase())
-        {
-            return Err(format!("Duplicate or non-canonical package path: {raw}"));
-        }
-        if entry.unix_mode().unwrap_or_default() & 0o170000 == 0o120000 {
-            return Err(format!("Symlink in mod package: {raw}"));
-        }
-        total = total
-            .checked_add(entry.size())
-            .ok_or("Mod package is too large.")?;
-        if total > MAX_UNPACKED_BYTES || zip.len() > 100_000 {
-            return Err("Mod package expands beyond the import limit.".into());
-        }
+    let converted = horizon_mod_package::smod_compat::convert_smod_to_hmod(path, dest, true, None)
+        .map_err(|e| {
+            if e.contains("sunrise-mod.toml") || e.contains("horizon-mod.toml") {
+                format!("Invalid or incompatible Sunrise manifest: {e}")
+            } else {
+                e
+            }
+        })?;
+    check_prepared_size(dest)?;
+    if !crate::launch::valid_mod_id(&converted.manifest.id) {
+        return Err(format!(
+            "Unsupported mod id {:?} in sunrise-mod.toml.",
+            converted.manifest.id
+        ));
     }
-    let result = (|| {
-        let mut entry = zip.by_name("sunrise-mod.toml").map_err(|e| e.to_string())?;
-        if entry.size() > horizon_mod_package::manifest::MAX_MANIFEST {
-            return Err("Mod manifest is too large.".into());
-        }
-        let mut text = String::new();
-        (&mut entry)
-            .take(horizon_mod_package::manifest::MAX_MANIFEST + 1)
-            .read_to_string(&mut text)
-            .map_err(|e| e.to_string())?;
-        if text.len() as u64 > horizon_mod_package::manifest::MAX_MANIFEST {
-            return Err("Mod manifest is too large.".into());
-        }
-        drop(entry);
-        let mut table: toml::Table = text
-            .parse()
-            .map_err(|e| format!("Invalid Sunrise manifest: {e}"))?;
-        for field in [
-            "native",
-            "wasm",
-            "wasm_memory_mib",
-            "served_by",
-            "runtime",
-            "builtin",
-            "jar",
-            "internals",
-            "inject",
-        ] {
-            if table.contains_key(field) {
-                return Err(format!("{ERR_SMOD} Unsupported field: {field}."));
-            }
-        }
-        table
-            .entry("api")
-            .or_insert_with(|| toml::Value::String("0.2".into()));
-        table
-            .entry("capabilities")
-            .or_insert_with(|| toml::Value::Array(vec![toml::Value::String("registries".into())]));
-        let text = toml::to_string(&table).map_err(|e| e.to_string())?;
-        let manifest = horizon_mod_package::Manifest::parse(&text)
-            .map_err(|e| format!("Invalid or incompatible Sunrise manifest: {e}"))?;
-        if !crate::launch::valid_mod_id(&manifest.id) {
-            return Err("Unsupported mod id.".into());
-        }
-        let mut writer = ZipWriter::new(File::create(dest).map_err(|e| e.to_string())?);
-        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-        let mut output_names = std::collections::HashSet::new();
-        let mut written = 0u64;
-        for i in 0..zip.len() {
-            let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
-            if entry.is_dir() {
-                continue;
-            }
-            let original = entry.name().map_err(|e| e.to_string())?.into_owned();
-            let mut parts: Vec<&str> = original.split('/').collect();
-            let output = if original == "sunrise-mod.toml" {
-                "horizon-mod.toml".to_owned()
-            } else {
-                if parts.first() == Some(&"data") && parts.get(2) == Some(&"sunrise") {
-                    // ponytail: only block/item schemas are verified; validate other schemas before allowing them.
-                    if parts.len() < 5
-                        || !manifest
-                            .owned_namespaces()
-                            .any(|ns| Some(&ns) == parts.get(1))
-                        || !matches!(parts.get(3), Some(&"block" | &"item"))
-                    {
-                        return Err(format!("Unsupported Sunrise content path: {original}"));
-                    }
-                    parts[2] = "horizon";
-                }
-                if !matches!(parts.first(), Some(&"assets" | &"data")) && original != "icon.png" {
-                    return Err(format!("Unsupported Sunrise package file: {original}"));
-                }
-                parts.join("/")
-            };
-            if !output_names.insert(output.to_ascii_lowercase()) {
-                return Err(format!("Conflicting package path: {output}"));
-            }
-            writer
-                .start_file(output, options)
-                .map_err(|e| e.to_string())?;
-            if original == "sunrise-mod.toml" {
-                writer
-                    .write_all(text.as_bytes())
-                    .map_err(|e| e.to_string())?;
-            } else {
-                let copied = io::copy(
-                    &mut (&mut entry).take(MAX_UNPACKED_BYTES - written + 1),
-                    &mut writer,
-                )
-                .map_err(|e| e.to_string())?;
-                written += copied;
-                if written > MAX_UNPACKED_BYTES {
-                    return Err("Mod package expands beyond the import limit.".into());
-                }
-            }
-        }
-        writer.finish().map_err(|e| e.to_string())?;
-        check_prepared_size(dest)?;
-        let package = horizon_mod_package::Package::read(dest)
-            .map_err(|e| format!("Invalid converted mod: {e}"))?;
-        horizon_mod_package::content::Content::read(dest, &package.manifest)
-            .map_err(|e| format!("Incompatible Sunrise content: {e}"))?;
-        Ok(package.manifest)
-    })();
-    result
+    Ok(converted.manifest)
 }
 
 fn check_prepared_size(path: &Path) -> Result<(), String> {
@@ -740,7 +776,7 @@ fn with_prepared_mod<T>(
     result
 }
 
-/// Parses and validates a `.hmod` package inside an archive, rejecting native-only and unsupported mod formats.
+/// Parses and validates a `.hmod` package inside an archive, rejecting legacy `.hnmod` and malformed archives.
 fn read_hmod_manifest(
     path: &Path,
     display_name: &str,
@@ -818,9 +854,6 @@ fn read_hmod_manifest(
 
     match horizon_mod_package::Package::read(path) {
         Ok(package) => {
-            if package.is_native() {
-                return Err(ERR_NATIVE_HMOD.to_owned());
-            }
             if !crate::launch::valid_mod_id(&package.manifest.id) {
                 return Err(format!(
                     "Unsupported mod id {:?} in horizon-mod.toml.",
@@ -831,7 +864,7 @@ fn read_hmod_manifest(
         }
         Err(err) => {
             if manifest_declares_native(&text) {
-                return Err(ERR_NATIVE_HMOD.to_owned());
+                return Err(format!("Invalid or incompatible native mod package: {err}"));
             }
             Err(format!("Invalid mod package: {err}"))
         }
@@ -938,7 +971,11 @@ pub fn classify_staged_file(
     let mut has_world = false;
     let mut has_shader = false;
     let mut has_native_shader = false;
-    let mut has_resource_pack = false;
+    let mut has_root_mcmeta = false;
+    let mut nested_mcmeta_top: Option<String> = None;
+    let mut multi_mcmeta_top = false;
+    let mut rp_top_folders = std::collections::HashSet::new();
+    let mut first_backslash_err: Option<String> = None;
 
     for i in 0..archive.len() {
         let entry = archive
@@ -946,8 +983,19 @@ pub fn classify_staged_file(
             .map_err(|e| format!("Could not read ZIP entry: {e}"))?;
         let name = entry
             .name()
-            .map_err(|e| format!("Invalid ZIP entry name: {e}"))?;
-        let parts = validate_zip_path(&name)?;
+            .map_err(|e| format!("Invalid ZIP entry name: {e}"))?
+            .into_owned();
+        let parts = match validate_zip_path(&name) {
+            Ok(parts) => parts,
+            Err(err) => {
+                if name.contains('\\') {
+                    first_backslash_err.get_or_insert(err);
+                    validate_resource_pack_zip_path(&name)?
+                } else {
+                    return Err(err);
+                }
+            }
+        };
         has_native_shader |= native_shader_manifest(&name, entry.is_dir());
         if parts.is_empty() {
             continue;
@@ -985,11 +1033,34 @@ pub fn classify_staged_file(
         {
             has_shader = true;
         }
-        if !entry.is_dir() && parts.len() == 1 && parts[0] == "pack.mcmeta" {
-            has_resource_pack = true;
+        if parts.first().map(String::as_str) != Some("__MACOSX") {
+            rp_top_folders.insert(parts[0].clone());
+            if !entry.is_dir() && parts.len() == 1 && parts[0] == "pack.mcmeta" {
+                has_root_mcmeta = true;
+            } else if !entry.is_dir() && parts.len() == 2 && parts[1] == "pack.mcmeta" {
+                match nested_mcmeta_top.as_deref() {
+                    None => nested_mcmeta_top = Some(parts[0].clone()),
+                    Some(existing) if existing == parts[0] => {}
+                    Some(_) => multi_mcmeta_top = true,
+                }
+            }
         }
     }
     drop(archive);
+
+    let has_resource_pack =
+        has_root_mcmeta || (!multi_mcmeta_top && nested_mcmeta_top.is_some() && rp_top_folders.len() == 1);
+    if let Some(err) = first_backslash_err {
+        if has_resource_pack {
+            return Ok(StagedFile {
+                kind: crate::ImportKind::ResourcePack,
+                display_name: display_name.to_owned(),
+                detail: String::new(),
+                replaces: false,
+            });
+        }
+        return Err(err);
+    }
 
     let is_hshader = lower.ends_with(".hshader");
     if is_hshader && !has_native_shader {
@@ -1388,8 +1459,9 @@ mixins = "0123456789abcdef0123456789abcdef01234567"
                 ("src/lib.rs", b"pub fn init() {}"),
             ],
         );
-        let native_err = classify_staged_file(&native_hmod, "Native.hmod", &root).unwrap_err();
-        assert!(native_err.contains("Native-code mods"), "{native_err}");
+        let staged_native = classify_staged_file(&native_hmod, "Native.hmod", &root).unwrap();
+        assert_eq!(staged_native.kind, crate::ImportKind::Mod);
+        assert_eq!(staged_native.detail, "Native Mod 1.0.0");
 
         let world = root.join("world.zip");
         make_zip(&world, &[("MyWorld/level.dat", b"nbt")]);
@@ -1503,7 +1575,7 @@ mixins = "0123456789abcdef0123456789abcdef01234567"
         let e = classify_staged_file(&legacy_named_hmod, "legacy.hmod", &profile).unwrap_err();
         assert!(e.contains(".hnmod"), "{e}");
 
-        // Valid [native] .hmod and older/unknown-field [native] .hmod
+        // Valid [native] .hmod succeeds; incomplete/unknown-field [native] .hmod is rejected.
         let native_hmod = root.join("native.hmod");
         make_zip(
             &native_hmod,
@@ -1516,8 +1588,10 @@ mixins = "0123456789abcdef0123456789abcdef01234567"
                 ("src/lib.rs", b"pub fn init() {}"),
             ],
         );
-        let e = import_mod(&native_hmod, &profile, "native.hmod").unwrap_err();
-        assert!(e.contains("Native-code mods"), "{e}");
+        let ok_native = import_mod(&native_hmod, &profile, "native.hmod").unwrap();
+        assert_eq!(ok_native.id, "native_mod");
+        assert_eq!(ok_native.name, "Native Mod");
+        assert!(profile.join("horizon-mods/native_mod.hmod").is_file());
 
         let old_native = root.join("old_native.hmod");
         make_zip(
@@ -1538,9 +1612,9 @@ legacy_field = true
             )],
         );
         let e = import_mod(&old_native, &profile, "old_native.hmod").unwrap_err();
-        assert!(e.contains("Native-code mods"), "{e}");
+        assert!(e.contains("native mod package"), "{e}");
         let e = classify_staged_file(&old_native, "old_native.hmod", &profile).unwrap_err();
-        assert!(e.contains("Native-code mods"), "{e}");
+        assert!(e.contains("native mod package"), "{e}");
 
         // Malformed Sunrise manifests are rejected for either extension.
         let smod = root.join("mod.smod");
@@ -1619,6 +1693,113 @@ legacy_field = true
         let ok = import_mod(&content_hmod, &profile, "content.hmod").unwrap();
         assert_eq!(ok.id, "demo_mod");
         assert_eq!(ok.name, "Demo Mod");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn imports_native_mixin_smod_and_nested_or_backslash_resource_packs() {
+        let root = scratch();
+        let profile = root.join("profile");
+
+        let native_smod = root.join("viewer.smod");
+        make_zip(
+            &native_smod,
+            &[
+                (
+                    "sunrise-mod.toml",
+                    br#"
+id = "viewer_smod"
+name = "Viewer Smod"
+version = "0.2.2"
+capabilities = ["registries"]
+
+[native]
+game = "26.3"
+sunrise = "0123456789abcdef0123456789abcdef01234567"
+
+[[native.mixin]]
+id = "hook"
+target = "sunrise_client::ui::draw"
+kind = "HEAD"
+helper = "src/hook.rs"
+"#,
+                ),
+                (
+                    "Cargo.toml",
+                    b"[package]\nname='viewer_smod'\nversion='0.2.2'\n[dependencies]\nsunrise-mod-api = '0.2'\n",
+                ),
+                (
+                    "src/lib.rs",
+                    b"pub fn init() { let _ = sunrise_core::MARKER; }",
+                ),
+                (
+                    "src/hook.rs",
+                    b"pub fn hook() {}",
+                ),
+            ],
+        );
+        let staged_smod = classify_staged_file(&native_smod, "viewer.smod", &profile).unwrap();
+        assert_eq!(staged_smod.kind, crate::ImportKind::Mod);
+        assert_eq!(staged_smod.detail, "Viewer Smod 0.2.2");
+
+        let imported = import_mod(&native_smod, &profile, "viewer.smod").unwrap();
+        assert_eq!(imported.id, "viewer_smod");
+        let installed_hmod = profile.join("horizon-mods/viewer_smod.hmod");
+        assert!(installed_hmod.is_file());
+        let pkg = horizon_mod_package::Package::read(&installed_hmod).unwrap();
+        assert!(pkg.is_native());
+        assert_eq!(pkg.manifest.native.unwrap().mixin[0].target, "horizon_client::ui::draw");
+
+        // Nested-root and Windows backslash resource pack ZIPs are normalized and unpacked cleanly.
+        let nested_rp = root.join("nested-rp.zip");
+        make_zip(
+            &nested_rp,
+            &[
+                ("__MACOSX/MyPack/._pack.mcmeta", b"junk"),
+                ("MyPack/pack.mcmeta", br#"{"pack":{"pack_format":34,"description":"Nested"}}"#),
+                ("MyPack/assets/minecraft/textures/block/stone.png", b"stone"),
+            ],
+        );
+        assert_eq!(
+            classify_staged_file(&nested_rp, "NestedPack.zip", &profile)
+                .unwrap()
+                .kind,
+            crate::ImportKind::ResourcePack
+        );
+        let out_nested = import_resource_pack(&nested_rp, &profile, "NestedPack.zip").unwrap();
+        let mut z1 = ZipArchive::new(File::open(profile.join("resourcepacks").join(&out_nested)).unwrap()).unwrap();
+        assert!(z1.by_name("pack.mcmeta").is_ok());
+        assert!(z1.by_name("assets/minecraft/textures/block/stone.png").is_ok());
+        drop(z1);
+
+        let bs_rp = root.join("bs-rp.zip");
+        make_zip(
+            &bs_rp,
+            &[
+                ("WinPack\\pack.mcmeta", br#"{"pack":{"pack_format":34,"description":"Win"}}"#),
+                ("WinPack\\assets\\minecraft\\optifine\\color.properties", b"lilypad=208030"),
+            ],
+        );
+        assert_eq!(
+            classify_staged_file(&bs_rp, "WinPack.zip", &profile)
+                .unwrap()
+                .kind,
+            crate::ImportKind::ResourcePack
+        );
+        let out_bs = import_resource_pack(&bs_rp, &profile, "WinPack.zip").unwrap();
+        let mut z2 = ZipArchive::new(File::open(profile.join("resourcepacks").join(&out_bs)).unwrap()).unwrap();
+        assert!(z2.by_name("pack.mcmeta").is_ok());
+        assert!(z2.by_name("assets/minecraft/optifine/color.properties").is_ok());
+        drop(z2);
+
+        // Multi-folder pack is rejected cleanly.
+        let multi_rp = root.join("multi-rp.zip");
+        make_zip(
+            &multi_rp,
+            &[("PackA/pack.mcmeta", b"{}"), ("PackB/readme.txt", b"x")],
+        );
+        assert!(import_resource_pack(&multi_rp, &profile, "multi.zip").is_err());
 
         fs::remove_dir_all(root).unwrap();
     }

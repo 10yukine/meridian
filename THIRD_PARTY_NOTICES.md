@@ -554,6 +554,14 @@ shader-pack compatibility and mobile auto-tuning fixes from Starling `v0.9.0` (M
 2026 Ludovic Marie and the Horizon contributors,
 [5432370d5736](https://github.com/starling-client/starling/tree/5432370d573642041585c69b40fb045b27133488)).
 
+`packaging/android/java/io/github/u10yukine/meridian/NativeMods.java`, the native-library boot
+hook in `packaging/android/java/io/github/u10yukine/meridian/MeridianActivity.java`,
+`crates/meridian-android/src/native_mods.rs`, and `tools/meridian_native_build.py` adapt the
+crash-guarded custom native library loader and Android native-mod bundle builder from Starling
+`v0.9.0` (`NativeMods.java`, `StarlingActivity.java`, `crates/horizon-client/src/android.rs`,
+`crates/horizon-client/src/android_lib.rs`, and `packaging/android/mod_build_server.py`, MIT,
+[5432370d5736](https://github.com/starling-client/starling/tree/5432370d573642041585c69b40fb045b27133488)).
+
 ## PCG3D hash
 
 `hash3` in `crates/horizon-client-render/src/hdr.wgsl`, the noise HDR10 output's dither is made from, is the

@@ -61,6 +61,17 @@ pub struct PackColors {
     pub env: Environment,
     /// The fog the packs' fluid modifiers give water and lava.
     pub fluid_fog: FluidFogs,
+    /// OptiFine `color.properties` overrides (`text.sign`, `text.boss`, `text.code.*`, fog/sky,
+    /// lilypad, water/portal particles).
+    pub text_sign: Option<u32>,
+    pub text_boss: Option<u32>,
+    pub text_codes: [Option<u32>; 32],
+    pub fog_nether: Option<u32>,
+    pub fog_end: Option<u32>,
+    pub sky_end: Option<u32>,
+    pub lilypad: Option<u32>,
+    pub particle_water: Option<u32>,
+    pub particle_portal: Option<u32>,
 }
 
 /// A fluid modifier's fog: a flat colour (RGB), and the fog's radius and fade multipliers (1 is
@@ -91,6 +102,15 @@ impl Default for PackColors {
             xp_bar: [None; 2],
             env: Environment::default(),
             fluid_fog: FluidFogs::default(),
+            text_sign: None,
+            text_boss: None,
+            text_codes: [None; 32],
+            fog_nether: None,
+            fog_end: None,
+            sky_end: None,
+            lilypad: None,
+            particle_water: None,
+            particle_portal: None,
         }
     }
 }

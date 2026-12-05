@@ -37,6 +37,7 @@ pub enum Method {
     OverlayVertical,
     OverlayHorizontalVertical,
     OverlayVerticalHorizontal,
+    OverlayQuad,
 }
 
 impl Method {
@@ -63,6 +64,7 @@ impl Method {
             "overlay_vertical" => OverlayVertical,
             "overlay_horizontal+vertical" | "overlay_h+v" => OverlayHorizontalVertical,
             "overlay_vertical+horizontal" | "overlay_v+h" => OverlayVerticalHorizontal,
+            "overlay_quad" => OverlayQuad,
             _ => return None,
         })
     }
@@ -80,7 +82,7 @@ impl Method {
         match self {
             Ctm | OverlayCtm => n(47),
             CtmCompact => (5, None),
-            Horizontal | Vertical | OverlayHorizontal | OverlayVertical => n(4),
+            Horizontal | Vertical | OverlayHorizontal | OverlayVertical | OverlayQuad => n(4),
             HorizontalVertical
             | VerticalHorizontal
             | OverlayHorizontalVertical
@@ -675,9 +677,17 @@ mod tests {
         assert!(!ok("repeat", "width=3\nheight=2\ntiles=0-4"));
         assert!(!ok("repeat", "tiles=0"));
         assert!(ok("overlay", "tiles=0-15 <skip>"));
+        assert!(ok("overlay_quad", "tiles=0-3"));
+        assert!(!ok("overlay_quad", "tiles=0-2"));
+        assert!(!ok("overlay_quad", "tiles=0-4"));
         assert!(!ok("overlay_fixed", "tiles=<default>"));
         assert!(!ok("spiral", "tiles=0"));
         assert!(!ok("random", ""));
+        let quad = rule("a.properties", "matchBlocks=stone\nmethod=overlay_quad\ntiles=0-3")
+            .unwrap()
+            .unwrap();
+        assert_eq!(quad.method, Method::OverlayQuad);
+        assert!(quad.method.is_overlay());
     }
 
     #[test]

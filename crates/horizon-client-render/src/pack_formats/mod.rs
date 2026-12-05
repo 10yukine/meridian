@@ -6,6 +6,7 @@
 mod colors;
 mod custom_sky;
 mod item_bars;
+mod lightmap;
 
 use crate::resource_source::ResourceSource;
 use std::sync::Arc;
@@ -30,6 +31,14 @@ impl PackFormats for Formats {
     ) -> Option<Arc<dyn crate::custom_sky::SkyLayers>> {
         let sky = custom_sky::CustomSky::load(root);
         (!sky.is_empty()).then(|| Arc::new(sky) as _)
+    }
+
+    fn custom_lightmap(
+        &self,
+        root: &ResourceSource,
+    ) -> Option<Arc<dyn crate::custom_lightmap::CustomLightmap>> {
+        let map = lightmap::CustomLightmap::load(root);
+        (!map.is_empty()).then(|| Arc::new(map) as _)
     }
 
     fn item_bars(&self, root: &ResourceSource) -> Option<Arc<dyn crate::pack_palette::ItemBars>> {

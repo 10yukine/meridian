@@ -33,10 +33,41 @@ impl Source {
             Self::Dir(root) => Ok(crate::resource_source::ResourceSource::directory(
                 root.clone(),
             )),
-            Self::Zip(path) => crate::resource_source::ResourceSource::archive(path),
+            Self::Zip(path) => {
+                let zip = crate::zip::Zip::open(path)?;
+                let nested = (!zip.contains("pack.mcmeta"))
+                    .then(|| nested_pack_root(&zip))
+                    .flatten();
+                let source = crate::resource_source::ResourceSource::opened_archive(zip);
+                match nested {
+                    Some(dir) => source.subdirectory(&dir),
+                    None => Ok(source),
+                }
+            }
             Self::Opened(source) => Ok(source.clone()),
         }
     }
+}
+
+/// When a ZIP lacks root `pack.mcmeta`, return its single non-`__MACOSX` top-level directory if
+/// it contains `<dir>/pack.mcmeta` and stays inside the archive root.
+pub(super) fn nested_pack_root(zip: &crate::zip::Zip) -> Option<String> {
+    let mut top_dir: Option<&str> = None;
+    for name in zip.names() {
+        let Some((dir, _)) = name.split_once('/') else {
+            continue;
+        };
+        if dir == "__MACOSX" {
+            continue;
+        }
+        match top_dir {
+            None => top_dir = Some(dir),
+            Some(existing) if existing == dir => {}
+            Some(_) => return None,
+        }
+    }
+    let dir = top_dir?;
+    (stays_inside(dir) && zip.contains(&format!("{dir}/pack.mcmeta"))).then(|| dir.to_owned())
 }
 #[derive(Clone, Debug)]
 pub struct Pack {
@@ -3014,6 +3045,67 @@ mod tests {
         assert!(
             !out.join("assets/minecraft/textures/block/dirt.png")
                 .exists()
+        );
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn nested_root_zip_loads_meta_icon_and_assets_while_rejecting_ambiguous() {
+        use std::io::Write as _;
+        let base = std::env::temp_dir().join(format!("horizon-nested-zip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let packs_dir = base.join("packs");
+        fs::create_dir_all(&packs_dir).unwrap();
+        let meta = br#"{"pack":{"description":"nested","pack_format":97}}"#;
+        let write_zip = |name: &str, entries: &[(&str, &[u8])]| {
+            let mut zip = zip::ZipWriter::new(fs::File::create(packs_dir.join(name)).unwrap());
+            for (path, data) in entries {
+                zip.start_file(*path, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                zip.write_all(data).unwrap();
+            }
+            zip.finish().unwrap();
+        };
+        write_zip(
+            "nested.zip",
+            &[
+                ("__MACOSX/CoolPack/._pack.mcmeta", b"junk"),
+                ("CoolPack/pack.mcmeta", meta),
+                ("CoolPack/pack.png", b"icon"),
+                (
+                    "CoolPack/assets/minecraft/textures/block/stone.png",
+                    b"nested-stone",
+                ),
+            ],
+        );
+        write_zip(
+            "multi.zip",
+            &[("PackA/pack.mcmeta", meta), ("PackB/readme.txt", b"extra")],
+        );
+        write_zip(
+            "nomcmeta.zip",
+            &[(
+                "CoolPack/assets/minecraft/textures/block/stone.png",
+                b"no-meta",
+            )],
+        );
+
+        let discovered = folder(&packs_dir, (97, 0));
+        assert_eq!(
+            discovered.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            ["file/nested.zip"]
+        );
+        assert_eq!(discovered[0].description.plain(), "nested");
+        assert_eq!(discovered[0].icon_png().as_deref(), Some(b"icon".as_slice()));
+        let tree = resources(
+            crate::resource_source::ResourceSource::indexed(BTreeMap::new()),
+            &discovered,
+        )
+        .unwrap();
+        assert_eq!(
+            tree.read("assets/minecraft/textures/block/stone.png")
+                .unwrap(),
+            b"nested-stone"
         );
         let _ = fs::remove_dir_all(base);
     }

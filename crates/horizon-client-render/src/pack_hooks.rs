@@ -29,6 +29,14 @@ pub trait PackFormats: Send + Sync {
         None
     }
 
+    /// The per-dimension custom lightmaps (`optifine/lightmap/world<N>.png`), if any.
+    fn custom_lightmap(
+        &self,
+        _root: &ResourceSource,
+    ) -> Option<Arc<dyn crate::custom_lightmap::CustomLightmap>> {
+        None
+    }
+
     /// The durability bar colours the overlay sets by item, if any.
     fn item_bars(&self, _root: &ResourceSource) -> Option<Arc<dyn crate::pack_palette::ItemBars>> {
         None

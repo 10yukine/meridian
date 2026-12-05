@@ -135,6 +135,61 @@ fn load(folder: &Path) -> Result<Vec<&'static mod_api::__private::native::Native
         .collect()
 }
 
+/// Load and validate all native mod libraries listed in `<folder>/native-mods.json`.
+/// Returns an empty list if `<folder>` or `<folder>/native-mods.json` does not exist.
+pub fn load_from_dir(
+    folder: &Path,
+) -> Result<Vec<&'static mod_api::__private::native::NativeMod>, String> {
+    load(folder)
+}
+
+fn collect_libraries(
+    libraries: Vec<&'static mod_api::__private::native::NativeMod>,
+) -> (
+    Vec<mod_api::ModEntry>,
+    Vec<crate::SlotListener>,
+    &'static [mod_api::__private::native::BuiltMod],
+) {
+    let mut entries = Vec::new();
+    let mut slots = Vec::new();
+    let mut built = Vec::new();
+    let mut installs = Vec::new();
+    // Every patch copy is installed and checked before any mod's hook factory runs, as the
+    // generated `main` did: a factory may call a patched function, and a refused install stops
+    // the start before any mod code beyond the installs has run.
+    for library in &libraries {
+        installs.extend((library.installs)());
+    }
+    horizon_client::entry::installed(&installs);
+    for library in libraries {
+        entries.extend((library.entries)());
+        slots.extend((library.slots)());
+        built.extend_from_slice(library.built);
+    }
+    (entries, slots, Box::leak(built.into_boxed_slice()))
+}
+
+/// Start the engine after loading checked native libraries and package manifests from `dir`.
+pub fn run_with_native_dir(dir: &Path, startup: horizon_client::entry::Startup) {
+    let libraries = load_from_dir(dir).unwrap_or_else(|error| {
+        eprintln!("Horizon: refusing native startup: {error}");
+        std::process::exit(1);
+    });
+    let (entries, slots, built) = collect_libraries(libraries);
+    let runtime = horizon_mod_package::runtime::Runtime::load_from_roots(
+        &[
+            dir.join(horizon_mod_package::mod_list::NATIVE_DIR),
+            dir.join(horizon_mod_package::mod_list::DIR),
+        ],
+        built,
+    )
+    .unwrap_or_else(|error| {
+        eprintln!("Horizon: {error}");
+        std::process::exit(1);
+    });
+    crate::loading::main_with_runtime(entries, &slots, runtime, startup);
+}
+
 /// Start the fixed executable, registering checked native libraries before the engine seal.
 pub fn main() {
     horizon_guest_stack::run_main(|| {
@@ -142,33 +197,13 @@ pub fn main() {
         let startup = horizon_client::entry::prepare();
         let result = std::env::current_exe()
             .map_err(|e| e.to_string())
-            .and_then(|exe| load(exe.parent().expect("executable parent")));
+            .and_then(|exe| load_from_dir(exe.parent().expect("executable parent")));
         let libraries = result.unwrap_or_else(|error| {
             eprintln!("Horizon: refusing native startup: {error}");
             std::process::exit(1);
         });
-        let mut entries = Vec::new();
-        let mut slots = Vec::new();
-        let mut built = Vec::new();
-        let mut installs = Vec::new();
-        // Every patch copy is installed and checked before any mod's hook factory runs, as the
-        // generated `main` did: a factory may call a patched function, and a refused install stops
-        // the start before any mod code beyond the installs has run.
-        for library in &libraries {
-            installs.extend((library.installs)());
-        }
-        horizon_client::entry::installed(&installs);
-        for library in libraries {
-            entries.extend((library.entries)());
-            slots.extend((library.slots)());
-            built.extend_from_slice(library.built);
-        }
-        crate::main_with(
-            entries,
-            &slots,
-            Box::leak(built.into_boxed_slice()),
-            startup,
-        );
+        let (entries, slots, built) = collect_libraries(libraries);
+        crate::main_with(entries, &slots, built, startup);
     });
 }
 
@@ -223,6 +258,47 @@ mod tests {
         }
         row.file = "../test.so".into();
         assert!(verify(&folder, &[row]).unwrap_err().contains("example"));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn load_from_dir_handles_missing_and_validates_identity_and_hash() {
+        let missing = std::env::temp_dir().join(format!("native-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&missing);
+        assert!(load_from_dir(&missing).unwrap().is_empty());
+
+        let folder = std::env::temp_dir().join(format!("native-dir-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        assert!(load_from_dir(&folder).unwrap().is_empty());
+
+        std::fs::write(folder.join("native-mods.json"), r#"{"libraries":[]}"#).unwrap();
+        assert!(load_from_dir(&folder).unwrap().is_empty());
+
+        std::fs::write(folder.join("libbad.so"), b"payload").unwrap();
+        let bad_identity = serde_json::json!({
+            "libraries": [{
+                "file": "libbad.so",
+                "sha256": format!("{:x}", Sha256::digest(b"payload")),
+                "mod": "bad_id",
+                "identity": format!("wrong_build bad_id 1 {RUSTC_VERSION}")
+            }]
+        });
+        std::fs::write(folder.join("native-mods.json"), bad_identity.to_string()).unwrap();
+        let err = load_from_dir(&folder).err().expect("bad identity must fail");
+        assert!(err.contains("bad_id") && err.contains("identity"), "{err}");
+
+        let bad_hash = serde_json::json!({
+            "libraries": [{
+                "file": "libbad.so",
+                "sha256": "0".repeat(64),
+                "mod": "bad_hash",
+                "identity": format!("{GAME_BUILD_ID} bad_hash 1 {RUSTC_VERSION}")
+            }]
+        });
+        std::fs::write(folder.join("native-mods.json"), bad_hash.to_string()).unwrap();
+        let err = load_from_dir(&folder).err().expect("bad hash must fail");
+        assert!(err.contains("bad_hash") && err.contains("hash mismatch"), "{err}");
+
         std::fs::remove_dir_all(folder).unwrap();
     }
 }

@@ -15,8 +15,12 @@ use std::fs;
 /// The namespace of CIT files outside `textures/` and `models/`.
 pub const NAMESPACE: &str = "horizon_cit";
 
+/// Reserved path prefix inside [`NAMESPACE`] for CIT paths whose characters fall outside
+/// vanilla identifier rules (uppercase, spaces, parentheses, etc.).
+const ENCODED_PREFIX: &str = ".enc/";
+
 /// `<namespace>:<path>`, if both keep to the identifier rules (lower-case letters, digits,
-/// `_.-`, and `/` in the path). CIT Resewn refuses the other paths too.
+/// `_.-`, and `/` in the path).
 fn identifier(namespace: &str, path: &str) -> Option<String> {
     if namespace.is_empty() || path.is_empty() {
         return None;
@@ -24,13 +28,70 @@ fn identifier(namespace: &str, path: &str) -> Option<String> {
     horizon_client_core::identifier::parse_identifier(&format!("{namespace}:{path}"))
 }
 
+fn encode_cit_id(rest: &str) -> Option<String> {
+    if rest.is_empty() || !horizon_optifine::paths::valid(rest) {
+        return None;
+    }
+    let mut encoded = String::with_capacity(ENCODED_PREFIX.len() + rest.len());
+    encoded.push_str(ENCODED_PREFIX);
+    for byte in rest.bytes() {
+        match byte {
+            b'_' => encoded.push_str("__"),
+            b'/' => encoded.push('/'),
+            b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' => encoded.push(byte as char),
+            other => {
+                use std::fmt::Write;
+                let _ = write!(&mut encoded, "_{other:02x}");
+            }
+        }
+    }
+    identifier(NAMESPACE, &encoded)
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
+
+fn decode_cit_path(encoded: &str) -> Option<String> {
+    let bytes = encoded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'_' {
+            match *bytes.get(i + 1)? {
+                b'_' => {
+                    out.push(b'_');
+                    i += 2;
+                }
+                hi => {
+                    let lo = *bytes.get(i + 2)?;
+                    out.push((hex_nibble(hi)? << 4) | hex_nibble(lo)?);
+                    i += 3;
+                }
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 /// The id of a resource path ending in `.<ext>`: `assets/<ns>/<folder>/<p>` is `<ns>:<p>`, any
-/// other `assets/<rest>` is `horizon_cit:<rest>`.
+/// other `assets/<rest>` is `horizon_cit:<rest>` (encoded under `.enc/` if non-identifier bytes are
+/// present).
 fn id(resource: &str, folder: &str, ext: &str) -> Option<String> {
     let rest = resource
         .strip_prefix("assets/")?
         .strip_suffix(ext)?
         .strip_suffix('.')?;
+    if !horizon_optifine::paths::valid(rest) {
+        return None;
+    }
     if let Some((namespace, path)) = rest.split_once('/')
         && let Some(path) = path.strip_prefix(folder).and_then(|p| p.strip_prefix('/'))
     {
@@ -39,7 +100,13 @@ fn id(resource: &str, folder: &str, ext: &str) -> Option<String> {
             .then(|| identifier(namespace, path))
             .flatten();
     }
-    identifier(NAMESPACE, rest)
+    if rest != ".enc"
+        && !rest.starts_with(ENCODED_PREFIX)
+        && let Some(direct) = identifier(NAMESPACE, rest)
+    {
+        return Some(direct);
+    }
+    encode_cit_id(rest)
 }
 
 /// The atlas sprite id of a `.png` resource path.
@@ -56,6 +123,11 @@ pub fn model_id(resource: &str) -> Option<String> {
 /// and for one that would leave the resource root (a pack model may write any id).
 pub fn resource(id: &str, ext: &str) -> Option<String> {
     let rest = id.strip_prefix(NAMESPACE)?.strip_prefix(':')?;
+    if let Some(encoded) = rest.strip_prefix(ENCODED_PREFIX) {
+        let decoded = decode_cit_path(encoded)?;
+        return horizon_optifine::paths::valid(&decoded)
+            .then(|| format!("assets/{decoded}.{ext}"));
+    }
     horizon_optifine::paths::valid(rest).then(|| format!("assets/{rest}.{ext}"))
 }
 
@@ -234,20 +306,60 @@ mod tests {
     #[test]
     fn paths_no_identifier_can_name_are_refused() {
         for path in [
-            "assets/minecraft/optifine/cit/Flame.png",
-            "assets/minecraft/optifine/cit/fire sword.png",
             "assets/minecraft/textures/item/Stick.png",
             "assets/minecraft/optifine/cit/a.json",
             "optifine/cit/a.png",
+            "assets/minecraft/optifine/cit/../escape.png",
         ] {
             assert_eq!(sprite_id(path), None, "{path}");
         }
-        assert_eq!(model_id("assets/minecraft/optifine/cit/A.json"), None);
+        assert_eq!(model_id("assets/minecraft/models/item/Stick.json"), None);
         assert_eq!(
             sprite_id("assets//textures/item/x.png"),
             None,
             "no namespace"
         );
+    }
+
+    #[test]
+    fn non_identifier_cit_paths_encode_and_round_trip() {
+        for png in [
+            "assets/minecraft/optifine/cit/Flame.png",
+            "assets/minecraft/optifine/cit/fire sword.png",
+            "assets/minecraft/optifine/cit/My_Pack/Sword (1).png",
+            "assets/minecraft/mcpatcher/cit/Cafe_é.png",
+            "assets/.enc/literal.png",
+        ] {
+            let id = sprite_id(png).expect(png);
+            assert!(id.starts_with("horizon_cit:.enc/"), "{id}");
+            assert!(
+                horizon_client_core::identifier::parse_identifier(&id).is_some(),
+                "{id}"
+            );
+            assert_eq!(resource(&id, "png").as_deref(), Some(png));
+        }
+
+        let json = "assets/minecraft/optifine/cit/A.json";
+        let mid = model_id(json).unwrap();
+        assert!(mid.starts_with("horizon_cit:.enc/"), "{mid}");
+        assert_eq!(resource(&mid, "json").as_deref(), Some(json));
+
+        // Lowercase identifier-safe CIT paths keep their direct unencoded id.
+        assert_eq!(
+            sprite_id("assets/minecraft/optifine/cit/a_b.png").as_deref(),
+            Some("horizon_cit:minecraft/optifine/cit/a_b")
+        );
+
+        // Malformed escapes or traversal inside encoded ids are refused.
+        for bad in [
+            "horizon_cit:.enc/",
+            "horizon_cit:.enc/a_z",
+            "horizon_cit:.enc/a_zz",
+            "horizon_cit:.enc/a_ff",
+            "horizon_cit:.enc/_2e_2e/escape",
+        ] {
+            assert_eq!(resource(bad, "png"), None, "{bad}");
+        }
     }
 
     #[test]

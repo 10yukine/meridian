@@ -26,7 +26,7 @@ struct Globals {
     dynamic_lights: array<vec4<f32>, 16>,
     colored_lights: array<vec4<f32>, 32>,
     colored_count: vec4<u32>,
-    emissive_layers: array<vec4<u32>, 128>,
+    emissive_layers: array<vec4<u32>, 256>,
     emissive_count: vec4<u32>,
     // The sunrise fan's 16 triangles (gfx/sunrise_fan.rs): xyz the apex weight's normal, w the
     // triangle's volume with the camera; then each rim vertex's normal against the apex.
@@ -690,7 +690,7 @@ fn terrain_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32, color: vec4<f3
     out.emissive_layer = 0xffffffffu;
     // The pairs are sorted by base layer: stop at the first past this one.
     let sprite_layer = layer & 0x7fffu;
-    for (var i = 0u; i < min(globals.emissive_count.x, 128u); i++) {
+    for (var i = 0u; i < min(globals.emissive_count.x, 256u); i++) {
         let pair = globals.emissive_layers[i];
         if pair.x == sprite_layer {
             out.emissive_layer = pair.y;

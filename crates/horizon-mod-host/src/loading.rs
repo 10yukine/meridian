@@ -8,6 +8,30 @@ pub fn main_with(
     built: &'static [mod_api::__private::native::BuiltMod],
     startup: horizon_client::entry::Startup,
 ) {
+    let exe = std::env::current_exe();
+    let native: Result<_, Box<dyn std::error::Error + Send + Sync>> = exe
+        .as_ref()
+        .map_err(|e| e.to_string().into())
+        .and_then(|exe| {
+            horizon_mod_package::runtime::Runtime::load(exe, built).map_err(Into::into)
+        });
+    let native = match native {
+        Ok(native) => native,
+        Err(error) => {
+            eprintln!("Horizon: {error}");
+            std::process::exit(1);
+        }
+    };
+    main_with_runtime(mods, slots, native, startup);
+}
+
+/// Start the engine with an already validated native package [`Runtime`].
+pub fn main_with_runtime(
+    mods: Vec<mod_api::ModEntry>,
+    slots: &[crate::SlotListener],
+    runtime: horizon_mod_package::runtime::Runtime,
+    startup: horizon_client::entry::Startup,
+) {
     horizon_engine_slots::install_seal(mod_points::__private::seal)
         .expect("engine seal provider must be installed once before startup");
     // Platform instrumentation must precede registration and the first mod guard.
@@ -28,23 +52,9 @@ pub fn main_with(
         eprintln!("Horizon: {error}");
         std::process::exit(1);
     }
-    let exe = std::env::current_exe();
-    let native: Result<_, Box<dyn std::error::Error + Send + Sync>> = exe
-        .as_ref()
-        .map_err(|e| e.to_string().into())
-        .and_then(|exe| {
-            horizon_mod_package::runtime::Runtime::load(exe, built).map_err(Into::into)
-        });
-    let native = match native {
-        Ok(native) => native,
-        Err(error) => {
-            eprintln!("Horizon: {error}");
-            std::process::exit(1);
-        }
-    };
     mod_render::render::install();
     horizon_client::entry::start(
-        native,
+        runtime,
         |native, launch| {
             let mut wasm =
                 horizon_mod_wasm::load_installed(launch, &horizon_client::logging::player_dir());

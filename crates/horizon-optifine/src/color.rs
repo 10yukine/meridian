@@ -11,9 +11,12 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use horizon_assets::resource_source::ResourceSource;
+
 use crate::matchers::{BlockMatch, namespaced};
 use crate::paths::resolve;
 use crate::properties::Properties;
+use crate::random_textures::{MAX_PROPERTIES, decode};
 
 /// Where the file is read, first found first.
 const FILES: [&str; 2] = [
@@ -201,8 +204,14 @@ fn map_name(name: &str) -> &str {
 impl ColorProperties {
     /// The pack's file under `root`, or vanilla's colours (all `None`) without one.
     pub fn load(root: &Path) -> Self {
+        Self::load_source(&ResourceSource::directory(root.to_path_buf()))
+    }
+
+    /// The pack's file from `root`, or vanilla's colours (all `None`) without one.
+    pub fn load_source(root: &ResourceSource) -> Self {
         for file in FILES {
-            if let Ok(text) = std::fs::read_to_string(root.join(file)) {
+            if let Ok(bytes) = root.read_limited(file, MAX_PROPERTIES) {
+                let text = decode(bytes);
                 let mut out = Self::parse(file, &Properties::parse(&text));
                 out.file = Some(file.to_owned());
                 return out;
@@ -310,6 +319,30 @@ impl ColorProperties {
             .copied()
             .flatten()
     }
+}
+
+/// Samples the 16 redstone wire colours (power levels `0..16`) from row 0 of a decoded
+/// `redstone.png` (`width >= 16, height >= 1`), returning `0xRRGGBB` per power level.
+pub fn sample_redstone_colormap(rgba: &[u8], width: u32, height: u32) -> Option<[u32; 16]> {
+    if width < 16 || height < 1 {
+        return None;
+    }
+    let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    if rgba.len() != expected {
+        return None;
+    }
+    let mut out = [0u32; 16];
+    for (power, slot) in out.iter_mut().enumerate() {
+        let power = power as u32;
+        let x = if width == 16 {
+            power.min(width - 1)
+        } else {
+            ((u64::from(power) * u64::from(width - 1)) / 15) as u32
+        };
+        let i = (x as usize) * 4;
+        *slot = (u32::from(rgba[i]) << 16) | (u32::from(rgba[i + 1]) << 8) | u32::from(rgba[i + 2]);
+    }
+    Some(out)
 }
 
 /// `off`, or four blend factors.
@@ -456,5 +489,64 @@ mod tests {
         assert_eq!(c.file.as_deref(), Some(FILE));
         assert_eq!(legacy.lilypad, Some(0x020202));
         assert_eq!(ColorProperties::load(&root), ColorProperties::default());
+    }
+
+    #[test]
+    fn load_source_reads_indexed_and_falls_back_to_mcpatcher() {
+        use horizon_assets::resource_source::Resource;
+        use std::collections::BTreeMap;
+
+        let mut map = BTreeMap::new();
+        map.insert(
+            FILES[0].to_owned(),
+            Resource::bytes(b"# Latin-1 \xe9\nlilypad=112233\n".to_vec()),
+        );
+        map.insert(
+            FILES[1].to_owned(),
+            Resource::bytes(b"lilypad=445566\n".to_vec()),
+        );
+        let both = ResourceSource::indexed(map.clone());
+        let c = ColorProperties::load_source(&both);
+        assert_eq!(c.lilypad, Some(0x112233));
+        assert_eq!(c.file.as_deref(), Some(FILES[0]));
+
+        map.remove(FILES[0]);
+        let legacy_only = ResourceSource::indexed(map);
+        let legacy = ColorProperties::load_source(&legacy_only);
+        assert_eq!(legacy.lilypad, Some(0x445566));
+        assert_eq!(legacy.file.as_deref(), Some(FILES[1]));
+
+        let empty = ResourceSource::indexed(BTreeMap::new());
+        assert_eq!(ColorProperties::load_source(&empty), ColorProperties::default());
+    }
+
+    #[test]
+    fn sample_redstone_colormap_samples_16_levels_and_scales_wider_textures() {
+        let mut rgba_16x1 = Vec::with_capacity(16 * 4);
+        for p in 0u8..16 {
+            rgba_16x1.extend_from_slice(&[p * 16, p, 255 - p * 16, 255]);
+        }
+        let sampled = sample_redstone_colormap(&rgba_16x1, 16, 1).unwrap();
+        for p in 0..16 {
+            let b = p as u32;
+            assert_eq!(sampled[p], ((b * 16) << 16) | (b << 8) | (255 - b * 16));
+        }
+
+        // Width 31 maps power 0..15 evenly onto x = 0, 2, 4, ..., 30.
+        let mut rgba_31x2 = vec![0u8; 31 * 2 * 4];
+        for x in 0..31usize {
+            rgba_31x2[x * 4] = x as u8;
+            rgba_31x2[x * 4 + 1] = 10;
+            rgba_31x2[x * 4 + 2] = 20;
+            rgba_31x2[x * 4 + 3] = 255;
+        }
+        let scaled = sample_redstone_colormap(&rgba_31x2, 31, 2).unwrap();
+        for p in 0..16 {
+            assert_eq!(scaled[p], ((p as u32 * 2) << 16) | (10 << 8) | 20);
+        }
+
+        assert!(sample_redstone_colormap(&rgba_16x1, 15, 1).is_none());
+        assert!(sample_redstone_colormap(&[], 16, 0).is_none());
+        assert!(sample_redstone_colormap(&[0u8; 8], 16, 1).is_none());
     }
 }

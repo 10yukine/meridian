@@ -712,6 +712,7 @@ pub mod game_settings;
 pub mod i18n;
 pub mod launch;
 mod mojang;
+pub mod native_mods;
 mod real;
 mod sources;
 pub mod update;

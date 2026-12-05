@@ -317,9 +317,21 @@ static TEXTURE_BUDGET_MIB: std::sync::atomic::AtomicU32 = std::sync::atomic::Ato
 pub fn set_texture_budget(mib: u32) {
     TEXTURE_BUDGET_MIB.store(mib, std::sync::atomic::Ordering::Relaxed);
 }
+/// Automatic block-texture budget on Android by device RAM class: 64 MiB for Low/Mid (up to
+/// 6 GiB) and 96 MiB for High (>6 GiB).
+pub(crate) fn android_auto_budget(ram: crate::phone_defaults::RamClass) -> u64 {
+    match ram {
+        crate::phone_defaults::RamClass::Low | crate::phone_defaults::RamClass::Mid => 64 << 20,
+        crate::phone_defaults::RamClass::High => 96 << 20,
+    }
+}
 fn texture_budget(mib: u32) -> u64 {
     if mib == 0 {
-        DEFAULT_TEXTURE_BUDGET
+        if cfg!(target_os = "android") {
+            android_auto_budget(crate::phone_defaults::this_device_ram_class())
+        } else {
+            DEFAULT_TEXTURE_BUDGET
+        }
     } else {
         u64::from(mib) << 20
     }
@@ -1695,6 +1707,13 @@ mod tests {
         assert_eq!(layout_source_side(pack, true), 64);
         assert_eq!(layout_source_side([16, 64].into_iter(), true), 64);
         assert_eq!(texture_budget(64), 64 << 20);
+    }
+    #[test]
+    fn android_auto_budget_scales_with_ram_class() {
+        use crate::phone_defaults::RamClass;
+        assert_eq!(android_auto_budget(RamClass::Low), 64 << 20);
+        assert_eq!(android_auto_budget(RamClass::Mid), 64 << 20);
+        assert_eq!(android_auto_budget(RamClass::High), 96 << 20);
     }
     #[test]
     fn labpbr_maps_follow_the_texture_budget() {

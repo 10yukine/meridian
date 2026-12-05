@@ -76,6 +76,14 @@ pub trait SkyLayers: Send + Sync {
     fn images(&self) -> &[Image];
     /// Whether `world` has layers.
     fn has(&self, world: i32) -> bool;
+    /// Optional replacement `sun.png` texture for `world`.
+    fn sun_image(&self, _world: i32) -> Option<&Image> {
+        None
+    }
+    /// Optional replacement `moon_phases.png` texture for `world`.
+    fn moon_image(&self, _world: i32) -> Option<&Image> {
+        None
+    }
     /// This frame's layers of `world` into `out` (cleared first), in drawing order, eased by
     /// `seconds` since the last frame. `sun_turns` is the sun's angle over 360° (`0` at noon).
     fn draws(

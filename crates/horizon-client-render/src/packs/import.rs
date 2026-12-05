@@ -27,8 +27,9 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Copies a zip or a folder with root `pack.mcmeta` into `dir`. Existing entries are
-/// never overwritten; a failed copy removes only the destination this call created.
+/// Copies a zip (root or single nested `pack.mcmeta`) or a folder with root `pack.mcmeta` into
+/// `dir`. Existing entries are never overwritten; a failed copy removes only the destination this
+/// call created.
 pub fn copy_pack(from: &Path, dir: &Path) -> io::Result<()> {
     let kind = fs::symlink_metadata(from)?.file_type();
     if kind.is_symlink() {
@@ -42,9 +43,13 @@ pub fn copy_pack(from: &Path, dir: &Path) -> io::Result<()> {
         || !from
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
-        || !crate::zip::Zip::open(from)?.contains("pack.mcmeta")
     {
         return Err(invalid());
+    } else {
+        let zip = crate::zip::Zip::open(from)?;
+        if !zip.contains("pack.mcmeta") && super::nested_pack_root(&zip).is_none() {
+            return Err(invalid());
+        }
     }
     let name = from.file_name().ok_or_else(invalid)?;
     fs::create_dir_all(dir)?;
@@ -161,6 +166,46 @@ mod tests {
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         assert!(copy_pack(&pack, &pack.join("nested")).is_err());
         assert!(!pack.join("nested/Pack").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn imports_nested_root_zip_and_rejects_multi_folder_or_missing_mcmeta() {
+        let root = scratch("nested-zip");
+        let dir = root.join("resourcepacks");
+        let meta = br#"{"pack":{"pack_format":1,"description":"Nested"}}"#;
+        let write_zip = |name: &str, entries: &[(&str, &[u8])]| {
+            let path = root.join(name);
+            let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+            for (entry, data) in entries {
+                zip.start_file(*entry, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                zip.write_all(data).unwrap();
+            }
+            zip.finish().unwrap();
+            path
+        };
+
+        let nested = write_zip(
+            "Nested.zip",
+            &[
+                ("__MACOSX/MyPack/._pack.mcmeta", b"junk"),
+                ("MyPack/pack.mcmeta", meta),
+                ("MyPack/assets/example/test.txt", b"ok"),
+            ],
+        );
+        let multi = write_zip(
+            "Multi.zip",
+            &[("PackA/pack.mcmeta", meta), ("PackB/other.txt", b"extra")],
+        );
+        let missing = write_zip("Missing.zip", &[("MyPack/assets/example/test.txt", b"no")]);
+
+        copy_pack(&nested, &dir).unwrap();
+        assert!(copy_pack(&multi, &dir).is_err());
+        assert!(copy_pack(&missing, &dir).is_err());
+        assert!(dir.join("Nested.zip").is_file());
+        assert!(!dir.join("Multi.zip").exists());
+        assert!(!dir.join("Missing.zip").exists());
         fs::remove_dir_all(root).unwrap();
     }
 

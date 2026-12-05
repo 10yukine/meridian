@@ -271,7 +271,7 @@ impl PackResources {
         // These pack-local resources do not depend on one another. Decode the
         // images and language map together so a custom-sky pack cannot put all
         // of the pack assembly on the critical path behind its own files.
-        let (names, clouds, forcefield, custom_sky, environments, polytone_particles) =
+        let (names, clouds, forcefield, custom_sky, custom_lightmap, environments, polytone_particles) =
             std::thread::scope(|scope| {
                 let names = named_scope(scope, "pack.names", || Names::load(root.source()));
                 let clouds = named_scope(scope, "pack.clouds", || load_clouds(root.source()));
@@ -279,6 +279,9 @@ impl PackResources {
                     named_scope(scope, "pack.forcefield", || load_forcefield(root.source()));
                 let custom_sky = named_scope(scope, "pack.custom_sky", || {
                     horizon_client::custom_sky::load(root.source())
+                });
+                let custom_lightmap = named_scope(scope, "pack.custom_lightmap", || {
+                    horizon_client::custom_lightmap::load(root.source())
                 });
                 let environments =
                     named_scope(scope, "pack.environments", || pack_environments(root));
@@ -290,6 +293,7 @@ impl PackResources {
                     clouds.join().unwrap(),
                     forcefield.join().unwrap(),
                     custom_sky.join().unwrap(),
+                    custom_lightmap.join().unwrap(),
                     environments.join().unwrap(),
                     particles.join().unwrap(),
                 )
@@ -326,6 +330,7 @@ impl PackResources {
             clouds: Arc::new(clouds),
             forcefield: Arc::new(forcefield),
             custom_sky,
+            custom_lightmap,
             environments,
             polytone_particles,
             polytone_post,

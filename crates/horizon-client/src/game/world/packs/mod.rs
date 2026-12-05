@@ -454,6 +454,7 @@ impl Game<'_> {
     pub(super) fn apply_staged_pack(&mut self, staged: StagedPack) -> horizon_client::Result<()> {
         let StagedPack {
             root,
+            source,
             client_applies,
             gui,
             pack,
@@ -469,7 +470,7 @@ impl Game<'_> {
         } = staged;
         let loop_context = self.prepare_loop_context(&root)?;
         // Refresh modifiers from the newly staged packs, including removals.
-        let tab_modifiers = horizon_client::polytone_creative_tabs::TabModifier::read_all(&root);
+        let tab_modifiers = read_tab_modifiers(&source);
         self.creative_screen.set_pack_modifiers(tab_modifiers);
         let standalone_geometry =
             super::native_block_entity_draw::StandaloneGeometry::new(&pack, &gui);
@@ -749,6 +750,7 @@ pub(super) fn stage_pack(
     progress.set(3);
     Ok(StagedPack {
         root,
+        source,
         client_applies,
         gui,
         pack,
@@ -764,10 +766,31 @@ pub(super) fn stage_pack(
     })
 }
 
+pub(super) fn read_tab_modifiers(
+    source: &horizon_assets::resource_source::ResourceSource,
+) -> Vec<horizon_client::polytone_creative_tabs::TabModifier> {
+    let entries: Vec<(String, String)> = source
+        .list_under("assets", &["polytone/creative_tab_modifiers"])
+        .into_iter()
+        .filter(|path| path.ends_with(".json"))
+        .filter_map(|path| match source.read_to_string(&path) {
+            Ok(text) => Some((path, text)),
+            Err(e) => {
+                log::warn!("{path}: {e}");
+                None
+            }
+        })
+        .collect();
+    horizon_client::polytone_creative_tabs::TabModifier::read_all_from_entries(
+        entries.iter().map(|(path, text)| (path.as_str(), text.as_str())),
+    )
+}
+
 /// Everything a pack reload builds on the CPU (`apply_staged_pack` finishes
 /// it on the render thread).
 pub(super) struct StagedPack {
     pub root: PathBuf,
+    pub source: horizon_assets::resource_source::ResourceSource,
     pub waypoint_styles: horizon_client::locator_bar::WaypointStyles,
     pub armor_stand_assets: super::armor_stands::ArmorStandAssets,
     pub frame_models: [super::frames::FrameModel; 4],

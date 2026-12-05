@@ -14,6 +14,7 @@ use winit::platform::android::activity::AndroidApp;
 
 mod activity;
 mod input;
+mod native_mods;
 mod perf;
 
 /// The guest stack Horizon's main thread needs (`horizon_guest_stack`), as `RUST_MIN_STACK` reads it.
@@ -229,6 +230,7 @@ fn android_main(app: AndroidApp) {
         eprintln!("Meridian: Android gave the app no internal data folder");
         return;
     };
+    native_mods::mark_boot_healthy(&home);
     let tmp = home.join("tmp");
     if let Err(error) = std::fs::create_dir_all(&tmp).and_then(|()| std::env::set_current_dir(&home)) {
         eprintln!("Meridian: cannot use {}: {error}", home.display());
@@ -360,6 +362,10 @@ fn enter(home: &Path, launch: &Launch) -> bool {
         let args = launch::game_args(home);
         if !args.is_empty() {
             std::env::set_var("HORIZON_EXTRA_ARGS", args.join("\n"));
+        }
+        let native_dir = dir.join("native-libs");
+        if native_dir.join("native-mods.json").is_file() {
+            std::env::set_var("HORIZON_NATIVE_MODS_DIR", &native_dir);
         }
     }
     true

@@ -14,6 +14,7 @@ import android.content.ClipboardManager;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.hardware.Sensor;
 import android.hardware.SensorEvent;
@@ -34,6 +35,8 @@ import android.os.VibratorManager;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
+import android.system.ErrnoException;
+import android.system.Os;
 import android.util.Log;
 import android.view.DisplayCutout;
 import android.view.View;
@@ -82,8 +85,56 @@ public class MeridianActivity extends NativeActivity {
     private volatile String pendingImportDest;
     private volatile long pendingImportMaxBytes;
 
+    private String appVersionName() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (PackageManager.NameNotFoundException e) {
+            return null;
+        }
+    }
+
+    /**
+     * Loads a verified custom native-mod {@code libmeridian.so} before {@code NativeActivity}
+     * starts its native thread, or clears the override if loading fails. Adapted from Starling's
+     * {@code StarlingActivity.loadGame} ({@code v0.9.0}).
+     */
+    private void loadNativeMods() {
+        String stamp = NativeMods.stamp(this);
+        if (stamp != null) {
+            try {
+                Os.setenv("MERIDIAN_APK_STAMP", stamp, true);
+            } catch (ErrnoException e) {
+                Log.w("Meridian", "Could not export MERIDIAN_APK_STAMP", e);
+            }
+        }
+        File customLib = NativeMods.choose(this, appVersionName());
+        if (customLib == null) {
+            try {
+                Os.unsetenv("MERIDIAN_GAME_LIBRARY");
+            } catch (ErrnoException ignored) {
+            }
+            return;
+        }
+        try {
+            Os.setenv("MERIDIAN_GAME_LIBRARY", customLib.getAbsolutePath(), true);
+            System.load(customLib.getAbsolutePath());
+        } catch (UnsatisfiedLinkError | ErrnoException | SecurityException e) {
+            Log.w("Meridian", "Could not load custom native library", e);
+            try {
+                Os.unsetenv("MERIDIAN_GAME_LIBRARY");
+            } catch (ErrnoException ignored) {
+            }
+            String reason = e.getMessage();
+            NativeMods.setAside(
+                    new File(getFilesDir(), "native"),
+                    "The custom native-mod build could not be loaded"
+                            + (reason == null || reason.isEmpty() ? "." : ": " + reason));
+        }
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        loadNativeMods();
         super.onCreate(savedInstanceState);
         if (savedInstanceState != null) {
             pendingImportDest = savedInstanceState.getString(STATE_IMPORT_DEST);

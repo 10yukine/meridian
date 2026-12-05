@@ -1419,10 +1419,13 @@ struct LightmapKey {
     night_vision: u32,
     flicker: u32,
     boss_darken: u32,
+    world_id: i32,
+    custom_lightmap_generation: u64,
     fullbright: bool,
 }
 
 impl LightmapKey {
+    #[allow(dead_code)]
     fn new(
         sky: &Sky,
         darkness: f32,
@@ -1431,6 +1434,31 @@ impl LightmapKey {
         flicker: f32,
         boss_darken: f32,
         fullbright: bool,
+    ) -> Self {
+        Self::for_frame(
+            sky,
+            darkness,
+            gamma,
+            night_vision,
+            flicker,
+            boss_darken,
+            fullbright,
+            0,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn for_frame(
+        sky: &Sky,
+        darkness: f32,
+        gamma: f32,
+        night_vision: f32,
+        flicker: f32,
+        boss_darken: f32,
+        fullbright: bool,
+        world_id: i32,
+        custom_lightmap_generation: u64,
     ) -> Self {
         if fullbright {
             return Self {
@@ -1443,6 +1471,8 @@ impl LightmapKey {
                 night_vision: 0,
                 flicker: 0,
                 boss_darken: 0,
+                world_id: 0,
+                custom_lightmap_generation: 0,
                 fullbright: true,
             };
         }
@@ -1456,6 +1486,8 @@ impl LightmapKey {
             night_vision: night_vision.to_bits(),
             flicker: flicker.to_bits(),
             boss_darken: boss_darken.to_bits(),
+            world_id,
+            custom_lightmap_generation,
             fullbright: false,
         }
     }
@@ -1732,6 +1764,9 @@ pub struct Renderer {
     /// Custom sky layers (`crate::custom_sky`), and the frame's from the game.
     custom_sky: custom_sky::CustomSky,
     custom_sky_draws: Vec<crate::custom_sky::Draw>,
+    /// OptiFine custom lightmap (`crate::custom_lightmap`) and generation for cache invalidation.
+    custom_lightmap: Option<Arc<dyn crate::custom_lightmap::CustomLightmap>>,
+    custom_lightmap_generation: u64,
     /// The glowing entities' outline (`LevelRenderer.entityOutlineTarget`).
     entity_outline: entity_outline::EntityOutline,
     panorama: panorama::Panorama,
@@ -4857,6 +4892,8 @@ impl Renderer {
             stars,
             custom_sky,
             custom_sky_draws: Vec::new(),
+            custom_lightmap: None,
+            custom_lightmap_generation: 0,
             entity_outline,
             panorama,
             border_pipeline,
@@ -5115,6 +5152,15 @@ impl Renderer {
     /// The pack's custom sky layer textures (`crate::custom_sky::load`).
     pub fn set_custom_sky(&mut self, pack: &dyn crate::custom_sky::SkyLayers) {
         self.custom_sky.set_pack(&self.device, &self.queue, pack);
+    }
+    /// The pack's custom lightmap tables (`crate::custom_lightmap::load`), or `None` for vanilla.
+    pub fn set_custom_lightmap(
+        &mut self,
+        map: Option<Arc<dyn crate::custom_lightmap::CustomLightmap>>,
+    ) {
+        self.custom_lightmap = map;
+        self.custom_lightmap_generation = self.custom_lightmap_generation.wrapping_add(1);
+        self.lightmap_key = None;
     }
     /// The custom sky layers the next frame draws (`SkyLayers::draws`): the game refills it each
     /// frame, empty when the world's sky has none.
@@ -7600,6 +7646,7 @@ impl Renderer {
         let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
         View::screen(yaw, pitch, fov_degrees, aspect, far)
     }
+    #[allow(clippy::too_many_arguments)]
     fn update_lightmap(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -7609,8 +7656,10 @@ impl Renderer {
         night_vision: f32,
         flicker: f32,
         boss_darken: f32,
+        world_id: i32,
+        thunder_flash: f32,
     ) {
-        let key = LightmapKey::new(
+        let key = LightmapKey::for_frame(
             sky,
             darkness,
             gamma,
@@ -7618,42 +7667,61 @@ impl Renderer {
             flicker,
             boss_darken,
             self.fullbright,
+            world_id,
+            self.custom_lightmap_generation,
         );
         if self.lightmap_uploaded && self.lightmap_key == Some(key) {
             return;
         }
         let mut pixels = [255u8; 16 * 16 * 4];
         if !self.fullbright {
-            // lightmap.fsh: per (block, sky) level.
-            let brightness = |level: f32| level / (4.0 - 3.0 * level);
-            for s in 0..16 {
-                for b in 0..16 {
-                    let block_level = b as f32 / 15.0;
-                    let sky_level = s as f32 / 15.0;
-                    let block_brightness = brightness(block_level) * (1.4 + flicker);
-                    let sky_brightness = brightness(sky_level) * sky.sky_light_factor;
-                    // NightVisionColor defaults to 0x999999.
-                    let mut color =
-                        Vec3::from(sky.ambient_light_color).max(Vec3::splat(0.6 * night_vision));
-                    color += Vec3::from(sky.sky_light_color) * sky_brightness;
-                    let parabolic = (2.0 * block_level - 1.0).powi(2);
-                    let block_color =
-                        Vec3::from(sky.block_light_tint).lerp(Vec3::ONE, 0.9 * parabolic);
-                    color += block_color * block_brightness;
-                    // lightmap.fsh: a boss bar mixes the light toward 70/60/60%.
-                    color = color.lerp(color * Vec3::new(0.7, 0.6, 0.6), boss_darken);
-                    color -= Vec3::splat(darkness);
-                    color = color.clamp(Vec3::ZERO, Vec3::ONE);
-                    let max = color.max_element().max(1e-6);
-                    let inverted = 1.0 - max;
-                    let scaled = 1.0 - inverted.powi(4);
-                    let not_gamma = color * (scaled / max);
-                    color = color.lerp(not_gamma, gamma);
-                    let i = (s * 16 + b) * 4;
-                    pixels[i] = (color.x * 255.0) as u8;
-                    pixels[i + 1] = (color.y * 255.0) as u8;
-                    pixels[i + 2] = (color.z * 255.0) as u8;
-                    pixels[i + 3] = 255;
+            if let Some(custom) = self.custom_lightmap.as_ref().and_then(|lm| {
+                lm.sample(
+                    world_id,
+                    &crate::custom_lightmap::LightmapFrameParams {
+                        sky_factor: sky.sky_light_factor,
+                        thunder_flash,
+                        torch_flicker: flicker,
+                        night_vision,
+                        gamma,
+                        darkness,
+                        boss_darken,
+                    },
+                )
+            }) {
+                pixels = custom;
+            } else {
+                // lightmap.fsh: per (block, sky) level.
+                let brightness = |level: f32| level / (4.0 - 3.0 * level);
+                for s in 0..16 {
+                    for b in 0..16 {
+                        let block_level = b as f32 / 15.0;
+                        let sky_level = s as f32 / 15.0;
+                        let block_brightness = brightness(block_level) * (1.4 + flicker);
+                        let sky_brightness = brightness(sky_level) * sky.sky_light_factor;
+                        // NightVisionColor defaults to 0x999999.
+                        let mut color =
+                            Vec3::from(sky.ambient_light_color).max(Vec3::splat(0.6 * night_vision));
+                        color += Vec3::from(sky.sky_light_color) * sky_brightness;
+                        let parabolic = (2.0 * block_level - 1.0).powi(2);
+                        let block_color =
+                            Vec3::from(sky.block_light_tint).lerp(Vec3::ONE, 0.9 * parabolic);
+                        color += block_color * block_brightness;
+                        // lightmap.fsh: a boss bar mixes the light toward 70/60/60%.
+                        color = color.lerp(color * Vec3::new(0.7, 0.6, 0.6), boss_darken);
+                        color -= Vec3::splat(darkness);
+                        color = color.clamp(Vec3::ZERO, Vec3::ONE);
+                        let max = color.max_element().max(1e-6);
+                        let inverted = 1.0 - max;
+                        let scaled = 1.0 - inverted.powi(4);
+                        let not_gamma = color * (scaled / max);
+                        color = color.lerp(not_gamma, gamma);
+                        let i = (s * 16 + b) * 4;
+                        pixels[i] = (color.x * 255.0) as u8;
+                        pixels[i + 1] = (color.y * 255.0) as u8;
+                        pixels[i + 2] = (color.z * 255.0) as u8;
+                        pixels[i + 3] = 255;
+                    }
                 }
             }
         }
@@ -8200,6 +8268,13 @@ impl Renderer {
                 self.last_hud_animated_tick = Some(frame.ticks);
             }
         }
+        let world_id = if frame.end_sky {
+            1
+        } else if !frame.skybox {
+            -1
+        } else {
+            0
+        };
         self.update_lightmap(
             &mut encoder,
             &frame.sky,
@@ -8208,6 +8283,8 @@ impl Renderer {
             frame.night_vision,
             frame.block_flicker,
             frame.boss_darken,
+            world_id,
+            0.0,
         );
         let views = self.views(frame);
         let pose = frame.bob * frame.spin;
@@ -14719,6 +14796,17 @@ mod tests {
         assert_eq!(
             full,
             super::LightmapKey::new(&sky, 0.9, 1.0, 0.8, 0.4, 0.7, true)
+        );
+        // Custom lightmap world_id and generation invalidate non-fullbright frames.
+        let frame_base =
+            super::LightmapKey::for_frame(&sky, 0.1, 0.5, 0.2, 0.05, 0.3, false, 0, 1);
+        assert_ne!(
+            frame_base,
+            super::LightmapKey::for_frame(&sky, 0.1, 0.5, 0.2, 0.05, 0.3, false, -1, 1)
+        );
+        assert_ne!(
+            frame_base,
+            super::LightmapKey::for_frame(&sky, 0.1, 0.5, 0.2, 0.05, 0.3, false, 0, 2)
         );
     }
     #[test]

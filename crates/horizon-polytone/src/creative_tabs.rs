@@ -144,9 +144,31 @@ impl TabModifier {
         })
     }
 
+    fn parse_entry(relative: &str, text: &str) -> Option<Self> {
+        let implicit = crate::implicit_id(relative, "creative_tab_modifiers")?;
+        let parsed = serde_json::from_str::<Json>(text)
+            .map_err(|e| e.to_string())
+            .and_then(|json| Self::parse(&json, Some(&implicit)));
+        match parsed {
+            Ok(m) => Some(m),
+            Err(e) => {
+                log::warn!("{relative}: {e}");
+                None
+            }
+        }
+    }
+
+    /// Every modifier from `(relative_path, json_text)` entries (a file's implicit target is its
+    /// path).
+    pub fn read_all_from_entries<'a>(entries: impl Iterator<Item = (&'a str, &'a str)>) -> Vec<Self> {
+        entries
+            .filter_map(|(relative, text)| Self::parse_entry(relative, text))
+            .collect()
+    }
+
     /// Every modifier under a pack overlay root (a file's implicit target is its path).
     pub fn read_all(root: &Path) -> Vec<Self> {
-        let mut out = Vec::new();
+        let mut files = Vec::new();
         for namespace in std::fs::read_dir(root.join("assets"))
             .into_iter()
             .flatten()
@@ -160,23 +182,22 @@ impl TabModifier {
                         stack.push(path);
                         continue;
                     }
-                    let relative = path.strip_prefix(root).unwrap_or(&path).to_string_lossy();
-                    let Some(implicit) = crate::implicit_id(&relative, "creative_tab_modifiers")
-                    else {
+                    let relative = path
+                        .strip_prefix(root)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .into_owned();
+                    if crate::implicit_id(&relative, "creative_tab_modifiers").is_none() {
                         continue;
-                    };
-                    let parsed = std::fs::read_to_string(&path)
-                        .map_err(|e| e.to_string())
-                        .and_then(|t| serde_json::from_str::<Json>(&t).map_err(|e| e.to_string()))
-                        .and_then(|json| Self::parse(&json, Some(&implicit)));
-                    match parsed {
-                        Ok(m) => out.push(m),
+                    }
+                    match std::fs::read_to_string(&path) {
+                        Ok(text) => files.push((relative, text)),
                         Err(e) => log::warn!("{relative}: {e}"),
                     }
                 }
             }
         }
-        out
+        Self::read_all_from_entries(files.iter().map(|(p, t)| (p.as_str(), t.as_str())))
     }
 
     /// The tab's items after this modifier's removals and additions.
@@ -246,6 +267,32 @@ mod tests {
                 "minecraft:stone_axe",
                 "minecraft:dirt"
             ]
+        );
+    }
+
+    #[test]
+    fn reads_modifiers_from_in_memory_entries() {
+        let entries = [
+            (
+                "assets/example/polytone/creative_tab_modifiers/building_blocks.json",
+                r#"{"icon":"minecraft:bricks","additions":[{"items":"minecraft:gold_block"}]}"#,
+            ),
+            (
+                "assets/example/polytone/creative_tab_modifiers/ignored.txt",
+                r#"{"icon":"minecraft:stone"}"#,
+            ),
+            (
+                "assets/example/polytone/creative_tab_modifiers/broken.json",
+                "{not json",
+            ),
+        ];
+        let modifiers = TabModifier::read_all_from_entries(entries.into_iter());
+        assert_eq!(modifiers.len(), 1);
+        assert_eq!(modifiers[0].icon.as_deref(), Some("minecraft:bricks"));
+        assert!(
+            modifiers[0]
+                .targets
+                .matches("example:building_blocks", |_| false)
         );
     }
 }

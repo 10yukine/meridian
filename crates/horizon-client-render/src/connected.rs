@@ -296,8 +296,8 @@ impl ConnectedTextures {
         }
         for r in out.rules.iter_mut().filter(|r| r.rule.method.is_overlay()) {
             let rule = &r.rule;
-            // `connectBlocks` and `connectTiles` are "only for method overlay".
-            if rule.method == Method::Overlay {
+            // `connectBlocks` and `connectTiles` apply to overlay rules.
+            if matches!(rule.method, Method::Overlay | Method::OverlayQuad) {
                 r.overlay.states = resolve(&rule.connect_blocks);
                 r.overlay.tiles = rule
                     .connect_tiles
@@ -643,6 +643,18 @@ impl ConnectedTextures {
                 if join.any() {
                     let mask = geometry::neighbours(axes(face), face.normal(), false, joins);
                     geometry::overlay_tiles(mask).for_each(|i| draw(tile(i)));
+                }
+                return None;
+            }
+            Method::OverlayQuad => {
+                let mask = geometry::neighbours(axes(face), face.normal(), rule.inner_seams, joins);
+                for (bit, i) in [geometry::U, geometry::R, geometry::D, geometry::L]
+                    .into_iter()
+                    .zip(0..4)
+                {
+                    if mask & bit != 0 {
+                        draw(tile(i));
+                    }
                 }
                 return None;
             }
@@ -1245,6 +1257,19 @@ mod tests {
         // draws nothing; c draws; the face keeps its own sprite.
         let (layers, pick) = overlays_in(&ctm, 1, Face::North, &[([-1, 0, 0], 1)]);
         assert_eq!((layers, pick), (vec![1001, 3000], Pick::Keep));
+    }
+
+    #[test]
+    fn overlay_quad_draws_cardinal_edge_overlays() {
+        let ctm = world(&[(
+            "quad.properties",
+            "matchBlocks=stone\nmethod=overlay_quad\nconnectBlocks=glass\ntiles=0-3",
+        )]);
+        // Glass to north (U) and west (L) of a top face draws tiles 0 and 3.
+        let (layers, pick) =
+            overlays_in(&ctm, 2, Face::Up, &[([0, 0, -1], 1), ([-1, 0, 0], 1)]);
+        assert_eq!((layers, pick), (vec![1000, 1003], Pick::Keep));
+        assert_eq!(overlays_in(&ctm, 2, Face::Up, &[]), (vec![], Pick::Keep));
     }
 
     #[test]

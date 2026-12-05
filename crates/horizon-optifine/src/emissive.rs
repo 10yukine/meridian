@@ -35,8 +35,9 @@ pub struct Emissive {
 }
 
 /// Where the suffix is read, first found first.
-const PROPERTIES: [&str; 3] = [
+const PROPERTIES: [&str; 4] = [
     "assets/minecraft/optifine/emissive.properties",
+    "assets/minecraft/mcpatcher/emissive.properties",
     "assets/minecraft/etf/emissive.properties",
     "assets/minecraft/textures/emissive.properties",
 ];
@@ -238,12 +239,20 @@ mod tests {
             let _ = fs::remove_dir_all(root);
             e.suffix
         };
-        // ETF's folder, when OptiFine's file is missing or doesn't set it.
-        assert_eq!(suffix(&[(PROPERTIES[1], b"suffix.emissive=_lit")]), "_lit");
+        // MCPatcher's and ETF's folders, when OptiFine's file is missing or doesn't set it.
+        assert_eq!(suffix(&[(PROPERTIES[1], b"suffix.emissive=_mc")]), "_mc");
+        assert_eq!(
+            suffix(&[
+                (PROPERTIES[0], b"suffix.emissive=_of"),
+                (PROPERTIES[1], b"suffix.emissive=_mc"),
+            ]),
+            "_of"
+        );
+        assert_eq!(suffix(&[(PROPERTIES[2], b"suffix.emissive=_lit")]), "_lit");
         assert_eq!(
             suffix(&[
                 (PROPERTIES[0], b"# trims only"),
-                (PROPERTIES[2], b"suffix.emissive=_lit")
+                (PROPERTIES[3], b"suffix.emissive=_lit")
             ]),
             "_lit"
         );
@@ -252,7 +261,8 @@ mod tests {
             suffix(&[
                 (PROPERTIES[0], b"# cr\xe9\xe9\nsuffix.emissive=_glow"),
                 (PROPERTIES[1], b"x=1"),
-                (PROPERTIES[2], b"x=1")
+                (PROPERTIES[2], b"x=1"),
+                (PROPERTIES[3], b"x=1")
             ]),
             "_glow"
         );

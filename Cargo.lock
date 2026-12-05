@@ -3655,6 +3655,7 @@ dependencies = [
  "horizon-mod-wasm",
  "horizon-protocol",
  "jni 0.21.1",
+ "libc",
  "winit",
  "zip",
 ]

@@ -6,7 +6,7 @@ use crate::sprites::Sprites;
 use std::collections::BTreeMap;
 
 /// Overlay pairs the terrain shader reads (`Globals.emissive_layers`, terrain.wgsl).
-pub const MAX: usize = 128;
+pub const MAX: usize = 256;
 /// Native mods' own `emissive/` textures, as their API documents.
 const NATIVE: usize = 32;
 
@@ -90,6 +90,69 @@ pub fn load_optifine(root: &ResourceSource, sprites: &mut Sprites) -> Vec<(Strin
         match loaded {
             Ok(_) => pairs.push((base, overlay)),
             Err(e) => log::warn!("Horizon: emissive overlay {overlay} skipped: {e}"),
+        }
+    }
+    pairs
+}
+
+/// Collects Fusion self-emissive block sprites (`"emissive": true` in `.png.mcmeta` for `base`
+/// or `connecting` textures), returning `(sprite, sprite)` pairs up to `limit`.
+pub fn load_fusion_emissive(
+    root: &ResourceSource,
+    sprites: &Sprites,
+    limit: usize,
+) -> Vec<(String, String)> {
+    let mut sharing: BTreeMap<u32, usize> = BTreeMap::new();
+    for layer in sprites.layers.values() {
+        *sharing.entry(*layer).or_default() += 1;
+    }
+    let mut candidates: Vec<String> = sprites
+        .layers
+        .iter()
+        .filter(|(name, layer)| {
+            sharing[layer] == 1
+                && (name
+                    .split_once(':')
+                    .is_some_and(|(_, p)| p.starts_with("block/"))
+                    || tile_file(name).is_some())
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    candidates.sort();
+    let mut pairs = Vec::new();
+    for base in candidates {
+        if pairs.len() >= limit {
+            break;
+        }
+        let tex_path = if tile_file(&base).is_some() {
+            base.clone()
+        } else {
+            crate::atlas_sources::texture_resource(&base, "textures")
+        };
+        let mcmeta_path = format!("{tex_path}.mcmeta");
+        if !root.contains(&mcmeta_path) {
+            continue;
+        }
+        let Ok(text) = root.read_to_string(&mcmeta_path) else {
+            continue;
+        };
+        let Ok(json) = horizon_optifine::cem::json::Json::parse(&text) else {
+            continue;
+        };
+        let Some(fusion) = json.get("fusion") else {
+            continue;
+        };
+        let Ok(meta) = horizon_optifine::fusion::texture::Meta::parse(fusion) else {
+            continue;
+        };
+        if meta.base.emissive
+            && matches!(
+                meta.kind,
+                horizon_optifine::fusion::texture::Kind::Base
+                    | horizon_optifine::fusion::texture::Kind::Connecting { .. }
+            )
+        {
+            pairs.push((base.clone(), base));
         }
     }
     pairs
@@ -294,5 +357,38 @@ mod tests {
             ),
             vec![[3, 7, 0, 0]]
         );
+    }
+
+    #[test]
+    fn raises_limit_to_256_and_reads_fusion_emissive_mcmeta() {
+        assert_eq!(MAX, 256);
+        let root = std::env::temp_dir().join(format!("horizon-fusion-emissive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let block = root.join("assets/minecraft/textures/block");
+        png(&block.join("glow_ore.png"), 40);
+        std::fs::write(
+            block.join("glow_ore.png.mcmeta"),
+            r#"{"fusion":{"type":"base","emissive":true}}"#,
+        )
+        .unwrap();
+        png(&block.join("plain.png"), 80);
+        std::fs::write(
+            block.join("plain.png.mcmeta"),
+            r#"{"fusion":{"type":"base","emissive":false}}"#,
+        )
+        .unwrap();
+        let source = ResourceSource::directory(root.clone());
+        let mut sprites = Sprites::new(source.clone());
+        sprites.insert("minecraft:block/glow_ore").unwrap();
+        sprites.insert("minecraft:block/plain").unwrap();
+        let pairs = load_fusion_emissive(&source, &sprites, MAX - NATIVE);
+        assert_eq!(
+            pairs,
+            vec![(
+                "minecraft:block/glow_ore".into(),
+                "minecraft:block/glow_ore".into()
+            )]
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

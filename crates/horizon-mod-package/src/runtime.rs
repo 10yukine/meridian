@@ -25,11 +25,18 @@ impl Runtime {
     }
 
     pub fn load(executable: &Path, built: &'static [BuiltMod]) -> Result<Self, RuntimeError> {
-        let root = executable.with_file_name(NATIVE_DIR);
+        Self::load_from_roots(&[executable.with_file_name(NATIVE_DIR)], built)
+    }
+
+    pub fn load_from_roots(roots: &[PathBuf], built: &'static [BuiltMod]) -> Result<Self, RuntimeError> {
         let mut packages = Vec::with_capacity(built.len());
         let mut refused = Vec::new();
         for expected in built {
-            let path = root.join(expected.id);
+            let path = find_package(roots, expected.id).unwrap_or_else(|| {
+                roots
+                    .first()
+                    .map_or_else(|| PathBuf::from(expected.id), |root| root.join(expected.id))
+            });
             match packages::read_native(&path) {
                 Ok(package) => {
                     let m = &package.manifest;
@@ -58,6 +65,27 @@ impl Runtime {
             Err(RuntimeError { refused })
         }
     }
+}
+
+fn find_package(roots: &[PathBuf], id: &str) -> Option<PathBuf> {
+    let hmod_name = format!("{id}.hmod");
+    for root in roots {
+        let dir = root.join(id);
+        if std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
+            return Some(dir);
+        }
+        let hmod = root.join(&hmod_name);
+        if std::fs::symlink_metadata(&hmod).is_ok_and(|meta| meta.is_file()) {
+            return Some(hmod);
+        }
+        if std::fs::symlink_metadata(&dir).is_ok() {
+            return Some(dir);
+        }
+        if std::fs::symlink_metadata(&hmod).is_ok() {
+            return Some(hmod);
+        }
+    }
+    None
 }
 
 #[derive(Debug)]
@@ -269,5 +297,73 @@ mod tests {
             &f.load().unwrap_err().refused[..],
             [PackageError::Read { .. }]
         ));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn load_from_roots_resolves_hmod_archives_and_refuses_mismatches() {
+        let f = Fixture::new("hmod-roots");
+        let primary_root = f.0.join("primary");
+        let secondary_root = f.0.join("secondary");
+        std::fs::create_dir_all(&primary_root).unwrap();
+        std::fs::create_dir_all(&secondary_root).unwrap();
+
+        let pack_hmod = |dest: &Path, expected: BuiltMod| {
+            let manifest = format!(
+                "id = '{}'\nname = 'A mod'\nversion = '{}'\napi = '0.2'\nside = '{}'\ncapabilities = ['registries']\n[native]\ngame = '26.3'\nhorizon = '{}'\nmixins = '{}'\n",
+                expected.id,
+                expected.version,
+                match expected.side {
+                    Side::Both => "both",
+                    Side::Server => "server",
+                    _ => "client",
+                },
+                "a".repeat(40),
+                "b".repeat(40),
+            );
+            let bytes = crate::Package::write_files(
+                &manifest,
+                &[
+                    (
+                        "Cargo.toml",
+                        b"[package]\nname = 'crate_name'\nversion = '0.1.0'\n",
+                    ),
+                    ("src/lib.rs", b"// native code"),
+                ],
+            )
+            .unwrap();
+            std::fs::write(dest, bytes).unwrap();
+        };
+
+        // Put `machines` as `.hmod` in secondary root and `local` as `.hmod` in primary root.
+        let machines_hmod = secondary_root.join("machines.hmod");
+        let local_hmod = primary_root.join("local.hmod");
+        pack_hmod(&machines_hmod, BUILT[0]);
+        pack_hmod(&local_hmod, BUILT[1]);
+
+        let roots = [primary_root.clone(), secondary_root.clone()];
+        let runtime = Runtime::load_from_roots(&roots, BUILT).unwrap();
+        assert_eq!(runtime.packages.len(), 2);
+        assert_eq!(runtime.packages[0].path, machines_hmod);
+        assert_eq!(runtime.packages[1].path, local_hmod);
+
+        // Mismatching version in an earlier root's `.hmod` refuses startup with `Identity`.
+        let mismatched = primary_root.join("machines.hmod");
+        pack_hmod(
+            &mismatched,
+            BuiltMod {
+                version: "9.9.9",
+                ..BUILT[0]
+            },
+        );
+        let error = Runtime::load_from_roots(&roots, BUILT).unwrap_err();
+        assert!(
+            matches!(
+                &error.refused[..],
+                [PackageError::Identity { expected, path, .. }]
+                    if expected.id == "machines" && *path == mismatched
+            ),
+            "{error}"
+        );
     }
 }
