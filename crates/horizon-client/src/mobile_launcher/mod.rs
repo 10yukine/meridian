@@ -1759,6 +1759,7 @@ impl MobileLauncher {
                         let _ = self.backend.select_profile(&id);
                         self.route = Route::Mods;
                         self.mods_profile_id = Some(id.clone());
+                        self.refresh_pack_view();
                         self.mods_list_page = 0;
                         self.mods_error = None;
                         // Its name, ready to type over; tapping away keeps "Profile 1".

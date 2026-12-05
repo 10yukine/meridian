@@ -22,6 +22,7 @@ import io
 import json
 import os
 from pathlib import Path, PurePosixPath
+import platform
 import re
 import shutil
 import subprocess
@@ -38,9 +39,27 @@ import zipfile
 
 # Pinned horizon-mixins revision from crates/horizon-mod-package/src/mixins_tool.rs.
 MIXINS_REV = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"
-MIXINS_GIT = "https://github.com/horizon-rust/horizon-mixins"
-MIXINS_TARBALL_BASE = "https://codeload.github.com/horizon-rust/horizon-mixins/tar.gz"
 MIXINS_PATCH_REL = Path("tools/mixins/narrow-reference-rule.patch")
+MIXINS_PATCH_PREFIX = "52eaeef7cac1"
+MIXINS_MIRROR_BASE = "https://dl.playhorizon.dev"
+MIXINS_PREBUILT = {
+    ("win32", "AMD64"): (
+        "horizon-mixins-windows-x64.exe",
+        "5eb81e37a712f0394e73b6d7bd13bff17bd182238511cb971486c6914aac892b",
+    ),
+    ("linux", "x86_64"): (
+        "Horizon-Mixins-Linux-x64.tar.gz",
+        "4f3ec9d24deaa626840cdd09eb821a5173f93a299fbaaf0b26408999cbe92d81",
+    ),
+    ("linux", "aarch64"): (
+        "Horizon-Mixins-Linux-arm64.tar.gz",
+        "8a46644a81c4da919bb3f4f1c5cb704fe830613398734f8edf6bc5d6b1e391c",
+    ),
+}
+MIXINS_PATCHED_SRC = (
+    f"horizon-mixins-{MIXINS_REV[:12]}-patched-{MIXINS_PATCH_PREFIX}-src.tar.gz",
+    "ff9043eb685ac9e9e5f58d08b5b785e609828a18b4064c1c5b8d0c20b3abad72",
+)
 
 HORIZON_API_VERSION = "0.2"
 DEFAULT_GAME_VERSION = "26.3"
@@ -841,8 +860,60 @@ def _apk_version(root: Path) -> str:
     return str(data["package"]["version"])
 
 
+def _prebuilt_mixins_asset(
+    sys_platform: str | None = None,
+    machine: str | None = None,
+) -> tuple[str, str] | None:
+    """Return pinned (filename, sha256) for host prebuilt horizon-mixins, or None to build source."""
+    plat = sys.platform if sys_platform is None else sys_platform
+    arch = (platform.machine() if machine is None else machine).lower()
+    if plat == "win32" and arch in ("amd64", "x86_64"):
+        return MIXINS_PREBUILT[("win32", "AMD64")]
+    if plat.startswith("linux") and arch in ("amd64", "x86_64"):
+        return MIXINS_PREBUILT[("linux", "x86_64")]
+    if plat.startswith("linux") and arch in ("arm64", "aarch64"):
+        return MIXINS_PREBUILT[("linux", "aarch64")]
+    return None
+
+
+def _download_verified(url: str, dest: Path, expected_sha256: str) -> None:
+    """Download url to dest while verifying its SHA-256 hex digest."""
+    req = urllib.request.Request(url, headers={"User-Agent": "meridian-native-build"})
+    digest = hashlib.sha256()
+    with urllib.request.urlopen(req, timeout=60) as resp, dest.open("wb") as out:
+        while chunk := resp.read(65536):
+            digest.update(chunk)
+            out.write(chunk)
+    actual = digest.hexdigest()
+    if actual != expected_sha256.lower():
+        dest.unlink(missing_ok=True)
+        raise ModSecurityError(
+            f"SHA-256 mismatch for {url}: expected {expected_sha256}, got {actual}"
+        )
+
+
+def _extract_tar_binary(tar_path: Path, bin_path: Path) -> None:
+    """Extract the horizon-mixins binary from a tar.gz release archive safely."""
+    with tarfile.open(tar_path, "r:gz") as tf:
+        for member in tf.getmembers():
+            if member.issym() or member.islnk():
+                continue
+            parts = PurePosixPath(member.name).parts
+            if ".." in parts or member.name.startswith("/"):
+                raise ModSecurityError(f"Unsafe path in horizon-mixins archive: {member.name}")
+            if member.isfile() and PurePosixPath(member.name).name == bin_path.name:
+                src = tf.extractfile(member)
+                if src is None:
+                    break
+                with src, bin_path.open("wb") as out:
+                    shutil.copyfileobj(src, out)
+                bin_path.chmod(0o755)
+                return
+    raise ModBuildError(f"Missing {bin_path.name} inside {tar_path.name}")
+
+
 def ensure_horizon_mixins(root: Path, cache_dir: Path, target_dir: Path) -> Path:
-    """Return path to patched horizon-mixins binary at MIXINS_REV, building from source if needed."""
+    """Return path to patched horizon-mixins binary at MIXINS_REV using verified mirror assets."""
     patch_file = root / MIXINS_PATCH_REL
     patch_text = patch_file.read_text(encoding="utf-8")
     patch_hash = hashlib.sha256(patch_text.encode("utf-8")).hexdigest()[:12]
@@ -856,35 +927,51 @@ def ensure_horizon_mixins(root: Path, cache_dir: Path, target_dir: Path) -> Path
         if override_path.is_file():
             return override_path
 
-    tool_dir.mkdir(parents=True, exist_ok=True)
+    if patch_hash != MIXINS_PATCH_PREFIX:
+        raise ModBuildError(
+            f"Local patch {MIXINS_PATCH_REL} hash {patch_hash} does not match pinned mirror {MIXINS_PATCH_PREFIX}"
+        )
+
+    bin_path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=tool_dir) as tmp:
         tmp_path = Path(tmp)
-        tar_path = tmp_path / "horizon-mixins.tar.gz"
-        url = f"{MIXINS_TARBALL_BASE}/{MIXINS_REV}"
-        urllib.request.urlretrieve(url, tar_path)
+        if prebuilt := _prebuilt_mixins_asset():
+            filename, expected_sha256 = prebuilt
+            dl_path = tmp_path / filename
+            _download_verified(f"{MIXINS_MIRROR_BASE}/{filename}", dl_path, expected_sha256)
+            if filename.endswith(".exe"):
+                shutil.copy2(dl_path, bin_path)
+            else:
+                _extract_tar_binary(dl_path, bin_path)
+        else:
+            src_name, expected_sha256 = MIXINS_PATCHED_SRC
+            tar_path = tmp_path / src_name
+            _download_verified(f"{MIXINS_MIRROR_BASE}/{src_name}", tar_path, expected_sha256)
 
-        src_extract = tmp_path / "src"
-        src_extract.mkdir(parents=True, exist_ok=True)
-        with tarfile.open(tar_path, "r:gz") as tf:
-            for member in tf.getmembers():
-                if member.issym() or member.islnk():
-                    continue
-                if ".." in PurePosixPath(member.name).parts or member.name.startswith("/"):
-                    raise ModSecurityError(f"Unsafe path in horizon-mixins tarball: {member.name}")
-                tf.extract(member, src_extract, filter="data")
+            src_extract = tmp_path / "src"
+            src_extract.mkdir(parents=True, exist_ok=True)
+            with tarfile.open(tar_path, "r:gz") as tf:
+                for member in tf.getmembers():
+                    if member.issym() or member.islnk():
+                        continue
+                    if ".." in PurePosixPath(member.name).parts or member.name.startswith("/"):
+                        raise ModSecurityError(f"Unsafe path in horizon-mixins tarball: {member.name}")
+                    tf.extract(member, src_extract, filter="data")
 
-        subdirs = [p for p in src_extract.iterdir() if p.is_dir()]
-        if len(subdirs) != 1:
-            raise ModBuildError("Unexpected horizon-mixins archive layout")
-        top = subdirs[0]
-        apply_unified_diff(top, patch_text)
+            if (src_extract / "crates" / "horizon-mixins-cli").is_dir():
+                top = src_extract
+            else:
+                subdirs = [p for p in src_extract.iterdir() if p.is_dir()]
+                if len(subdirs) != 1:
+                    raise ModBuildError("Unexpected horizon-mixins archive layout")
+                top = subdirs[0]
 
-        cli_dir = top / "crates" / "horizon-mixins-cli"
-        subprocess.run(
-            ["cargo", "install", "--locked", "--path", str(cli_dir), "--root", str(tool_dir)],
-            env={**os.environ, "CARGO_TARGET_DIR": str(target_dir)},
-            check=True,
-        )
+            cli_dir = top / "crates" / "horizon-mixins-cli"
+            subprocess.run(
+                ["cargo", "install", "--locked", "--path", str(cli_dir), "--root", str(tool_dir)],
+                env={**os.environ, "CARGO_TARGET_DIR": str(target_dir)},
+                check=True,
+            )
 
     if not bin_path.is_file():
         raise ModBuildError(f"horizon-mixins build did not produce {bin_path}")

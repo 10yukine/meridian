@@ -236,11 +236,12 @@ impl Store {
         std::iter::once(vanilla)
             .chain(state.library.entries.iter().map(|entry| {
                 let (bytes, worlds) = state.usage.get(&entry.id).copied().unwrap_or_default();
+                let local_mods = self.local_mods(&state, &entry.id, Some(entry));
                 Profile {
                     id: entry.id.clone(),
                     name: entry.name.clone(),
                     description: String::new(),
-                    mods: entry.mods.len(),
+                    mods: entry.mods.len() + local_mods.len(),
                     worlds,
                     size: if entry.installed {
                         bytes

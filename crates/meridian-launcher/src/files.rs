@@ -662,6 +662,7 @@ const ERR_HNMOD: &str = "The .hnmod format is retired. Use a compatible Horizon 
 const ERR_JAR: &str =
     "Java mods (.jar) aren't supported — Meridian runs Horizon WebAssembly, native, and content .hmod mods.";
 const ERR_NESTED_MANIFEST: &str = "Invalid .hmod layout: horizon-mod.toml must be at the root of the archive, not inside a subfolder.";
+const ERR_NATIVE_UNBUILT: &str = "Uncompiled native Rust mods (.hmod / .smod with [native]) aren't runnable on Android yet — install WebAssembly, content, or compiled .mnbundle mods instead.";
 
 /// Identity of a locally imported `.hmod` (for syncing launcher profile state and UI).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -732,6 +733,9 @@ pub(crate) fn prepare_mod(
             "Unsupported mod id {:?} in sunrise-mod.toml.",
             converted.manifest.id
         ));
+    }
+    if converted.manifest.native.is_some() {
+        return Err(ERR_NATIVE_UNBUILT.into());
     }
     Ok(converted.manifest)
 }
@@ -859,6 +863,9 @@ fn read_hmod_manifest(
                     "Unsupported mod id {:?} in horizon-mod.toml.",
                     package.manifest.id
                 ));
+            }
+            if package.manifest.native.is_some() {
+                return Err(ERR_NATIVE_UNBUILT.into());
             }
             Ok(package.manifest)
         }
@@ -1605,7 +1612,7 @@ mixins = "0123456789abcdef0123456789abcdef01234567"
         let e = classify_staged_file(&legacy_named_hmod, "legacy.hmod", &profile).unwrap_err();
         assert!(e.contains(".hnmod"), "{e}");
 
-        // Valid [native] .hmod succeeds; incomplete/unknown-field [native] .hmod is rejected.
+        // Valid-schema [native] .hmod and incomplete/unknown-field [native] .hmod are both rejected cleanly.
         let native_hmod = root.join("native.hmod");
         make_zip(
             &native_hmod,
@@ -1618,10 +1625,9 @@ mixins = "0123456789abcdef0123456789abcdef01234567"
                 ("src/lib.rs", b"pub fn init() {}"),
             ],
         );
-        let ok_native = import_mod(&native_hmod, &profile, "native.hmod").unwrap();
-        assert_eq!(ok_native.id, "native_mod");
-        assert_eq!(ok_native.name, "Native Mod");
-        assert!(profile.join("horizon-mods/native_mod.hmod").is_file());
+        let native_err = import_mod(&native_hmod, &profile, "native.hmod").unwrap_err();
+        assert_eq!(native_err, ERR_NATIVE_UNBUILT);
+        assert!(!profile.join("horizon-mods/native_mod.hmod").exists());
 
         let old_native = root.join("old_native.hmod");
         make_zip(
@@ -1769,17 +1775,12 @@ helper = "src/hook.rs"
                 ),
             ],
         );
-        let staged_smod = classify_staged_file(&native_smod, "viewer.smod", &profile).unwrap();
-        assert_eq!(staged_smod.kind, crate::ImportKind::Mod);
-        assert_eq!(staged_smod.detail, "Viewer Smod 0.2.2");
+        let staged_err = classify_staged_file(&native_smod, "viewer.smod", &profile).unwrap_err();
+        assert_eq!(staged_err, ERR_NATIVE_UNBUILT);
 
-        let imported = import_mod(&native_smod, &profile, "viewer.smod").unwrap();
-        assert_eq!(imported.id, "viewer_smod");
-        let installed_hmod = profile.join("horizon-mods/viewer_smod.hmod");
-        assert!(installed_hmod.is_file());
-        let pkg = horizon_mod_package::Package::read(&installed_hmod).unwrap();
-        assert!(pkg.is_native());
-        assert_eq!(pkg.manifest.native.unwrap().mixin[0].target, "horizon_client::ui::draw");
+        let import_err = import_mod(&native_smod, &profile, "viewer.smod").unwrap_err();
+        assert_eq!(import_err, ERR_NATIVE_UNBUILT);
+        assert!(!profile.join("horizon-mods/viewer_smod.hmod").exists());
 
         // Nested-root and Windows backslash resource pack ZIPs are normalized and unpacked cleanly.
         let nested_rp = root.join("nested-rp.zip");

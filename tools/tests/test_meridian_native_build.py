@@ -735,5 +735,93 @@ class CLISmokeTests(unittest.TestCase):
             self.assertEqual(parsed[0]["kind"], "content")
 
 
+class HorizonMixinsMirrorTests(unittest.TestCase):
+    def test_prebuilt_mixins_asset_selection(self) -> None:
+        self.assertEqual(
+            mnb._prebuilt_mixins_asset("win32", "AMD64"),
+            mnb.MIXINS_PREBUILT[("win32", "AMD64")],
+        )
+        self.assertEqual(
+            mnb._prebuilt_mixins_asset("linux", "x86_64"),
+            mnb.MIXINS_PREBUILT[("linux", "x86_64")],
+        )
+        self.assertEqual(
+            mnb._prebuilt_mixins_asset("linux", "aarch64"),
+            mnb.MIXINS_PREBUILT[("linux", "aarch64")],
+        )
+        self.assertIsNone(mnb._prebuilt_mixins_asset("darwin", "arm64"))
+
+    def test_download_verified_checks_sha256(self) -> None:
+        import io
+        import tempfile
+        from unittest import mock
+
+        payload = b"horizon-mixins-binary"
+        digest = hashlib.sha256(payload).hexdigest()
+
+        class _FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                self.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ok_dest = Path(tmp) / "ok.bin"
+            with mock.patch.object(mnb.urllib.request, "urlopen", return_value=_FakeResp(payload)):
+                mnb._download_verified("https://dl.playhorizon.dev/ok.bin", ok_dest, digest)
+            self.assertEqual(ok_dest.read_bytes(), payload)
+
+            bad_dest = Path(tmp) / "bad.bin"
+            with mock.patch.object(mnb.urllib.request, "urlopen", return_value=_FakeResp(b"tampered")):
+                with self.assertRaises(mnb.ModSecurityError):
+                    mnb._download_verified("https://dl.playhorizon.dev/bad.bin", bad_dest, digest)
+            self.assertFalse(bad_dest.exists())
+
+    def test_ensure_horizon_mixins_patch_mismatch_and_prebuilt(self) -> None:
+        import io
+        import tarfile
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            root = tmp_path / "repo"
+            patch_path = root / mnb.MIXINS_PATCH_REL
+            patch_path.parent.mkdir(parents=True, exist_ok=True)
+            patch_path.write_text("stale patch\n", encoding="utf-8")
+
+            with mock.patch.dict(mnb.os.environ, {}, clear=False):
+                mnb.os.environ.pop("HORIZON_MIXINS_BIN", None)
+                with self.assertRaises(mnb.ModBuildError):
+                    mnb.ensure_horizon_mixins(root, tmp_path / "cache-bad", tmp_path / "target")
+
+            real_patch = Path(r"E:\Rust\wt\modrinth-shaders") / mnb.MIXINS_PATCH_REL
+            patch_path.write_bytes(real_patch.read_bytes())
+
+            archive_buf = io.BytesIO()
+            binary_bytes = b"fake-mixins-elf"
+            with tarfile.open(fileobj=archive_buf, mode="w:gz") as tf:
+                info = tarfile.TarInfo(name=f"horizon-mixins{mnb.EXE_SUFFIX}")
+                info.size = len(binary_bytes)
+                tf.addfile(info, io.BytesIO(binary_bytes))
+            archive_bytes = archive_buf.getvalue()
+            archive_sha = hashlib.sha256(archive_bytes).hexdigest()
+
+            def _fake_download(_url: str, dest: Path, expected: str) -> None:
+                self.assertEqual(expected, archive_sha)
+                dest.write_bytes(archive_bytes)
+
+            with (
+                mock.patch.object(mnb, "_prebuilt_mixins_asset", return_value=("test-mixins.tar.gz", archive_sha)),
+                mock.patch.object(mnb, "_download_verified", side_effect=_fake_download),
+                mock.patch.dict(mnb.os.environ, {}, clear=False),
+            ):
+                mnb.os.environ.pop("HORIZON_MIXINS_BIN", None)
+                bin_path = mnb.ensure_horizon_mixins(root, tmp_path / "cache-ok", tmp_path / "target")
+            self.assertTrue(bin_path.is_file())
+            self.assertEqual(bin_path.read_bytes(), binary_bytes)
+
+
 if __name__ == "__main__":
     unittest.main()

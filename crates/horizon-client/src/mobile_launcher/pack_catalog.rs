@@ -133,4 +133,8 @@ impl MobileLauncher {
         }
         changed
     }
+
+    pub fn pack_download_busy(&self) -> bool {
+        self.packs.busy || self.shaders.busy
+    }
 }

@@ -3655,3 +3655,62 @@ fn pack_files_follow_the_viewed_profile_and_kind() {
     screen.refresh_profile_pack_files();
     assert_eq!(screen.profile_pack_files, ["native.HSHADER", "shader.zip"]);
 }
+
+#[test]
+fn pack_view_follows_new_profile_and_fits_small_landscape() {
+    let root = tempfile::tempdir().unwrap();
+    let vanilla = root.path().join("resourcepacks");
+    let profile_packs = root.path().join("profiles/profile-1/resourcepacks");
+    let profile_shaders = root.path().join("profiles/profile-1/shaderpacks");
+    std::fs::create_dir_all(&vanilla).unwrap();
+    std::fs::create_dir_all(&profile_packs).unwrap();
+    std::fs::create_dir_all(&profile_shaders).unwrap();
+    std::fs::write(vanilla.join("vanilla.zip"), []).unwrap();
+    std::fs::write(profile_packs.join("pack.zip"), []).unwrap();
+    std::fs::write(profile_shaders.join("glow.hshader"), []).unwrap();
+
+    let mut screen = MobileLauncher::new(Box::new(StubBackend {
+        accounts: vec![Account::Offline {
+            name: "Steve".into(),
+        }],
+        active: Some(0),
+        setup: Setup::Ready,
+        ..StubBackend::default()
+    }));
+    screen.pack_root = Some(root.path().to_owned());
+    assert!(!screen.pack_download_busy());
+    screen.packs.busy = true;
+    assert!(screen.pack_download_busy());
+    screen.packs.busy = false;
+
+    let phone = [914, 411];
+    click_button(&mut screen, phone, ButtonId::OpenMods);
+    click_button(
+        &mut screen,
+        phone,
+        ButtonId::SelectProfileContent(ProfileContent::Packs),
+    );
+    assert_eq!(screen.pack_view, Some((VANILLA.into(), ProfileContent::Packs)));
+    assert_eq!(screen.profile_pack_files, ["vanilla.zip"]);
+
+    click_button(&mut screen, phone, ButtonId::OpenNewProfile);
+    assert_eq!(
+        screen.pack_view,
+        Some(("profile-1".into(), ProfileContent::Packs))
+    );
+    assert_eq!(screen.profile_pack_files, ["pack.zip"]);
+    assert_hits_fit_without_overlap(&screen, phone, "packs-new-profile");
+
+    click_button(&mut screen, phone, ButtonId::SaveRenameProfile);
+    click_button(
+        &mut screen,
+        phone,
+        ButtonId::SelectProfileContent(ProfileContent::Shaders),
+    );
+    assert_eq!(
+        screen.pack_view,
+        Some(("profile-1".into(), ProfileContent::Shaders))
+    );
+    assert_eq!(screen.profile_pack_files, ["glow.hshader"]);
+    assert_hits_fit_without_overlap(&screen, [800, 360], "shaders-small-landscape");
+}

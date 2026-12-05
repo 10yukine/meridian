@@ -324,6 +324,11 @@ impl Host {
                     self.screen.note("Finish the file import before playing.");
                     return;
                 }
+                if self.screen.pack_download_busy() {
+                    self.screen
+                        .note("Wait for the pack download to finish before playing.");
+                    return;
+                }
                 if let Err(error) = check_game_args(&launch::game_args(&self.root)) {
                     self.screen.game_args_refused(error);
                     return;

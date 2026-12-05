@@ -1725,7 +1725,8 @@ fn list_menu_mods(mods: &mut horizon_client::mod_list::ModList) {
             id: m.id.clone(),
             title: format!("{} {}", m.name, m.version),
             description: m.description.clone(),
-            problem: None,
+            problem: (cfg!(target_os = "android") && package.is_native())
+                .then(|| "Native mod requires a matching .mnbundle build.".into()),
             dev: false,
             native: None,
         });
