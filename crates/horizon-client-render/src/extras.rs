@@ -57,9 +57,10 @@ pub const MOVED_KEYS: &[(&str, &[&str])] = &[
 #[derive(Clone, Debug, PartialEq)]
 pub struct Extras {
     /// The Select Resource Packs screen's Add button, which browses
-    /// Modrinth. Off by default: it is Horizon's own and the screen is
-    /// otherwise vanilla's (tools/test_pack_screen_parity.py).
+    /// Modrinth browsing in the resource-pack and shader-pack screens.
     pub pack_browser: bool,
+    /// Android has adopted the enabled-by-default pack browser setting.
+    android_pack_browser_migrated: bool,
     /// Make /pregen available in single-player and hosted LAN worlds.
     pub pregen: bool,
     pub fullbright: bool,
@@ -174,6 +175,7 @@ impl Default for Extras {
     fn default() -> Self {
         Self {
             pack_browser: true,
+            android_pack_browser_migrated: false,
             pregen: false,
             fullbright: false,
             dynamic_lights: false,
@@ -294,6 +296,9 @@ impl Extras {
             .unwrap_or_default()
     }
     pub fn parse(text: &str) -> Self {
+        Self::parse_for_platform(text, cfg!(target_os = "android"))
+    }
+    fn parse_for_platform(text: &str, android: bool) -> Self {
         let mut e = Self::default();
         for line in text.lines() {
             let Some((key, value)) = line.split_once(':') else {
@@ -307,6 +312,9 @@ impl Extras {
             };
             match key.trim() {
                 "packBrowser" => e.pack_browser = flag(e.pack_browser),
+                "androidPackBrowserMigrated" => {
+                    e.android_pack_browser_migrated = flag(e.android_pack_browser_migrated)
+                }
                 "pregen" => e.pregen = flag(e.pregen),
                 "fullbright" => e.fullbright = flag(e.fullbright),
                 "dynamicLights" => e.dynamic_lights = flag(e.dynamic_lights),
@@ -399,6 +407,10 @@ impl Extras {
                 }
             }
         }
+        if android && !e.android_pack_browser_migrated {
+            e.pack_browser = true;
+            e.android_pack_browser_migrated = true;
+        }
         e
     }
     pub fn serialize(&self) -> String {
@@ -457,6 +469,9 @@ impl Extras {
             bool_text(self.three_d_skin_layers),
         );
         text.push_str(&format!("{EMOTE_KEY}:{}\n", self.emote_key));
+        if self.android_pack_browser_migrated {
+            text.push_str("androidPackBrowserMigrated:true\n");
+        }
         if self.refresh_rate > 0 {
             text.push_str(&format!("refreshRate:{}\n", self.refresh_rate));
         }
@@ -937,6 +952,17 @@ impl Item {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn android_pack_browser_is_enabled_once() {
+        let old = "packBrowser:false\n";
+        assert!(!Extras::parse_for_platform(old, false).pack_browser);
+        let mut migrated = Extras::parse_for_platform(old, true);
+        assert!(migrated.pack_browser);
+        migrated.pack_browser = false;
+        assert!(!Extras::parse_for_platform(&migrated.serialize(), true).pack_browser);
+        assert!(Extras::parse_for_platform("", true).pack_browser);
+    }
 
     /// An official mod gets its own extra's written keys, as the extra read them; any other
     /// mod, and a key the file lacks, gets nothing.
