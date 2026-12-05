@@ -719,9 +719,11 @@ pub(crate) fn prepare_mod(
         check_prepared_size(dest)?;
         return read_hmod_manifest(dest, name);
     }
-    let converted = horizon_mod_package::smod_compat::convert_smod_to_hmod(path, dest, true, None)
+    let converted = horizon_mod_package::smod_compat::convert_smod_to_hmod(path, dest, false, None)
         .map_err(|e| {
-            if e.contains("sunrise-mod.toml") || e.contains("horizon-mod.toml") {
+            if e.ends_with(horizon_mod_package::smod_compat::NATIVE_DISABLED_ERROR) {
+                ERR_NATIVE_UNBUILT.into()
+            } else if e.contains("sunrise-mod.toml") || e.contains("horizon-mod.toml") {
                 format!("Invalid or incompatible Sunrise manifest: {e}")
             } else {
                 e
@@ -733,9 +735,6 @@ pub(crate) fn prepare_mod(
             "Unsupported mod id {:?} in sunrise-mod.toml.",
             converted.manifest.id
         ));
-    }
-    if converted.manifest.native.is_some() {
-        return Err(ERR_NATIVE_UNBUILT.into());
     }
     Ok(converted.manifest)
 }
@@ -1733,7 +1732,7 @@ legacy_field = true
     }
 
     #[test]
-    fn imports_native_mixin_smod_and_nested_or_backslash_resource_packs() {
+    fn refuses_native_mixin_smod_and_imports_nested_or_backslash_resource_packs() {
         let root = scratch();
         let profile = root.join("profile");
 
@@ -1772,8 +1771,16 @@ helper = "src/hook.rs"
                     "src/hook.rs",
                     b"pub fn hook() {}",
                 ),
+                ("data/viewer_smod/sunrise/owned_slots/example.json", b"{}"),
             ],
         );
+        let dest = root.join("converted.hmod");
+        assert_eq!(
+            prepare_mod(&native_smod, "viewer.smod", &dest).unwrap_err(),
+            ERR_NATIVE_UNBUILT
+        );
+        assert!(!dest.exists());
+
         let staged_err = classify_staged_file(&native_smod, "viewer.smod", &profile).unwrap_err();
         assert_eq!(staged_err, ERR_NATIVE_UNBUILT);
 

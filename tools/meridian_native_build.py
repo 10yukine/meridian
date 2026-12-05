@@ -33,6 +33,7 @@ import threading
 import time
 import tomllib
 from typing import Any, Callable, Sequence
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
@@ -879,17 +880,30 @@ def _prebuilt_mixins_asset(
 def _download_verified(url: str, dest: Path, expected_sha256: str) -> None:
     """Download url to dest while verifying its SHA-256 hex digest."""
     req = urllib.request.Request(url, headers={"User-Agent": "meridian-native-build"})
-    digest = hashlib.sha256()
-    with urllib.request.urlopen(req, timeout=60) as resp, dest.open("wb") as out:
-        while chunk := resp.read(65536):
-            digest.update(chunk)
-            out.write(chunk)
-    actual = digest.hexdigest()
-    if actual != expected_sha256.lower():
-        dest.unlink(missing_ok=True)
-        raise ModSecurityError(
-            f"SHA-256 mismatch for {url}: expected {expected_sha256}, got {actual}"
-        )
+    for attempt in range(2):
+        digest = hashlib.sha256()
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp, dest.open("wb") as out:
+                while chunk := resp.read(65536):
+                    digest.update(chunk)
+                    out.write(chunk)
+        except (TimeoutError, urllib.error.URLError) as exc:
+            dest.unlink(missing_ok=True)
+            timed_out = isinstance(exc, TimeoutError) or (
+                isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, TimeoutError)
+            )
+            if isinstance(exc, urllib.error.HTTPError):
+                exc.close()
+            if not timed_out or attempt == 1:
+                raise
+            continue
+        actual = digest.hexdigest()
+        if actual != expected_sha256.lower():
+            dest.unlink(missing_ok=True)
+            raise ModSecurityError(
+                f"SHA-256 mismatch for {url}: expected {expected_sha256}, got {actual}"
+            )
+        return
 
 
 def _extract_tar_binary(tar_path: Path, bin_path: Path) -> None:
@@ -914,35 +928,46 @@ def _extract_tar_binary(tar_path: Path, bin_path: Path) -> None:
 
 def ensure_horizon_mixins(root: Path, cache_dir: Path, target_dir: Path) -> Path:
     """Return path to patched horizon-mixins binary at MIXINS_REV using verified mirror assets."""
+    if "HORIZON_MIXINS_BIN" in os.environ:
+        override = os.environ["HORIZON_MIXINS_BIN"]
+        override_path = Path(override)
+        if not override or not override_path.is_file():
+            raise ModBuildError(f"HORIZON_MIXINS_BIN is not a file: {override!r}")
+        return override_path
+
     patch_file = root / MIXINS_PATCH_REL
     patch_text = patch_file.read_text(encoding="utf-8")
     patch_hash = hashlib.sha256(patch_text.encode("utf-8")).hexdigest()[:12]
-    tool_dir = cache_dir / "tools" / f"mixins-{MIXINS_REV[:12]}-{patch_hash}"
-    bin_path = tool_dir / "bin" / f"horizon-mixins{EXE_SUFFIX}"
-    if bin_path.is_file():
-        return bin_path
-
-    if override := os.environ.get("HORIZON_MIXINS_BIN"):
-        override_path = Path(override)
-        if override_path.is_file():
-            return override_path
-
     if patch_hash != MIXINS_PATCH_PREFIX:
         raise ModBuildError(
             f"Local patch {MIXINS_PATCH_REL} hash {patch_hash} does not match pinned mirror {MIXINS_PATCH_PREFIX}"
         )
 
+    tool_dir = cache_dir / "tools" / f"mixins-{MIXINS_REV[:12]}-{patch_hash}"
+    bin_path = tool_dir / "bin" / f"horizon-mixins{EXE_SUFFIX}"
+    sidecar = bin_path.with_name(bin_path.name + ".sha256")
+    prebuilt = _prebuilt_mixins_asset()
+    asset_hash = prebuilt[1] if prebuilt else MIXINS_PATCHED_SRC[1]
+    if bin_path.is_file():
+        actual = hashlib.sha256(bin_path.read_bytes()).hexdigest()
+        if prebuilt and prebuilt[0].endswith(".exe"):
+            if actual == asset_hash:
+                return bin_path
+        elif sidecar.is_file() and sidecar.read_text(encoding="ascii", errors="replace") == f"{asset_hash} {actual}":
+            return bin_path
+
     bin_path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=tool_dir) as tmp:
         tmp_path = Path(tmp)
-        if prebuilt := _prebuilt_mixins_asset():
+        staged_bin = tmp_path / bin_path.name
+        if prebuilt:
             filename, expected_sha256 = prebuilt
             dl_path = tmp_path / filename
             _download_verified(f"{MIXINS_MIRROR_BASE}/{filename}", dl_path, expected_sha256)
             if filename.endswith(".exe"):
-                shutil.copy2(dl_path, bin_path)
+                shutil.copy2(dl_path, staged_bin)
             else:
-                _extract_tar_binary(dl_path, bin_path)
+                _extract_tar_binary(dl_path, staged_bin)
         else:
             src_name, expected_sha256 = MIXINS_PATCHED_SRC
             tar_path = tmp_path / src_name
@@ -967,14 +992,22 @@ def ensure_horizon_mixins(root: Path, cache_dir: Path, target_dir: Path) -> Path
                 top = subdirs[0]
 
             cli_dir = top / "crates" / "horizon-mixins-cli"
+            install_root = tmp_path / "install"
             subprocess.run(
-                ["cargo", "install", "--locked", "--path", str(cli_dir), "--root", str(tool_dir)],
+                ["cargo", "install", "--locked", "--path", str(cli_dir), "--root", str(install_root)],
                 env={**os.environ, "CARGO_TARGET_DIR": str(target_dir)},
                 check=True,
             )
+            staged_bin = install_root / "bin" / bin_path.name
 
-    if not bin_path.is_file():
-        raise ModBuildError(f"horizon-mixins build did not produce {bin_path}")
+        if not staged_bin.is_file():
+            raise ModBuildError(f"horizon-mixins build did not produce {staged_bin}")
+        digest = hashlib.sha256(staged_bin.read_bytes()).hexdigest()
+        staged_sidecar = tmp_path / "sha256"
+        staged_sidecar.write_text(f"{asset_hash} {digest}", encoding="ascii")
+        # Publish the receipt first: an interrupted install cannot validate old bytes as new.
+        os.replace(staged_sidecar, sidecar)
+        os.replace(staged_bin, bin_path)
     return bin_path
 
 

@@ -778,6 +778,34 @@ class HorizonMixinsMirrorTests(unittest.TestCase):
                     mnb._download_verified("https://dl.playhorizon.dev/bad.bin", bad_dest, digest)
             self.assertFalse(bad_dest.exists())
 
+    def test_download_retries_timeout_but_not_hash_or_http_errors(self) -> None:
+        import io
+        import tempfile
+        import urllib.error
+        from unittest import mock
+
+        payload = b"complete"
+        digest = hashlib.sha256(payload).hexdigest()
+        class TimedOut(io.BytesIO):
+            def read(self, *_args):
+                raise TimeoutError("timed out")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "download"
+            with mock.patch.object(mnb.urllib.request, "urlopen", side_effect=[TimedOut(b"partial"), io.BytesIO(payload)]) as request:
+                mnb._download_verified("https://example.invalid/tool", dest, digest)
+            self.assertEqual(request.call_count, 2)
+            self.assertEqual(dest.read_bytes(), payload)
+            with mock.patch.object(mnb.urllib.request, "urlopen", return_value=io.BytesIO(b"bad")) as request:
+                with self.assertRaises(mnb.ModSecurityError):
+                    mnb._download_verified("https://example.invalid/tool", dest, digest)
+                self.assertEqual(request.call_count, 1)
+            error = urllib.error.HTTPError("https://example.invalid/tool", 404, "missing", {}, None)
+            with mock.patch.object(mnb.urllib.request, "urlopen", side_effect=error) as request:
+                with self.assertRaises(urllib.error.HTTPError):
+                    mnb._download_verified("https://example.invalid/tool", dest, digest)
+                self.assertEqual(request.call_count, 1)
+
     def test_ensure_horizon_mixins_patch_mismatch_and_prebuilt(self) -> None:
         import io
         import tarfile
@@ -796,7 +824,7 @@ class HorizonMixinsMirrorTests(unittest.TestCase):
                 with self.assertRaises(mnb.ModBuildError):
                     mnb.ensure_horizon_mixins(root, tmp_path / "cache-bad", tmp_path / "target")
 
-            real_patch = Path(r"E:\Rust\wt\modrinth-shaders") / mnb.MIXINS_PATCH_REL
+            real_patch = Path(__file__).resolve().parents[2] / mnb.MIXINS_PATCH_REL
             patch_path.write_bytes(real_patch.read_bytes())
 
             archive_buf = io.BytesIO()
@@ -821,6 +849,114 @@ class HorizonMixinsMirrorTests(unittest.TestCase):
                 bin_path = mnb.ensure_horizon_mixins(root, tmp_path / "cache-ok", tmp_path / "target")
             self.assertTrue(bin_path.is_file())
             self.assertEqual(bin_path.read_bytes(), binary_bytes)
+
+    def test_cache_override_and_atomic_recovery(self) -> None:
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "repo"
+            patch = root / mnb.MIXINS_PATCH_REL
+            patch.parent.mkdir(parents=True)
+            patch.write_bytes((Path(__file__).resolve().parents[2] / mnb.MIXINS_PATCH_REL).read_bytes())
+            payload = b"verified executable"
+            digest = hashlib.sha256(payload).hexdigest()
+            cache = base / "cache"
+            target = base / "target"
+            override = base / "override"
+            override.write_bytes(b"user binary")
+            with mock.patch.dict(mnb.os.environ, {"HORIZON_MIXINS_BIN": str(override)}):
+                self.assertEqual(mnb.ensure_horizon_mixins(base / "missing", cache, target), override)
+            with mock.patch.dict(mnb.os.environ, {"HORIZON_MIXINS_BIN": str(base / "missing")}):
+                with self.assertRaisesRegex(mnb.ModBuildError, "HORIZON_MIXINS_BIN"):
+                    mnb.ensure_horizon_mixins(root, cache, target)
+
+            def download(_url, dest, _expected):
+                dest.write_bytes(payload)
+
+            with (mock.patch.dict(mnb.os.environ, {}, clear=True),
+                  mock.patch.object(mnb, "_prebuilt_mixins_asset", return_value=("test.exe", digest)),
+                  mock.patch.object(mnb, "_download_verified", side_effect=download) as fetch):
+                binary = mnb.ensure_horizon_mixins(root, cache, target)
+                self.assertEqual(mnb.ensure_horizon_mixins(root, cache, target), binary)
+                self.assertEqual(fetch.call_count, 1)
+                binary.write_bytes(b"truncated")
+                mnb.ensure_horizon_mixins(root, cache, target)
+                self.assertEqual(binary.read_bytes(), payload)
+                self.assertEqual(fetch.call_count, 2)
+                patch.write_text("changed", encoding="utf-8")
+                with self.assertRaises(mnb.ModBuildError):
+                    mnb.ensure_horizon_mixins(root, cache, target)
+
+    def test_archive_cache_receipt_and_interrupted_install(self) -> None:
+        import io
+        import tarfile
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "repo"
+            patch = root / mnb.MIXINS_PATCH_REL
+            patch.parent.mkdir(parents=True)
+            patch.write_bytes((Path(__file__).resolve().parents[2] / mnb.MIXINS_PATCH_REL).read_bytes())
+            archive = io.BytesIO()
+            with tarfile.open(fileobj=archive, mode="w:gz") as tf:
+                member = tarfile.TarInfo(f"horizon-mixins{mnb.EXE_SUFFIX}")
+                member.size = 6
+                tf.addfile(member, io.BytesIO(b"binary"))
+            blob = archive.getvalue()
+            digest = hashlib.sha256(blob).hexdigest()
+            def download(_url, dest, _expected):
+                dest.write_bytes(blob)
+            with (mock.patch.dict(mnb.os.environ, {}, clear=True),
+                  mock.patch.object(mnb, "_prebuilt_mixins_asset", return_value=("test.tar.gz", digest)),
+                  mock.patch.object(mnb, "_download_verified", side_effect=download) as fetch):
+                binary = mnb.ensure_horizon_mixins(root, base / "cache", base / "target")
+                mnb.ensure_horizon_mixins(root, base / "cache", base / "target")
+                self.assertEqual(fetch.call_count, 1)
+                binary.write_bytes(b"broken")
+                with mock.patch.object(mnb.os, "replace", side_effect=OSError("interrupted")):
+                    with self.assertRaisesRegex(OSError, "interrupted"):
+                        mnb.ensure_horizon_mixins(root, base / "cache", base / "target")
+                self.assertEqual(binary.read_bytes(), b"broken")
+                mnb.ensure_horizon_mixins(root, base / "cache", base / "target")
+                self.assertEqual(binary.read_bytes(), b"binary")
+                self.assertEqual(fetch.call_count, 3)
+
+    def test_source_fallback_installs_to_staging(self) -> None:
+        import io
+        import tarfile
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "repo"
+            patch = root / mnb.MIXINS_PATCH_REL
+            patch.parent.mkdir(parents=True)
+            patch.write_bytes((Path(__file__).resolve().parents[2] / mnb.MIXINS_PATCH_REL).read_bytes())
+            archive = io.BytesIO()
+            with tarfile.open(fileobj=archive, mode="w:gz") as tf:
+                member = tarfile.TarInfo("crates/horizon-mixins-cli/Cargo.toml")
+                member.size = 0
+                tf.addfile(member, io.BytesIO())
+            def download(_url, dest, _expected):
+                dest.write_bytes(archive.getvalue())
+            def install(command, **_kwargs):
+                install_root = Path(command[command.index("--root") + 1])
+                binary = install_root / "bin" / f"horizon-mixins{mnb.EXE_SUFFIX}"
+                binary.parent.mkdir(parents=True)
+                binary.write_bytes(b"built")
+            with (mock.patch.dict(mnb.os.environ, {}, clear=True),
+                  mock.patch.object(mnb, "_prebuilt_mixins_asset", return_value=None),
+                  mock.patch.object(mnb, "_download_verified", side_effect=download),
+                  mock.patch.object(mnb.subprocess, "run", side_effect=install) as cargo):
+                binary = mnb.ensure_horizon_mixins(root, base / "cache", base / "target")
+                self.assertEqual(binary.read_bytes(), b"built")
+                self.assertEqual(mnb.ensure_horizon_mixins(root, base / "cache", base / "target"), binary)
+                self.assertEqual(cargo.call_count, 1)
 
 
 if __name__ == "__main__":

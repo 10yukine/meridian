@@ -177,6 +177,10 @@ fn normalize_crate_paths(text: &str) -> String {
         .replace("sunrise_core::", "horizon_core::")
 }
 
+/// Error returned when a valid native Sunrise manifest is refused before conversion.
+pub const NATIVE_DISABLED_ERROR: &str =
+    "native Sunrise mods are disabled unless allow_native is enabled";
+
 /// Converts a Sunrise `.smod` archive at `src_smod` into a validated Horizon `.hmod` archive at
 /// `dst_hmod`.
 #[cfg(not(target_arch = "wasm32"))]
@@ -279,7 +283,7 @@ pub fn convert_smod_to_hmod(
     let translated = translate_manifest(&smod_toml, repin_horizon)?;
     if !allow_native && translated.is_native {
         return Err(format!(
-            "{}: native Sunrise mods are disabled unless allow_native is enabled",
+            "{}: {NATIVE_DISABLED_ERROR}",
             translated.manifest.id
         ));
     }
