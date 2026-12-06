@@ -493,6 +493,28 @@ class BundleAndStagingHelpersTests(unittest.TestCase):
         self.assertNotEqual(a, mnb._native_stage_dir(self.tmp, "android", "fast", ["a"]))
         self.assertNotEqual(a, mnb._native_stage_dir(self.tmp, "android", "release", ["a", "b"]))
 
+    def test_export_clean_source_drains_archive_before_waiting(self) -> None:
+        import tarfile
+        from unittest import mock
+
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode="w") as tf:
+            data = b"source"
+            member = tarfile.TarInfo("source.txt")
+            member.size = len(data)
+            tf.addfile(member, io.BytesIO(data))
+        archive.write(b"\0" * 200_000)
+        archive.seek(0)
+
+        proc = mock.Mock(stdout=archive)
+        def wait():
+            self.assertEqual(archive.tell(), len(archive.getbuffer()))
+            return 0
+        proc.wait.side_effect = wait
+        with mock.patch.object(mnb.subprocess, "Popen", return_value=proc):
+            mnb._export_clean_source(self.tmp, self.tmp / "out", "revision")
+        self.assertEqual((self.tmp / "out" / "source.txt").read_bytes(), b"source")
+
     def test_export_clean_source_does_not_hang_when_extraction_fails(self) -> None:
         import subprocess
         from unittest import mock

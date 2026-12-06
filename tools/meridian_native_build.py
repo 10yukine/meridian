@@ -1024,6 +1024,9 @@ def _export_clean_source(root: Path, dst: Path, commit: str) -> None:
                 if member.issym() or member.islnk():
                     continue
                 tf.extract(member, dst, filter="data")
+        # tarfile can stop before git has finished writing archive padding.
+        while proc.stdout.read(64 * 1024):
+            pass
     except BaseException:
         # Nobody reads the pipe any more: stop git, or wait() would hang and hide this error.
         proc.kill()
