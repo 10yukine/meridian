@@ -25,6 +25,12 @@ use std::sync::Arc;
 #[path = "fishing/impact.rs"]
 mod impact;
 
+/// `FishingHook.catchingFish` (26.4): `fluidState.is(Fluids.WATER)` allows
+/// waterlogged blocks as well as plain water below fish particles.
+fn is_fish_splash_fluid(fluid: Fluid) -> bool {
+    fluid == Fluid::Water
+}
+
 /// The table a catch rolls where no mod's fishing medium names one.
 const FISHING_TABLE: &str = "minecraft:gameplay/fishing";
 
@@ -941,14 +947,15 @@ impl Game<'_> {
             h.time_until_lured = lure_wait(&mut h.random, range, h.lure);
         }
     }
-    /// `catchingFish`'s check below a fish: the block under it is water.
+    /// `catchingFish`'s check below a fish (26.4): the fluid under it is water
+    /// (`Fluids.WATER`, including waterlogged blocks).
     fn water_block(&self, fish: [f64; 3]) -> bool {
         let state = self.world.block(
             fish[0].floor() as i32,
             (fish[1] - 1.0).floor() as i32,
             fish[2].floor() as i32,
         );
-        &*self.res.facts().get(state).name == "minecraft:water"
+        is_fish_splash_fluid(self.res.facts().get(state).fluid)
     }
     /// `ServerLevel.sendParticles` of a simple particle.
     fn send_particles(
@@ -2535,6 +2542,14 @@ mod tests {
         assert_eq!(hooks.len(), 2);
         assert!(!hooks.iter().any(|h| h.owner == 7 && h.owner_fishing));
         assert!(hooks.iter().any(|h| h.owner == 12 && h.owner_fishing));
+    }
+
+    #[test]
+    fn catching_fish_splash_fluid_matches_water_only() {
+        assert!(super::is_fish_splash_fluid(super::Fluid::Water));
+        assert!(!super::is_fish_splash_fluid(super::Fluid::None));
+        assert!(!super::is_fish_splash_fluid(super::Fluid::Lava));
+        assert!(!super::is_fish_splash_fluid(super::Fluid::Modded));
     }
 }
 
