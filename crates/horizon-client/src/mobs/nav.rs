@@ -388,6 +388,16 @@ impl Mob {
         ];
         self.create_path_to(w, p, reach)
     }
+    fn reset_stuck_check_at(&mut self, mob_pos: Vec3) {
+        self.ai.nav.last_stuck_check = self.ai.nav.tick;
+        self.ai.nav.last_stuck_pos = mob_pos;
+    }
+    fn advance_path_at(&mut self, mob_pos: Vec3) {
+        if let Some(p) = &mut self.ai.nav.path {
+            p.advance();
+            self.reset_stuck_check_at(mob_pos);
+        }
+    }
     /// `PathNavigation.moveTo(Path, speed)`: `trimPath` runs before the
     /// node count is checked, so a path the trim empties is refused.
     pub fn nav_move_to_path(&mut self, w: &MobWorld, path: Option<Path>, speed: f64) -> bool {
@@ -395,7 +405,8 @@ impl Mob {
             self.ai.nav.path = None;
             return false;
         };
-        if !path.same_as(self.ai.nav.path.as_ref()) {
+        let path_changed = !path.same_as(self.ai.nav.path.as_ref());
+        if path_changed {
             self.ai.nav.path = Some(path);
         }
         if self.ai.nav.is_done() {
@@ -406,10 +417,12 @@ impl Mob {
             return false;
         }
         self.ai.nav.speed_modifier = speed;
-        self.ai.nav.last_stuck_check = self.ai.nav.tick;
-        // getTempMobPos needs the world for ground navigation; position is close enough
-        // for the first stuck sample and is refreshed 100 ticks later.
-        self.ai.nav.last_stuck_pos = self.navigation_position();
+        if path_changed {
+            // getTempMobPos needs the world for ground navigation; position is close enough
+            // for the first stuck sample and is refreshed 100 ticks later.
+            let pos = self.navigation_position();
+            self.reset_stuck_check_at(pos);
+        }
         true
     }
     /// `PathNavigation.moveTo(Path, speed)` for a path a mod computed
@@ -643,8 +656,8 @@ impl Mob {
                         && mob.z.floor() == pos.z.floor()
                 }
             };
-            if advance && let Some(p) = &mut self.ai.nav.path {
-                p.advance();
+            if advance {
+                self.advance_path_at(mob);
             }
         }
         if let Some(path) = &self.ai.nav.path
@@ -690,11 +703,10 @@ impl Mob {
         let yd = (self.position.y - f64::from(n.y)).abs();
         let zd = (self.position.z - (f64::from(n.z) + 0.5)).abs();
         let max = f64::from(self.ai.nav.max_distance_to_waypoint);
+        let kind = n.kind;
         let close = xd < max && zd < max && yd < vertical;
-        if (close || Navigation::can_cut_corner(n.kind) && self.should_target_next_node(w, mob_pos))
-            && let Some(p) = &mut self.ai.nav.path
-        {
-            p.advance();
+        if close || Navigation::can_cut_corner(kind) && self.should_target_next_node(w, mob_pos) {
+            self.advance_path_at(mob_pos);
         }
         self.do_stuck_detection(w, mob_pos);
     }
@@ -1249,7 +1261,8 @@ mod supplied_path_tests {
             m.ai.speed = 0.3;
             let nodes: Vec<[f64; 3]> = (0..200).map(|x| [f64::from(x) + 0.5, 64.0, 0.5]).collect();
             assert!(m.nav_move_to_supplied(w, &nodes, 0.5));
-            for _ in 0..=100 {
+            // 26.4 `advancePath` resets `last_stuck_check` when tick 1 advances past node 0.
+            for _ in 0..=101 {
                 m.nav_tick(w);
             }
             assert!(m.ai.nav.stuck, "the 100-tick check found no progress");
@@ -1358,6 +1371,36 @@ mod supplied_path_tests {
             m.nav_tick(w);
             assert!(m.ai.nav.path.is_some(), "the path survives its follow tick");
             assert!(!m.ai.nav.is_done(), "the node is still to reach");
+        });
+    }
+
+    /// 26.4 `PathNavigation.moveTo` & `advancePath`: re-issuing an identical
+    /// path keeps the existing `last_stuck_check`, while changing the path or
+    /// advancing a node resets it.
+    #[test]
+    #[ignore = "daily"]
+    fn stuck_check_resets_only_on_path_change_or_node_advance() {
+        with_test_world(&[], |w, types| {
+            let mut m = Mob::new(1, cow(types), Vec3::new(0.5, 64.0, 0.5), 0.0);
+            m.on_ground = true;
+            assert!(m.nav_move_to_supplied(w, &[[5.5, 64.0, 0.5], [6.5, 64.0, 0.5]], 0.5));
+            let same = m.ai.nav.path.clone();
+            m.ai.nav.tick = 40;
+            assert!(m.nav_move_to_path(w, same, 0.5));
+            assert_eq!(m.ai.nav.last_stuck_check, 0, "same path keeps stuck timer");
+
+            let mut changed = m.ai.nav.path.clone().unwrap();
+            changed.nodes[1].x = 7;
+            changed.target = [7, 64, 0];
+            assert!(m.nav_move_to_path(w, Some(changed), 0.5));
+            assert_eq!(m.ai.nav.last_stuck_check, 40, "changed path resets stuck timer");
+
+            m.ai.nav.tick = 55;
+            let advanced_pos = Vec3::new(5.5, 64.0, 0.5);
+            m.advance_path_at(advanced_pos);
+            assert_eq!(m.ai.nav.last_stuck_check, 55, "advancePath resets stuck timer");
+            assert_eq!(m.ai.nav.last_stuck_pos, advanced_pos);
+            assert_eq!(m.ai.nav.path.as_ref().unwrap().next, 1);
         });
     }
 }
