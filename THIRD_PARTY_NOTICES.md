@@ -603,9 +603,13 @@ text or assets from that mod.
 
 ## TouchController
 
-`crates/horizon-client-render/src/touch/rotation.rs` is adapted from
-[TouchController](https://github.com/TouchController/TouchController) (its `touchcontroller`
-subproject) at commit `24a4b41bf3fe`: the player-rotation helper `calculatePlayerRotation` of
-`util/crosshair/CrosshairTargetHelper.kt`, translated from Kotlin to Rust. TouchController is
-licensed under the GNU Lesser General Public License v3.0 or later (Copyright (C) 2026
-fifth_light), as Meridian is. No art or other assets are taken from it.
+Two files are adapted from [TouchController](https://github.com/TouchController/TouchController)
+(its `touchcontroller` subproject) at commit `24a4b41bf3fe`, translated from Kotlin to Rust:
+
+- `crates/horizon-client-render/src/touch/rotation.rs`: the player-rotation helper
+  `calculatePlayerRotation` of `util/crosshair/CrosshairTargetHelper.kt`.
+- `crates/horizon-client-render/src/touch/dpad_slide.rs`: the `SwipeLocking` centre button of
+  `control/widget/dpad/DPad.kt` (`lastDpadDirection`, `dpadJumping`).
+
+TouchController is licensed under the GNU Lesser General Public License v3.0 or later (Copyright
+(C) 2026 fifth_light), as Meridian is. No art or other assets are taken from it.

@@ -303,7 +303,10 @@ fn joystick_sprint_starts_past_the_rim_and_stops_inside() {
     t.update(1, [x, y], true, false);
     t.update(1, [x, y - 0.14], false, false);
     assert!(!t.state().held(Button::LeftStick));
+    // Just past the rim (1.09 of the radius) is still walking: sprint needs a margin.
     t.update(1, [x, y - 0.18], false, false);
+    assert!(!t.state().held(Button::LeftStick));
+    t.update(1, [x, y - 0.20], false, false);
     assert!(t.state().held(Button::LeftStick));
     assert!((t.state().left[1] - 1.0).abs() < 1e-6);
     t.update(1, [x, y - 0.14], false, false);
@@ -380,8 +383,9 @@ fn a_world_touch_turns_the_camera_only_once_it_drags() {
     assert!(matches!(role(&t, 1), Role::Look { dragged: false, .. }));
     // A small wobble is not a drag.
     assert_eq!(t.update(1, [0.605, 0.4], false, false), [0.0; 2]);
+    // The move that crosses the slop turns by all the distance from where the finger landed.
     let d = t.update(1, [0.7, 0.45], false, false);
-    assert!((d[0] - 0.095).abs() < 1e-5 && (d[1] - 0.05).abs() < 1e-5);
+    assert!((d[0] - 0.1).abs() < 1e-5 && (d[1] - 0.05).abs() < 1e-5);
     assert_eq!(t.poll_state(), PadState::default());
     t.update(1, [0.7, 0.45], false, true);
     assert!(!t.owns_pointer(1));
@@ -979,4 +983,37 @@ fn hiding_top_row_button_keeps_remaining_buttons_centered_and_snug() {
         let gap_px = (pair[1][0] - (pair[0][0] + pair[0][2])) * 602.0;
         assert!((gap_px - 1.0).abs() < 1e-3, "gap_px={gap_px}");
     }
+}
+
+#[test]
+fn sliding_onto_the_dpads_centre_jumps_once_and_keeps_walking() {
+    let mut t = TouchControls::default();
+    t.settings.mode = Mode::Dpad;
+    t.settings.swap_jump_sneak = true;
+    let (up, centre, right) = ([0.13, 0.66], [0.13, 0.76], [0.20, 0.76]);
+    t.update(1, up, true, false);
+    assert!(!t.poll_state().held(Button::South));
+    t.update(1, centre, false, false);
+    let state = t.poll_state();
+    assert!(state.held(Button::South));
+    assert_eq!(state.left, [0.0, 1.0], "keeps walking the way it came");
+    assert!(!t.poll_state().held(Button::South), "one jump per entry");
+    // Out to the right arrow and back in: another jump, now walking right.
+    t.update(1, right, false, false);
+    assert_eq!(t.state().left, [1.0, 0.0]);
+    t.update(1, centre, false, false);
+    assert!(t.poll_state().held(Button::South));
+    assert_eq!(t.state().left, [1.0, 0.0]);
+    // Lifting forgets the arrow; the next finger landing on one starts afresh.
+    t.update(1, centre, false, true);
+    assert_eq!(t.state().left, [0.0; 2]);
+    t.update(2, up, true, false);
+    assert!(!t.poll_state().held(Button::South));
+    // Without the swap the centre is sneak: no jump, and the walk stops there.
+    t.clear();
+    t.settings.swap_jump_sneak = false;
+    t.update(3, up, true, false);
+    t.update(3, centre, false, false);
+    assert!(!t.poll_state().held(Button::South));
+    assert_eq!(t.state().left, [0.0; 2]);
 }

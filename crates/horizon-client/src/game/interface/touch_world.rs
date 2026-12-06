@@ -130,6 +130,8 @@ impl Game<'_> {
             .held()
             .is_some_and(|stack| touch::projectile_crosshair(&stack.item));
         self.pad.touch.hold_uses_item = self.touch_item_held_use();
+        // A break is instant in creative, so a hold waits longer there.
+        self.pad.touch.creative = self.instabuild();
     }
 
     /// Lets go of a latched sneak (the pad's toggle or the keyboard's), as Bedrock does when
