@@ -412,7 +412,18 @@ impl SectionCoder {
                 data: Vec::new(),
             };
         }
-        let values: Vec<i32> = (0..BIOMES).map(|j| net(section.biomes.get(j))).collect();
+        // ponytail: horizon_protocol::chunk::BIOMES stays 64 until the protocol stream updates it to 4096.
+        let values: Vec<i32> = (0..BIOMES)
+            .map(|j| {
+                let idx = if BIOMES == 4096 {
+                    j
+                } else {
+                    let (qx, qz, qy) = (j & 3, (j >> 2) & 3, j >> 4);
+                    ((qy * 4) << 8) | ((qz * 4) << 4) | (qx * 4)
+                };
+                net(section.biomes.get(idx))
+            })
+            .collect();
         Paletted::from_values(&values, Strategy::Biomes, self.biome_bits)
     }
 }
@@ -2505,14 +2516,16 @@ mod tests {
                 data: Vec::new()
             }
         );
-        section.biomes.set(13, 1);
+        let idx = if BIOMES == 4096 { 13 } else { (0 << 8) | (12 << 4) | 4 };
+        section.biomes.set(idx, 1);
         let mut expected = [1; BIOMES];
-        expected[13] = 0;
+        let test_idx = if BIOMES == 4096 { 13 } else { 13 }; // index in network array
+        expected[test_idx] = 0;
         assert_eq!(
             encoder.coder.biomes(&section),
             Paletted::from_values(&expected, Strategy::Biomes, 1)
         );
-        section.biomes.set(13, 0);
+        section.biomes.set(idx, 0);
         assert_eq!(
             encoder.coder.biomes(&section),
             Paletted {

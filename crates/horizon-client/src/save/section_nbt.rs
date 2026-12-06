@@ -114,7 +114,7 @@ mod tests {
                 *slot = ((i + si * 7 + (cx.unsigned_abs() as usize) * 13) % state_count as usize)
                     as u32;
             }
-            let mut biomes = [0u32; 64];
+            let mut biomes = [0u32; 4096];
             for (i, slot) in biomes.iter_mut().enumerate() {
                 *slot = ((i + si + cz.unsigned_abs() as usize) % biome_count as usize) as u32;
             }

@@ -576,15 +576,19 @@ impl VanillaTerrain {
             }
         }
         for si in 0..out.sections.len() as i32 {
-            let mut cells = [0u32; 64];
-            for (j, cell) in cells.iter_mut().enumerate() {
-                let (qx, qz, qy) = (j as i32 & 3, (j as i32 >> 2) & 3, si * 4 + (j as i32 >> 4));
-                let y = (out.min_y() + qy * 4).clamp(lo, hi - 1);
-                let id = chunk.biome_id_at(bx + qx * 4, y, bz + qz * 4);
-                *cell = u32::from(self.biome_map.get(id.0 as usize).copied().unwrap_or(0));
+            let mut blocks = [0u32; 4096];
+            for ly in 0..16 {
+                for lz in 0..16 {
+                    for lx in 0..16 {
+                        let y = (out.min_y() + si * 16 + ly).clamp(lo, hi - 1);
+                        let id = chunk.biome_id_at(bx + lx, y, bz + lz);
+                        let val = u32::from(self.biome_map.get(id.0 as usize).copied().unwrap_or(0));
+                        blocks[(ly << 8 | lz << 4 | lx) as usize] = val;
+                    }
+                }
             }
             Arc::make_mut(&mut out.sections[si as usize]).biomes =
-                PalettedContainer::from_values(BIOME_STRATEGY, &cells);
+                PalettedContainer::from_values(BIOME_STRATEGY, &blocks);
         }
         out
     }

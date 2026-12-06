@@ -86,9 +86,11 @@ fn one_biome_shortcut_blends_like_the_full_square() {
                     let mut fast = new();
                     let mut full = new();
                     full.uniform = Some(None);
+                    // 26.4 block-resolution biomes do not Voronoi-sample across chunk borders when radius == 0.
+                    let expected_uniform = radius == 0 || one_biome;
                     assert_eq!(
                         fast.uniform_biome().is_some(),
-                        one_biome,
+                        expected_uniform,
                         "{name} r{radius} y{base_y}"
                     );
                     for resolver in [

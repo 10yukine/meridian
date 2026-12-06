@@ -30,7 +30,7 @@ use crate::{
     Result,
     beehive::BeehiveExt,
     biome::Biomes,
-    chunk::{BIOME_STRATEGY, Chunk, ColumnLayout, Light, Section, block_strategy},
+    chunk::{BIOME_STRATEGY, NOISE_BIOME_STRATEGY, Chunk, ColumnLayout, Light, Section, block_strategy},
     mobs::{spawner::SpawnerExt, trial_spawner::TrialSpawnerExt},
     streaming::ChunkGenerator,
 };
@@ -624,6 +624,8 @@ fn fluid_name(kind: u32) -> Option<String> {
     use horizon_world::fluid::FluidKind;
     match FluidKind::from_tick_id(kind)? {
         FluidKind::Empty => None,
+        FluidKind::Water | FluidKind::FlowingWater => Some("minecraft:water".to_owned()),
+        FluidKind::Lava | FluidKind::FlowingLava => Some("minecraft:lava".to_owned()),
         fluid => Some(fluid.name().to_owned()),
     }
 }
@@ -1384,12 +1386,17 @@ fn encode_with_palette_cache(
     let mut root = extras
         .map(|e| Tag::Compound(e.root.clone()))
         .unwrap_or_else(|| Tag::Compound(Compound::new()));
+    if let Tag::Compound(ref mut map) = root {
+        for k in ["Status", "retrogen", "below_zero_retrogen"] {
+            map.remove(&k.into());
+        }
+    }
     for (key, value) in [
         ("DataVersion", Tag::Int(DATA_VERSION)),
         ("xPos", Tag::Int(chunk.x)),
         ("zPos", Tag::Int(chunk.z)),
         ("yPos", Tag::Int(shape.min_section())),
-        ("Status", string("minecraft:full")),
+        ("status", string("minecraft:full")),
         ("LastUpdate", Tag::Long(extras.map_or(0, |e| e.last_update))),
         ("isLightOn", Tag::Byte(i8::from(chunk.lit))),
         ("sections", Tag::List(sections)),
@@ -1467,12 +1474,15 @@ fn encode_with_palette_cache(
     }
 }
 /// Root keys `encode_with` regenerates; everything else is kept as loaded.
-const GENERATED_KEYS: [&str; 14] = [
+const GENERATED_KEYS: [&str; 18] = [
     "DataVersion",
     "xPos",
     "zPos",
     "yPos",
     "Status",
+    "status",
+    "retrogen",
+    "below_zero_retrogen",
     "LastUpdate",
     "isLightOn",
     "sections",
@@ -1488,6 +1498,18 @@ pub fn decode(root: &NamedTag, registry: &BlockRegistry, biomes: &Biomes) -> Opt
 }
 /// Only full chunks load here; partially generated ones (vanilla's world
 /// border of proto chunks) resume generation through `decode_proto`.
+fn effective_status(tag: &Tag) -> Option<ChunkStatus> {
+    let status_name = text(tag.get("status")).or_else(|| text(tag.get("Status")))?;
+    let status = ChunkStatus::parse(&status_name).ok()?;
+    if status == ChunkStatus::NoiseBiomes
+        && let Some(rg_tag) = tag.get("retrogen").or_else(|| tag.get("below_zero_retrogen"))
+        && let Ok(rg) = horizon_world::retrogen::RetroGen::from_nbt(rg_tag)
+    {
+        return Some(rg.target_status());
+    }
+    Some(status)
+}
+
 pub fn decode_with(
     root: &NamedTag,
     registry: &BlockRegistry,
@@ -1495,10 +1517,21 @@ pub fn decode_with(
     tables: Option<&SaveTables>,
     layout: ColumnLayout,
 ) -> Option<Chunk> {
-    if text(root.tag.get("Status")).is_some_and(|s| s != "minecraft:full" && s != "full") {
+    decode_with_zoom(root, registry, biomes, tables, layout, horizon_core::biome::BiomeZoom::new(0))
+}
+
+pub fn decode_with_zoom(
+    root: &NamedTag,
+    registry: &BlockRegistry,
+    biomes: &Biomes,
+    tables: Option<&SaveTables>,
+    layout: ColumnLayout,
+    zoom: horizon_core::biome::BiomeZoom,
+) -> Option<Chunk> {
+    if effective_status(&root.tag).is_some_and(|status| status != ChunkStatus::Full) {
         return None;
     }
-    decode_column(root, registry, biomes, tables, layout)
+    decode_column_with_zoom(root, registry, biomes, tables, layout, zoom)
 }
 /// A full chunk with the light saved with it (`isLightOn`), as far terrain
 /// reads another client's cache of a server; `None` without its light.
@@ -1521,6 +1554,17 @@ fn decode_column(
     biomes: &Biomes,
     tables: Option<&SaveTables>,
     layout: ColumnLayout,
+) -> Option<Chunk> {
+    decode_column_with_zoom(root, registry, biomes, tables, layout, horizon_core::biome::BiomeZoom::new(0))
+}
+
+fn decode_column_with_zoom(
+    root: &NamedTag,
+    registry: &BlockRegistry,
+    biomes: &Biomes,
+    tables: Option<&SaveTables>,
+    layout: ColumnLayout,
+    zoom: horizon_core::biome::BiomeZoom,
 ) -> Option<Chunk> {
     let tag = &root.tag;
     let Tag::Int(x) = tag.get("xPos")? else {
@@ -1547,6 +1591,8 @@ fn decode_column(
     let Some(Tag::List(sections)) = tag.get("sections") else {
         return Some(chunk);
     };
+    let mut noise_sections: Vec<Option<PalettedContainer>> = vec![None; layout.sections()];
+    let mut noise_mask = vec![false; layout.sections()];
     for section in sections {
         let Some(y) = number(section.get("Y")) else {
             continue;
@@ -1574,7 +1620,38 @@ fn decode_column(
                 target.blocks = blocks;
             }
         }
-        if let Some(b) = section.get("biomes")
+        if let Some(b) = section.get("biomes") {
+            if let Some(Tag::List(palette)) = b.get("palette") {
+                let ids: Vec<u16> = palette
+                    .iter()
+                    .map(|p| match p {
+                        Tag::String(s) => biomes.saved_id(&s.to_string_lossy()),
+                        _ => 0,
+                    })
+                    .collect();
+                let data = match b.get("data") {
+                    Some(Tag::LongArray(data)) => {
+                        Some(data.iter().map(|&w| w as u64).collect::<Vec<_>>())
+                    }
+                    _ => None,
+                };
+                let palette: Vec<u32> = ids.iter().map(|&id| u32::from(id)).collect();
+                let target = Arc::make_mut(&mut chunk.sections[si]);
+                if let Ok(container) =
+                    PalettedContainer::from_packed(BIOME_STRATEGY, palette.clone(), data.as_deref())
+                {
+                    target.biomes = container;
+                } else if let Some(d) = data.as_deref()
+                    && let Ok(container) =
+                        PalettedContainer::from_packed(NOISE_BIOME_STRATEGY, palette.clone(), Some(d))
+                {
+                    noise_sections[si] = Some(container);
+                    noise_mask[si] = true;
+                } else if let Some(&first) = palette.first() {
+                    target.biomes = PalettedContainer::new(BIOME_STRATEGY, first);
+                }
+            }
+        } else if let Some(b) = section.get("noise_biomes")
             && let Some(Tag::List(palette)) = b.get("palette")
         {
             let ids: Vec<u16> = palette
@@ -1591,13 +1668,40 @@ fn decode_column(
                 _ => None,
             };
             let palette: Vec<u32> = ids.iter().map(|&id| u32::from(id)).collect();
-            let target = Arc::make_mut(&mut chunk.sections[si]);
             if let Ok(container) =
-                PalettedContainer::from_packed(BIOME_STRATEGY, palette.clone(), data.as_deref())
+                PalettedContainer::from_packed(NOISE_BIOME_STRATEGY, palette.clone(), data.as_deref())
             {
-                target.biomes = container;
+                noise_sections[si] = Some(container);
+                noise_mask[si] = true;
             } else if let Some(&first) = palette.first() {
-                target.biomes = PalettedContainer::new(BIOME_STRATEGY, first);
+                noise_sections[si] = Some(PalettedContainer::new(NOISE_BIOME_STRATEGY, first));
+                noise_mask[si] = true;
+            }
+        }
+    }
+    if noise_sections.iter().any(Option::is_some) {
+        let noise_vec: Vec<PalettedContainer> = noise_sections
+            .into_iter()
+            .enumerate()
+            .map(|(i, opt)| {
+                opt.unwrap_or_else(|| {
+                    chunk.sections.get(i).map_or_else(
+                        || PalettedContainer::new(NOISE_BIOME_STRATEGY, 0),
+                        |s| {
+                            if s.biomes.strategy().kind == horizon_core::paletted::Kind::NoiseBiomes {
+                                s.biomes.clone()
+                            } else {
+                                PalettedContainer::new(NOISE_BIOME_STRATEGY, 0)
+                            }
+                        },
+                    )
+                })
+            })
+            .collect();
+        let upscaled = Chunk::upscale_noise_biomes_column(&noise_vec, *x, *z, layout.min_y(), zoom);
+        for (si, up) in upscaled.into_iter().enumerate() {
+            if si < chunk.sections.len() && noise_mask.get(si).copied() == Some(true) {
+                Arc::make_mut(&mut chunk.sections[si]).biomes = up;
             }
         }
     }
@@ -1700,8 +1804,13 @@ pub fn encode_proto(
             ));
         }
     }
+    if let Tag::Compound(ref mut map) = root.tag {
+        for k in ["Status", "retrogen", "below_zero_retrogen"] {
+            map.remove(&k.into());
+        }
+    }
     for (key, value) in [
-        ("Status", string(status.name())),
+        ("status", string(status.name())),
         ("isLightOn", Tag::Byte(0)),
         ("block_entities", Tag::List(proto.block_entities.clone())),
         ("entities", Tag::List(proto.entities.clone())),
@@ -1724,11 +1833,22 @@ pub fn decode_proto(
     tables: Option<&SaveTables>,
     layout: ColumnLayout,
 ) -> Option<SavedProto> {
-    let status = ChunkStatus::parse(&text(root.tag.get("Status"))?).ok()?;
+    decode_proto_with_zoom(root, registry, biomes, tables, layout, horizon_core::biome::BiomeZoom::new(0))
+}
+
+fn decode_proto_with_zoom(
+    root: &NamedTag,
+    registry: &BlockRegistry,
+    biomes: &Biomes,
+    tables: Option<&SaveTables>,
+    layout: ColumnLayout,
+    zoom: horizon_core::biome::BiomeZoom,
+) -> Option<SavedProto> {
+    let status = effective_status(&root.tag)?;
     if !(ChunkStatus::Terrain..ChunkStatus::Full).contains(&status) {
         return None;
     }
-    let mut column = decode_column(root, registry, biomes, tables, layout)?;
+    let mut column = decode_column_with_zoom(root, registry, biomes, tables, layout, zoom)?;
     column.block_entities.clear();
     let base = number(root.tag.get("yPos")).map_or(column.min_y(), |y| y as i32 * 16);
     if let Some(Tag::List(sections)) = root.tag.get("PostProcessing") {
@@ -2267,6 +2387,7 @@ pub struct SaveDir {
     outstanding: Arc<Outstanding>,
     /// Set by `Persistent` before the first load.
     pub tables: OnceLock<Arc<SaveTables>>,
+    biome_zoom: OnceLock<horizon_core::biome::BiomeZoom>,
     professions: std::sync::RwLock<Option<Arc<crate::mobs::villager::ResolvedProfessions>>>,
     trusted_fluid_load: bool,
     /// The dimension's skylight and height, from its folder name.
@@ -2364,6 +2485,18 @@ struct LodDecoded {
 const LOD_DECODED: usize = 1024;
 const LOD_DECODED_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 impl SaveDir {
+    fn biome_zoom(&self) -> horizon_core::biome::BiomeZoom {
+        *self.biome_zoom.get_or_init(|| {
+            let seed = self.root
+                .ancestors()
+                .take(4)
+                .find_map(world_gen_settings)
+                .as_ref()
+                .and_then(|s| number(s.get("seed")))
+                .unwrap_or(0);
+            horizon_core::biome::BiomeZoom::new(horizon_core::biome::obfuscate_seed(seed))
+        })
+    }
     /// This dimension's server-owned mod attachments: `data/horizon/attachments.dat`, Horizon's
     /// own namespace. A file that doesn't read is moved aside to `attachments.dat.corrupt`, with
     /// a warning, and the level opens without them (as vanilla's `SavedDataStorage` starts a
@@ -2435,6 +2568,7 @@ impl SaveDir {
             far_regions: Default::default(),
             lod_decoded: Default::default(),
             datafix_context: OnceLock::new(),
+            biome_zoom: OnceLock::new(),
             blending_lookup: OnceLock::new(),
             section_palettes: section_nbt::new_budget(),
         }
@@ -2759,8 +2893,14 @@ impl SaveDir {
             return Ok(None);
         };
         let tables = self.tables.get().map(|t| &**t);
-        let Some(mut chunk) = decode_with(&root, registry, biomes, tables, self.shape.column())
-        else {
+        let Some(mut chunk) = decode_with_zoom(
+            &root,
+            registry,
+            biomes,
+            tables,
+            self.shape.column(),
+            self.biome_zoom(),
+        ) else {
             return Ok(None);
         };
         load_light(&root.tag, &mut chunk, self.shape.sky_light);
@@ -2778,7 +2918,14 @@ impl SaveDir {
     ) -> Option<Chunk> {
         let root = self.far_record(x, z)?;
         let tables = self.tables.get().map(|t| &**t);
-        let mut chunk = decode_with(&root, registry, biomes, tables, self.shape.column())?;
+        let mut chunk = decode_with_zoom(
+            &root,
+            registry,
+            biomes,
+            tables,
+            self.shape.column(),
+            self.biome_zoom(),
+        )?;
         load_light(&root.tag, &mut chunk, self.shape.sky_light);
         // Without its saved light (`isLightOn`) it would need the light engine: not one for the far ring.
         chunk.light_loaded.then_some(chunk)
@@ -2797,7 +2944,14 @@ impl SaveDir {
     ) -> Option<SavedProto> {
         let root = self.read_record("region", x, z)?;
         let tables = self.tables.get().map(|t| &**t);
-        decode_proto(&root, registry, biomes, tables, self.shape.column())
+        decode_proto_with_zoom(
+            &root,
+            registry,
+            biomes,
+            tables,
+            self.shape.column(),
+            self.biome_zoom(),
+        )
     }
     /// Queue proto chunks for the writer thread; loads see them meanwhile.
     pub fn save_protos(
@@ -4795,11 +4949,15 @@ fn decode_lod_surfaces(
             if !palette.iter().flatten().any(|&(_, _, kept)| kept) {
                 continue;
             }
-            // Each 4x4x4 cell's biome; 0 where the section's biomes do not say.
+            // Each block's or cell's biome; 0 where the section's biomes do not say.
+            let mut block_biomes = [0u16; 4096];
+            let mut have_block_biomes = false;
             let mut cell_biomes = [0u16; 64];
-            if let Some(container) = section.get("biomes")
+            let mut have_cell_biomes = false;
+            let biome_tag = section.get("biomes").or_else(|| section.get("noise_biomes"));
+            let is_noise = section.get("biomes").is_none() && section.get("noise_biomes").is_some();
+            if let Some(container) = biome_tag
                 && let Some(Tag::List(names)) = container.get("palette")
-                && lod_palette_indices(container, &mut cell_biomes, 1).is_some()
             {
                 let ids: Vec<u16> = names
                     .iter()
@@ -4808,8 +4966,37 @@ fn decode_lod_surfaces(
                         _ => 0,
                     })
                     .collect();
-                for biome in &mut cell_biomes {
-                    *biome = ids.get(usize::from(*biome)).copied().unwrap_or(0);
+                if !is_noise && lod_palette_indices(container, &mut block_biomes, 1).is_some() {
+                    for biome in &mut block_biomes {
+                        *biome = ids.get(usize::from(*biome)).copied().unwrap_or(0);
+                    }
+                    have_block_biomes = true;
+                } else if lod_palette_indices(container, &mut cell_biomes, 1).is_some() {
+                    for biome in &mut cell_biomes {
+                        *biome = ids.get(usize::from(*biome)).copied().unwrap_or(0);
+                    }
+                    if is_noise {
+                        // Upscale 64 cell biomes to 4096 block biomes for noise_biomes
+                        let mut expanded = [0u16; 4096];
+                        for j in 0..64 {
+                            let (qx, qz, qy) = (j & 3, (j >> 2) & 3, j >> 4);
+                            let val = cell_biomes[j];
+                            for dy in 0..4 {
+                                for dz in 0..4 {
+                                    for dx in 0..4 {
+                                        let by = (qy * 4) + dy;
+                                        let bz = (qz * 4) + dz;
+                                        let bx = (qx * 4) + dx;
+                                        expanded[(by << 8 | bz << 4 | bx) as usize] = val;
+                                    }
+                                }
+                            }
+                        }
+                        block_biomes = expanded;
+                        have_block_biomes = true;
+                    } else {
+                        have_cell_biomes = true;
+                    }
                 }
             }
             for z in 0..16 {
@@ -4822,7 +5009,13 @@ fn decode_lod_surfaces(
                         else {
                             continue;
                         };
-                        let biome = cell_biomes[(y / 4) * 16 + (z / 4) * 4 + x / 4];
+                        let biome = if have_block_biomes {
+                            block_biomes[(y << 8 | z << 4 | x) as usize]
+                        } else if have_cell_biomes {
+                            cell_biomes[(y / 4) * 16 + (z / 4) * 4 + x / 4]
+                        } else {
+                            0
+                        };
                         let height = section_y * 16 + y as i32 + 1;
                         if column.surface.is_none() {
                             if fluid {
@@ -4870,6 +5063,18 @@ fn decode_lod_surfaces(
 }
 
 impl SaveDir {
+    fn biome_zoom(&self) -> horizon_core::biome::BiomeZoom {
+        *self.biome_zoom.get_or_init(|| {
+            let seed = self.root
+                .ancestors()
+                .take(4)
+                .find_map(world_gen_settings)
+                .as_ref()
+                .and_then(|s| number(s.get("seed")))
+                .unwrap_or(0);
+            horizon_core::biome::BiomeZoom::new(horizon_core::biome::obfuscate_seed(seed))
+        })
+    }
     /// `lod_surfaces`, decoded once for all far sampling threads: each saved
     /// chunk lies under far tiles of several levels, sampled on any thread.
     fn lod_surfaces_shared(
@@ -4905,9 +5110,8 @@ impl SaveDir {
         biomes: &Biomes,
     ) -> Option<LodSurfaces> {
         let root = self.far_record(x, z)?;
-        // Proto saves may still be missing decoration from their neighbors.
-        if text(root.tag.get("Status"))
-            .is_some_and(|status| status != "minecraft:full" && status != "full")
+        if effective_status(&root.tag)
+            .is_some_and(|status| status != ChunkStatus::Full)
         {
             return None;
         }
@@ -5085,7 +5289,7 @@ impl<G: ChunkGenerator> ChunkGenerator for Persistent<G> {
 /// with `blending_data`.
 fn record_is_old(root: &NamedTag) -> bool {
     let before_blending = match root.tag.get("DataVersion") {
-        Some(Tag::Int(version)) => *version < 4997,
+        Some(Tag::Int(version)) => *version < horizon_world::datafix::BLENDING_VERSION,
         _ => true,
     };
     before_blending || root.tag.get("blending_data").is_some()
@@ -9588,7 +9792,7 @@ mod tests {
                 ("xPos", Tag::Int(0)),
                 ("zPos", Tag::Int(0)),
                 ("yPos", Tag::Int(-4)),
-                ("Status", string("minecraft:full")),
+                ("status", string("minecraft:full")),
                 ("sections", Tag::List(vec![section])),
             ]),
         );
@@ -9676,7 +9880,7 @@ mod tests {
                 ("xPos", Tag::Int(0)),
                 ("zPos", Tag::Int(0)),
                 ("yPos", Tag::Int(0)),
-                ("Status", string("minecraft:full")),
+                ("status", string("minecraft:full")),
                 ("sections", Tag::List(Vec::new())),
             ]),
         );
@@ -9692,7 +9896,7 @@ mod tests {
                 ("xPos", Tag::Int(1)),
                 ("zPos", Tag::Int(0)),
                 ("yPos", Tag::Int(0)),
-                ("Status", string("minecraft:full")),
+                ("status", string("minecraft:full")),
                 ("sections", Tag::List(Vec::new())),
             ]),
         }));
@@ -9763,7 +9967,7 @@ mod tests {
                     Tag::compound([
                         ("xPos", Tag::Int(0)),
                         ("zPos", Tag::Int(0)),
-                        ("Status", string("full")),
+                        ("status", string("full")),
                         ("Biomes", Tag::IntArray(vec![1; 1024])),
                         ("Sections", Tag::List(vec![section])),
                     ]),
@@ -9833,7 +10037,7 @@ mod tests {
                     Tag::compound([
                         ("xPos", Tag::Int(0)),
                         ("zPos", Tag::Int(0)),
-                        ("Status", string("full")),
+                        ("status", string("full")),
                         ("Biomes", Tag::IntArray(vec![1; 1024])),
                         ("Sections", Tag::List(vec![section])),
                         ("Entities", Tag::List(vec![minecart])),
@@ -9901,7 +10105,7 @@ mod tests {
             name: "".into(),
             tag: Tag::compound([
                 ("isLightOn", Tag::Byte(1)),
-                ("Status", name("full")),
+                ("status", name("full")),
                 ("zPos", Tag::Int(5)),
                 ("block_entities", Tag::List(Vec::new())),
                 ("yPos", Tag::Int(-4)),
@@ -10592,7 +10796,93 @@ mod calculated_blending_save_tests {
         drop(owner);
         let _ = fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn upgraded_26_3_retrogen_chunk_loads_with_upscaled_biomes() {
+        let mut tag = Tag::compound([
+            ("DataVersion", Tag::Int(5023)),
+            ("xPos", Tag::Int(0)),
+            ("zPos", Tag::Int(0)),
+            ("yPos", Tag::Int(-4)),
+            ("Status", string("minecraft:full")),
+            ("isLightOn", Tag::Byte(1)),
+            (
+                "sections",
+                Tag::List(vec![Tag::compound([
+                    ("Y", Tag::Byte(0)),
+                    (
+                        "biomes",
+                        Tag::compound([(
+                            "palette",
+                            Tag::List(vec![string("minecraft:plains")]),
+                        )]),
+                    ),
+                ])]),
+            ),
+        ]);
+        horizon_world::datafix::update_chunk(&mut tag, "minecraft:overworld", None);
+        assert_eq!(text(tag.get("status")).as_deref(), Some("minecraft:noise_biomes"));
+        assert!(tag.get("retrogen").is_some());
+
+        let Some((assets, biomes)) = crate::assets::resources() else {
+            return;
+        };
+        let chunk = decode_with(
+            &NamedTag { name: "".into(), tag },
+            assets.registry,
+            biomes,
+            None,
+            ColumnLayout::VANILLA,
+        )
+        .expect("chunk decode");
+        assert!(!chunk.lit);
+        assert_eq!(
+            chunk.sections[0].biomes.strategy().kind,
+            horizon_core::paletted::Kind::Biomes
+        );
+    }
+
+    #[test]
+    fn encode_with_writes_lowercase_status_strips_retrogen_and_canonicalizes_fluids() {
+        assert_eq!(
+            fluid_name(horizon_world::fluid::FluidKind::FlowingWater.tick_id()),
+            Some("minecraft:water".to_owned())
+        );
+        assert_eq!(
+            fluid_name(horizon_world::fluid::FluidKind::FlowingLava.tick_id()),
+            Some("minecraft:lava".to_owned())
+        );
+
+        let Some((assets, biomes)) = crate::assets::resources() else {
+            return;
+        };
+        let mut chunk = Chunk::empty(0, 0);
+        let mut extras = ChunkExtras::default();
+        extras.root.insert(
+            "Status".into(),
+            Tag::String("minecraft:full".into()),
+        );
+        extras.root.insert(
+            "retrogen".into(),
+            Tag::compound([("target_status", string("minecraft:full"))]),
+        );
+        chunk.extras = Some(Arc::new(extras));
+        let encoded = encode_with(&chunk, assets.registry, biomes, None, LevelShape::OVERWORLD);
+        assert_eq!(text(encoded.tag.get("status")).as_deref(), Some("minecraft:full"));
+        assert!(encoded.tag.get("Status").is_none());
+        assert!(encoded.tag.get("retrogen").is_none());
+        assert!(encoded.tag.get("below_zero_retrogen").is_none());
+    }
+
+    #[test]
+    fn record_is_old_uses_blending_version_5122() {
+        let tag5121 = NamedTag { name: "".into(), tag: Tag::compound([("DataVersion", Tag::Int(5121))]) };
+        assert!(record_is_old(&tag5121));
+
+        let tag5122 = NamedTag { name: "".into(), tag: Tag::compound([("DataVersion", Tag::Int(5122))]) };
+        assert!(!record_is_old(&tag5122));
+    }
 }
 
 #[cfg(test)]
+
 mod biome_tests;

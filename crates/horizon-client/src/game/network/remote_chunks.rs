@@ -73,7 +73,23 @@ fn biome_container_from_cells(cells: &[u32; 64]) -> PalettedContainer {
     if cells.iter().all(|&c| c == first) {
         PalettedContainer::new(BIOME_STRATEGY, first)
     } else {
-        PalettedContainer::from_values(BIOME_STRATEGY, cells)
+        // ponytail: 26.4 wire 4096 biomes belong to protocol stream.
+        let mut blocks = [0u32; 4096];
+        for j in 0..64 {
+            let (qx, qz, qy) = (j & 3, (j >> 2) & 3, j >> 4);
+            let val = cells[j];
+            for dy in 0..4 {
+                for dz in 0..4 {
+                    for dx in 0..4 {
+                        let by = (qy * 4) + dy;
+                        let bz = (qz * 4) + dz;
+                        let bx = (qx * 4) + dx;
+                        blocks[(by << 8 | bz << 4 | bx) as usize] = val;
+                    }
+                }
+            }
+        }
+        PalettedContainer::from_values(BIOME_STRATEGY, &blocks)
     }
 }
 
@@ -81,9 +97,10 @@ fn repeat_biome_layer(source: &PalettedContainer, layer: usize) -> PalettedConta
     if source.bits() == 0 {
         return PalettedContainer::new(BIOME_STRATEGY, source.get(0));
     }
-    let base = layer * 16;
-    let cells: [u32; 64] = std::array::from_fn(|j| source.get(base + (j & 15)));
-    biome_container_from_cells(&cells)
+    let ly = if layer == 0 { 0 } else { 15 };
+    let base = ly << 8;
+    let blocks: [u32; 4096] = std::array::from_fn(|i| source.get(base | (i & 255)));
+    PalettedContainer::from_values(BIOME_STRATEGY, &blocks)
 }
 
 fn unpack_wire_biomes(words: &[u64], bits: u8, out: &mut [u32; 64]) {
@@ -316,29 +333,9 @@ impl ChunkFormat {
                 *slot = self.map_biome(r.varint().map_err(|e| e.to_string())?);
             }
             let raw_words = r.bytes(word_count * 8).map_err(|e| e.to_string())?;
-            let mut words = [0u64; 4];
-            let (raw_chunks, _) = raw_words.as_chunks::<8>();
-            for (dst, chunk) in words[..word_count].iter_mut().zip(raw_chunks) {
-                *dst = u64::from_be_bytes(*chunk);
-            }
-            if n >= 2
-                && all_distinct(&mapped[..n])
-                && let Ok(c) = PalettedContainer::from_wire(
-                    BIOME_STRATEGY,
-                    bits,
-                    mapped[..n].to_vec(),
-                    words[..word_count].to_vec(),
-                )
-            {
-                return Ok(Some(if let Some(v) = c.uniform() {
-                    PalettedContainer::new(BIOME_STRATEGY, v)
-                } else {
-                    c
-                }));
-            }
             let default_biome = self.map_biome(0);
             let mut cells = [0u32; 64];
-            unpack_wire_biomes(&words[..word_count], bits, &mut cells);
+            unpack_wire_biomes_be(raw_words, bits, &mut cells);
             if n == 0 {
                 for c in &mut cells {
                     *c = self.map_biome(*c as i32);
@@ -628,10 +625,7 @@ impl ChunkFormat {
                 let (edge, layer) = if i < 0 { (0, 0) } else { (last, 3) };
                 std::array::from_fn(|j| biome_cells[edge][layer * 16 + j % 16])
             };
-            let mut container = PalettedContainer::from_values(BIOME_STRATEGY, &cells);
-            if let Some(v) = container.uniform() {
-                container = PalettedContainer::new(BIOME_STRATEGY, v);
-            }
+            let container = biome_container_from_cells(&cells);
             Arc::make_mut(&mut chunk.sections[si as usize]).biomes = container;
         }
     }

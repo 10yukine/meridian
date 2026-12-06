@@ -1326,6 +1326,62 @@ impl Chunk {
             }
         }
     }
+
+    pub fn upscale_noise_biomes_column(
+        sections: &[PalettedContainer],
+        cx: i32,
+        cz: i32,
+        min_y: i32,
+        zoom: horizon_core::biome::BiomeZoom,
+    ) -> Vec<PalettedContainer> {
+        if sections.is_empty() {
+            return Vec::new();
+        }
+        if let Some(first) = sections[0].uniform()
+            && sections.iter().all(|s| s.uniform() == Some(first))
+        {
+            return vec![PalettedContainer::new(BIOME_STRATEGY, first); sections.len()];
+        }
+        let mut result = Vec::with_capacity(sections.len());
+        for (si, _) in sections.iter().enumerate() {
+            let lo = si.saturating_sub(1);
+            let hi = (si + 1).min(sections.len() - 1);
+            let mut all_same = true;
+            let first_val = sections[lo].uniform();
+            if let Some(val) = first_val {
+                for s in &sections[lo..=hi] {
+                    if s.uniform() != Some(val) {
+                        all_same = false;
+                        break;
+                    }
+                }
+            } else {
+                all_same = false;
+            }
+            if all_same && let Some(val) = first_val {
+                result.push(PalettedContainer::new(BIOME_STRATEGY, val));
+            } else {
+                let mut blocks = [0u32; 4096];
+                for ly in 0..16 {
+                    for lz in 0..16 {
+                        for lx in 0..16 {
+                            let wx = cx * 16 + lx;
+                            let wy = min_y + si as i32 * 16 + ly;
+                            let wz = cz * 16 + lz;
+                            let q = zoom.quart_at_block(horizon_core::position::BlockPos::new(wx, wy, wz));
+                            let qx = (q[0] - cx * 4).clamp(0, 3);
+                            let qz = (q[2] - cz * 4).clamp(0, 3);
+                            let qy = (q[1] - (min_y >> 2)).clamp(0, sections.len() as i32 * 4 - 1);
+                            let val = sections[(qy >> 2) as usize].get(((qy & 3) as usize << 4 | (qz as usize) << 2 | (qx as usize)) as usize); // ponytail: qx/qz clamp to 0..=3 when upscaling a single column without neighboring chunks loaded.
+                            blocks[(ly << 8 | lz << 4 | lx) as usize] = val;
+                        }
+                    }
+                }
+                result.push(PalettedContainer::from_values(BIOME_STRATEGY, &blocks));
+            }
+        }
+        result
+    }
 }
 
 /// A proto chunk saved before it became final. Decoration writes into a
@@ -1856,5 +1912,22 @@ mod tests {
             &fresh_chunk_a.sections[0],
             &fresh_chunk_b.sections[0]
         ));
+    }
+
+    #[test]
+    fn test_upscale_noise_biomes_column() {
+        let strategy = Strategy::noise_biomes(7);
+        let container = PalettedContainer::new(strategy, 42);
+        let upscaled = Chunk::upscale_noise_biomes_column(&[container], 0, 0, 0, horizon_core::biome::BiomeZoom::new(0));
+        assert_eq!(upscaled.len(), 1);
+        assert_eq!(upscaled[0].uniform(), Some(42));
+
+        // Non-uniform test
+        let mut mixed_values = [1u32; 64];
+        mixed_values[0] = 7;
+        let mixed = PalettedContainer::from_values(strategy, &mixed_values);
+        let upscaled_mixed = Chunk::upscale_noise_biomes_column(&[mixed], 0, 0, 0, horizon_core::biome::BiomeZoom::new(0));
+        assert_eq!(upscaled_mixed.len(), 1);
+        assert!(upscaled_mixed[0].uniform().is_none());
     }
 }

@@ -2080,32 +2080,25 @@ impl<'a> Tints<'a> {
     /// `(x, y, z)` of the section at `origin`. Takes the fields it reads, so `get` can call it
     /// while it holds a layer.
     fn biome_id(
-        zoom: &BiomeZoom,
+        _zoom: &BiomeZoom,
         region: &[[Option<&Chunk>; 3]; 3],
         plains: u16,
         [cx, cz, base_y]: [i32; 3],
         [x, y, z]: [i32; 3],
     ) -> u16 {
-        let q = zoom.quart_at_block(BlockPos::new(cx * 16 + x, base_y + y, cz * 16 + z));
-        Self::quart_biome(region, plains, [cx, cz], q)
-    }
-    /// The biome of quart cell `q` in the loaded chunks around chunk `(cx, cz)`, plains where
-    /// there is none.
-    fn quart_biome(
-        region: &[[Option<&Chunk>; 3]; 3],
-        plains: u16,
-        [cx, cz]: [i32; 2],
-        q: [i32; 3],
-    ) -> u16 {
-        let (rx, rz) = ((q[0] >> 2) - cx + 1, (q[2] >> 2) - cz + 1);
+        let (wx, wy, wz) = (cx * 16 + x, base_y + y, cz * 16 + z);
+        let (rx, rz) = (wx.div_euclid(16) - cx + 1, wz.div_euclid(16) - cz + 1);
         if (0..3).contains(&rx) && (0..3).contains(&rz) {
             region[rz as usize][rx as usize].map_or(plains, |c| {
-                c.biome((q[0] & 3) * 4, q[1] * 4, (q[2] & 3) * 4)
+                c.biome(wx & 15, wy, wz & 15)
             })
         } else {
             plains
         }
     }
+    /// The biome of quart cell `q` in the loaded chunks around chunk `(cx, cz)`, plains where
+    /// there is none.
+    
     /// The biome every block of the section's blend squares zooms to, when they
     /// all do: `quart_at_block` picks one of the eight quart cells at its base
     /// cell plus 0 or 1 on each axis, so if every such cell the section reaches
@@ -2115,24 +2108,42 @@ impl<'a> Tints<'a> {
             return uniform;
         }
         let (r, [cx, cz, base_y]) = (self.radius, self.origin);
-        // The base cells of blocks lo..=hi, and the cell past the last.
-        let span = |lo: i32, hi: i32| (lo.wrapping_sub(2) >> 2)..=(hi.wrapping_sub(2) >> 2) + 1;
-        let (xs, ys, zs) = (
-            span(cx * 16 - r, cx * 16 + 15 + r),
-            span(base_y, base_y + 15),
-            span(cz * 16 - r, cz * 16 + 15 + r),
-        );
-        let first = Self::quart_biome(
-            self.region,
-            self.plains,
-            [cx, cz],
-            [*xs.start(), *ys.start(), *zs.start()],
-        );
-        let uniform = ys
-            .flat_map(|y| zs.clone().map(move |z| (y, z)))
-            .flat_map(|(y, z)| xs.clone().map(move |x| [x, y, z]))
-            .all(|q| Self::quart_biome(self.region, self.plains, [cx, cz], q) == first)
-            .then_some(first);
+        let (x_min, x_max) = (cx * 16 - r, cx * 16 + 15 + r);
+        let (z_min, z_max) = (cz * 16 - r, cz * 16 + 15 + r);
+        let (y_min, y_max) = (base_y, base_y + 15);
+
+        let mut first_biome: Option<u16> = None;
+        let mut all_same = true;
+
+        for wz in z_min..=z_max {
+            for wy in y_min..=y_max {
+                for wx in x_min..=x_max {
+                    let (rx, rz) = (wx.div_euclid(16) - cx + 1, wz.div_euclid(16) - cz + 1);
+                    let biome = if (0..3).contains(&rx) && (0..3).contains(&rz) {
+                        region[rz as usize][rx as usize].map_or(self.plains, |c| {
+                            c.biome(wx & 15, wy, wz & 15)
+                        })
+                    } else {
+                        self.plains
+                    };
+                    match first_biome {
+                        None => first_biome = Some(biome),
+                        Some(b) if b != biome => {
+                            all_same = false;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                if !all_same {
+                    break;
+                }
+            }
+            if !all_same {
+                break;
+            }
+        }
+        let uniform = all_same.then(|| first_biome.unwrap_or(self.plains));
         self.uniform = Some(uniform);
         uniform
     }
@@ -2200,10 +2211,7 @@ impl<'a> Tints<'a> {
             return cached;
         }
         let [cx, cz, base_y] = self.origin;
-        let (bx, by, bz) = (cx * 16, base_y + y, cz * 16);
-        let first_x = (bx - r).wrapping_sub(2) >> 2;
-        let first_z = (bz - r).wrapping_sub(2) >> 2;
-        let span = dim / 4 + 2;
+        let (bx, _, bz) = (cx * 16, base_y + y, cz * 16);
         let (mut red, mut green, mut blue) = (0u32, 0u32, 0u32);
         if cells.is_empty() {
             cells.resize(dim * dim, UNSET);
@@ -2223,24 +2231,13 @@ impl<'a> Tints<'a> {
                 let wx = bx + x + dx;
                 let mut biome = layer.zoomed[cell];
                 if biome == NO_BIOME {
-                    // BiomeManager.getBiome over the loaded chunks (plains
-                    // where there is none): `quart_at_block`, its cell's
-                    // corner jitter mixed once per layer.
-                    let block = BlockPos::new(wx, by, wz);
-                    let base = [block.x, block.y, block.z].map(|v| v.wrapping_sub(2) >> 2);
-                    let at = (base[2] - first_z) as usize * span + (base[0] - first_x) as usize;
-                    if layer.jitter.is_empty() {
-                        layer.jitter.resize(span * span, None);
-                    }
-                    let jitter =
-                        layer.jitter[at].get_or_insert_with(|| self.zoom.corner_jitter(base));
-                    let corner = BiomeZoom::select_corner(block, jitter);
-                    let q = [
-                        base[0].wrapping_add((corner >> 2 & 1) as i32),
-                        base[1].wrapping_add((corner >> 1 & 1) as i32),
-                        base[2].wrapping_add((corner & 1) as i32),
-                    ];
-                    biome = Self::quart_biome(self.region, self.plains, [cx, cz], q);
+                    biome = Self::biome_id(
+                        &self.zoom,
+                        self.region,
+                        self.plains,
+                        [cx, cz, base_y],
+                        [x + dx, y, z + dz],
+                    );
                     layer.zoomed[cell] = biome;
                 }
                 let c = match resolver {
