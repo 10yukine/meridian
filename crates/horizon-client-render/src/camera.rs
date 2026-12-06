@@ -596,6 +596,15 @@ impl NearPlane {
             corner(-1.0, -1.0),
         ]
     }
+    /// `Camera.NearPlane.getTopLeft()`: `forward + up + left`.
+    pub fn top_left(&self) -> [f64; 3] {
+        std::array::from_fn(|i| self.forward[i] + self.up[i] + self.left[i])
+    }
+    /// `Camera.NearPlane.getTopLeft().length()`.
+    pub fn top_left_length(&self) -> f64 {
+        let tl = self.top_left();
+        (tl[0] * tl[0] + tl[1] * tl[1] + tl[2] * tl[2]).sqrt()
+    }
 }
 
 /// `Camera`: the eye-height and field-of-view easing and the view placement.
@@ -706,6 +715,26 @@ impl Camera {
         partial: f32,
         camera_type: CameraType,
         adjust_distance: impl FnOnce(f32) -> f32,
+        clip: impl FnMut([f64; 3], [f64; 3]) -> Option<[f64; 3]>,
+    ) {
+        self.align_with_entity_distance_with_fov(
+            entity,
+            partial,
+            camera_type,
+            None,
+            adjust_distance,
+            clip,
+        );
+    }
+    /// Variant of `align_with_entity_distance` carrying `(collision_fov, width, height)`
+    /// for 26.4 `Camera.getMaxZoom` near-plane corner jitter (`max(0.1, nearPlane(collisionFov).topLeft.length())`).
+    pub fn align_with_entity_distance_with_fov(
+        &mut self,
+        entity: &CameraEntity,
+        partial: f32,
+        camera_type: CameraType,
+        collision_viewport: Option<(f32, f32, f32)>,
+        adjust_distance: impl FnOnce(f32) -> f32,
         mut clip: impl FnMut([f64; 3], [f64; 3]) -> Option<[f64; 3]>,
     ) {
         self.set_rotation(entity.view_y_rot(partial), entity.view_x_rot(partial));
@@ -740,7 +769,9 @@ impl Camera {
             } else {
                 vanilla
             };
-            let zoom = self.max_zoom(distance, &mut clip);
+            let jitter = collision_viewport
+                .map_or(0.1, |(fov, w, h)| self.collision_jitter_scale(fov, w, h));
+            let zoom = self.max_zoom_with_jitter(distance, jitter, &mut clip);
             self.move_by(-zoom, 0.0, 0.0);
         } else if let Some(LivingCamera {
             sleeping: Some(bed),
@@ -751,13 +782,33 @@ impl Camera {
             self.move_by(0.0, 0.15, 0.0);
         }
     }
+    /// `Camera.getMaxZoom` jitter radius in 26.4:
+    /// `Math.max(0.1F, (float)getNearPlane(collisionFov).getTopLeft().length())`.
+    pub fn collision_jitter_scale(&self, collision_fov: f32, width: f32, height: f32) -> f32 {
+        java_max(
+            0.1,
+            self.near_plane(collision_fov, width, height)
+                .top_left_length() as f32,
+        )
+    }
     /// `Camera.getMaxZoom`: eight rays from the corners of a 0.2 cube about
     /// the eye, shortening the distance to the nearest visual-shape hit.
     pub fn max_zoom(
         &self,
-        mut distance: f32,
+        distance: f32,
         clip: &mut impl FnMut([f64; 3], [f64; 3]) -> Option<[f64; 3]>,
     ) -> f32 {
+        self.max_zoom_with_jitter(distance, 0.1, clip)
+    }
+    /// `Camera.getMaxZoom` (26.4): offsets each corner by `max(0.1, jitter_scale)`
+    /// and measures hit distance from the ray origin `from`.
+    pub fn max_zoom_with_jitter(
+        &self,
+        mut distance: f32,
+        jitter_scale: f32,
+        clip: &mut impl FnMut([f64; 3], [f64; 3]) -> Option<[f64; 3]>,
+    ) -> f32 {
+        let jitter_scale = java_max(0.1, jitter_scale);
         let at = self.position;
         for i in 0..8 {
             let offset = [
@@ -765,12 +816,13 @@ impl Camera {
                 ((i >> 1 & 1) * 2 - 1) as f32,
                 ((i >> 2 & 1) * 2 - 1) as f32,
             ];
-            let from: [f64; 3] = std::array::from_fn(|a| at[a] + f64::from(offset[a] * 0.1));
+            let from: [f64; 3] =
+                std::array::from_fn(|a| at[a] + f64::from(offset[a] * jitter_scale));
             let back = f64::from(-distance);
             let to: [f64; 3] =
                 std::array::from_fn(|a| from[a] + f64::from(self.forwards[a]) * back);
             if let Some(hit) = clip(from, to) {
-                let d = [hit[0] - at[0], hit[1] - at[1], hit[2] - at[2]];
+                let d = [hit[0] - from[0], hit[1] - from[1], hit[2] - from[2]];
                 let dist_sq = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) as f32;
                 if dist_sq < distance * distance {
                     distance = dist_sq.sqrt();
@@ -890,7 +942,8 @@ pub fn modify_fov_based_on_death_or_fluid(
 ) -> f32 {
     if let Some(death_time) = dead {
         let duration = java_min(death_time as f32 + partial, 20.0);
-        fov /= (1.0 - 500.0 / (duration + 500.0)) * 2.0 + 1.0;
+        let death_zoom = (1.0 - 500.0 / (duration + 500.0)) * 2.0 + 1.0;
+        fov /= lerp(effect_scale, 1.0, death_zoom);
     }
     if matches!(fluid, CameraFluid::Lava | CameraFluid::Water) {
         fov *= lerp(effect_scale, 1.0, 0.857_142_87);
@@ -1350,5 +1403,33 @@ mod tests {
         p.using = Some((UseItem::Spyglass, 3));
         assert_eq!(field_of_view_modifier(&p, true, 1.0), 0.1);
         assert_ne!(field_of_view_modifier(&p, false, 1.0), 0.1);
+    }
+    #[test]
+    fn death_fov_zoom_scales_with_fov_effect_scale() {
+        let expected_zoom = (1.0f32 - 500.0 / 510.0) * 2.0 + 1.0;
+        let full =
+            super::modify_fov_based_on_death_or_fluid(0.0, 70.0, 1.0, Some(10), CameraFluid::None);
+        let zero =
+            super::modify_fov_based_on_death_or_fluid(0.0, 70.0, 0.0, Some(10), CameraFluid::None);
+        let half =
+            super::modify_fov_based_on_death_or_fluid(0.0, 70.0, 0.5, Some(10), CameraFluid::None);
+        assert!((zero - 70.0).abs() < 1e-6);
+        assert!((full - 70.0 / expected_zoom).abs() < 1e-6);
+        assert!((half - 70.0 / super::lerp(0.5, 1.0, expected_zoom)).abs() < 1e-6);
+    }
+    #[test]
+    fn max_zoom_uses_near_plane_jitter_and_distance_from_ray_origin() {
+        let mut camera = Camera::default();
+        camera.set_rotation(0.0, 0.0);
+        let jitter = camera.collision_jitter_scale(110.0, 1920.0, 1080.0);
+        assert!(jitter > 0.1, "expected wide FOV near plane jitter > 0.1, got {jitter}");
+        let mut origins = Vec::new();
+        let zoom = camera.max_zoom_with_jitter(4.0, jitter, &mut |from, _to| {
+            origins.push(from);
+            Some([from[0], from[1], from[2] + 2.0])
+        });
+        assert_eq!(origins.len(), 8);
+        assert!((origins[0][0].abs() - f64::from(jitter)).abs() < 1e-6);
+        assert!((zoom - 2.0).abs() < 1e-5, "distance is from ray origin `from`, got {zoom}");
     }
 }

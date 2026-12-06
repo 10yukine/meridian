@@ -366,10 +366,25 @@ impl Game<'_> {
             },
             facts: self.res.facts(),
         };
-        view.align_with_entity_distance(
+        let options_fov = self.settings.fov as i32 as f32;
+        let frame_fov = view.calculate_fov(
+            partial,
+            self.settings.fov as i32,
+            self.fov_effect_scale(),
+            self.death_time(),
+            self.camera_fluid(self.view.position),
+            false,
+        );
+        let collision_fov = frame_fov.max(options_fov);
+        let [width, height] = self
+            .renderer
+            .as_ref()
+            .map_or([1, 1], |r| [r.config.width, r.config.height]);
+        view.align_with_entity_distance_with_fov(
             &entity,
             partial,
             kind,
+            Some((collision_fov, width as f32, height.max(1) as f32)),
             |distance| {
                 let mut distance = distance * pull;
                 self.native_camera_distance(partial, kind.is_mirrored(), &entity, &mut distance);
