@@ -515,6 +515,16 @@ class BundleAndStagingHelpersTests(unittest.TestCase):
             mnb._export_clean_source(self.tmp, self.tmp / "out", "revision")
         self.assertEqual((self.tmp / "out" / "source.txt").read_bytes(), b"source")
 
+    def test_apply_mixins_materializes_before_apply_on_same_dir(self) -> None:
+        from unittest import mock
+
+        src = self.tmp / "source"
+        with mock.patch.object(mnb.subprocess, "run") as run:
+            mnb._apply_mixins(Path("stage"), Path("mixins"), src, self.tmp / "in", self.tmp / "out")
+        first, second = (call.args[0] for call in run.call_args_list)
+        self.assertEqual(first, ["stage", "materialize", str(src)])
+        self.assertEqual(second[:4], ["mixins", "apply", "--workspace", str(src)])
+
     def test_export_clean_source_does_not_hang_when_extraction_fails(self) -> None:
         import subprocess
         from unittest import mock
