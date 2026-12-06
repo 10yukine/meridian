@@ -627,12 +627,9 @@ fn flat_generator_info(cx: &mut Cx) {
 
 // ------------------------------------------------------------------ 1451.6
 
-/// `V1451_6.packNamespacedWithDot`.
+/// `NamespacedSchema.packNamespacedWithDot`.
 fn pack_namespaced_with_dot(location: &str) -> String {
-    match super::identifier(location) {
-        Some((ns, path)) => format!("{ns}.{path}"),
-        None => location.to_owned(),
-    }
+    super::fixes_a::replace_namespace_separator(location, ':', '.')
 }
 
 /// `StatsCounterFix.unpackLegacyKey`: the stat type and its key.

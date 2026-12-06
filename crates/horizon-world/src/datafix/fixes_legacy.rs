@@ -535,14 +535,13 @@ fn zombie_villager_type(cx: &mut Cx) {
             return;
         }
         if e.get("ZombieType").is_none() {
-            let profession = as_int(e.get("VillagerProfession"), -1);
-            // Vanilla picks a random profession for an invalid one: nothing to match there.
-            let profession = if (0..6).contains(&profession) {
+            let profession = as_int(e.get("VillagerProfession"), 0);
+            let profession = if (0..=4).contains(&profession) {
                 profession
             } else {
-                0
+                -1
             };
-            set(e, "ZombieType", Tag::Int(profession));
+            set(e, "ZombieType", Tag::Int(profession + 1));
         }
         remove(e, "IsVillager");
     });
@@ -727,14 +726,17 @@ fn item_shulker_box_color(cx: &mut Cx) {
         |id| id == "minecraft:shulker_box",
         |s| {
             let Some(be) = s
-                .get("tag")
-                .and_then(|tag| tag.get("BlockEntityTag"))
+                .get_mut("tag")
+                .and_then(|tag| tag.get_mut("BlockEntityTag"))
                 .filter(|be| block_entity_known(be, input))
             else {
                 return;
             };
-            // `Color` stays in the block entity: the fix does not keep `Dynamic.remove`.
+            if be.get("Color").is_none() {
+                return;
+            }
             let color = as_int(be.get("Color"), 0);
+            remove(be, "Color");
             let name = SHULKER_BOX_COLORS[color.rem_euclid(16) as usize];
             set(s, "id", string(name));
         },

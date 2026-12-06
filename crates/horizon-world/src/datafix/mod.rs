@@ -1,6 +1,6 @@
 //! Vanilla's DataFixers (`net.minecraft.util.datafix`, DataVersion 99 on):
-//! the data of worlds saved by 1.8 to 26.2 brought to the 26.3 format exactly
-//! as 26.3 does when it reads them, and the file fixes it runs when it opens
+//! the data of worlds saved by 1.8 to 26.3 brought to the 26.4 format exactly
+//! as 26.4 does when it reads them, and the file fixes it runs when it opens
 //! such a world (`net.minecraft.util.filefix`).
 //!
 //! DataFixerUpper reads the data once with the schema of its version (running
@@ -40,6 +40,7 @@ pub use tables::{available as tables_available, set_resources};
 
 /// The DataVersion of the game.
 pub const CURRENT: i32 = crate::DATA_VERSION;
+pub const BLENDING_VERSION: i32 = 5122;
 /// Data saved before this DataVersion needs fixes that are not ported. Every
 /// server fix is, down to the saves of 1.8, which have no DataVersion (read as -1).
 pub const OLDEST_SUPPORTED: i32 = -1;
@@ -274,7 +275,7 @@ fn read_hooks(root: Ty, data: &mut Tag, k: Key) {
         }
     });
     // Namespaced name types read their strings with `ensureNamespaced`.
-    for ty in [Ty::Biome, Ty::EntityName, Ty::ItemName] {
+    for ty in [Ty::Biome, Ty::EntityName, Ty::ItemName, Ty::FluidName] {
         walk(root, data, k, ty, &mut |name| {
             if let Some(n) = as_str(Some(name)) {
                 *name = string(&dynamic::namespaced(&n));

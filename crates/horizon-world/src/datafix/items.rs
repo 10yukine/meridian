@@ -1177,11 +1177,6 @@ pub(super) fn unflatten_particle(description: &str) -> Tag {
                 None => set(&mut stack, "id", string(contents)),
                 Some(i) => {
                     set(&mut stack, "id", string(&contents[..i]));
-                    if let Ok((tag, used)) = horizon_core::nbt::parse_snbt(&contents[i..])
-                        && used == contents[i..].len()
-                    {
-                        set(&mut stack, "tag", tag);
-                    }
                 }
             }
             set(&mut result, "item", stack);

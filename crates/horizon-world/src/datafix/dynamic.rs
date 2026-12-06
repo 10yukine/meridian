@@ -213,9 +213,13 @@ pub fn or_empty_map(tag: Option<&Tag>) -> Tag {
 }
 /// `NamespacedSchema.ensureNamespaced`.
 pub fn namespaced(id: &str) -> String {
-    match crate::datafix::identifier(id) {
-        Some((ns, path)) => format!("{ns}:{path}"),
-        None => id.to_owned(),
+    if id == "DUMMY" {
+        return id.to_owned();
+    }
+    match id.find(':') {
+        Some(0) => format!("minecraft{id}"),
+        Some(_) => id.to_owned(),
+        None => format!("minecraft:{id}"),
     }
 }
 

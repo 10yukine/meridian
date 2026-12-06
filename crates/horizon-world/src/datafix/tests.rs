@@ -7,10 +7,163 @@ fn snbt(s: &str) -> Tag {
 
 #[test]
 fn current_data_is_left_alone() {
-    let mut tag = snbt("{DataVersion: 5023, Status: \"minecraft:full\"}");
+    let mut tag = snbt(&format!(
+        "{{DataVersion: {CURRENT}, status: \"minecraft:full\"}}"
+    ));
     let before = tag.clone();
     update_chunk(&mut tag, "minecraft:overworld", Some("minecraft:noise"));
     assert_eq!(tag, before);
+}
+
+#[test]
+fn test_datafix_26_4_features() {
+    // 5116+ looser NamespacedSchema.ensureNamespaced
+    assert_eq!(dynamic::namespaced("DUMMY"), "DUMMY");
+    assert_eq!(dynamic::namespaced(":foo"), "minecraft:foo");
+    assert_eq!(dynamic::namespaced("foo"), "minecraft:foo");
+    assert_eq!(dynamic::namespaced("ns:bar"), "ns:bar");
+    assert_eq!(dynamic::namespaced("Bad Name"), "minecraft:Bad Name");
+
+    // 5116 MoveNoiseBiomesFix (with and without below_zero_retrogen)
+    let mut chunk = snbt(
+        "{DataVersion: 5023, Status: \"minecraft:full\", sections: [{Y: 0b, biomes: {palette: [\"plains\"]}}]}",
+    );
+    update_chunk_to(&mut chunk, "minecraft:overworld", Some("minecraft:noise"), 5116);
+    assert_eq!(
+        dynamic::as_str(chunk.get("status")).as_deref(),
+        Some("minecraft:noise_biomes")
+    );
+    assert!(chunk.get("Status").is_none());
+    let retrogen = chunk.get("retrogen").expect("retrogen");
+    assert_eq!(
+        dynamic::as_str(retrogen.get("target_status")).as_deref(),
+        Some("minecraft:full")
+    );
+    assert_eq!(
+        dynamic::stream(retrogen.get("statuses_to_rerun")),
+        vec![dynamic::string("minecraft:biomes")]
+    );
+    let sec = &dynamic::stream(chunk.get("sections"))[0];
+    assert!(sec.get("biomes").is_none());
+    let nb_pal = dynamic::stream(sec.get("noise_biomes").and_then(|b| b.get("palette")));
+    assert_eq!(nb_pal, vec![dynamic::string("minecraft:plains")]);
+
+    let mut retro_chunk = snbt(
+        "{DataVersion: 5023, Status: \"minecraft:terrain\", below_zero_retrogen: {target_status: \"minecraft:full\"}}",
+    );
+    update_chunk_to(&mut retro_chunk, "minecraft:overworld", Some("minecraft:noise"), 5116);
+    assert_eq!(
+        dynamic::as_str(retro_chunk.get("status")).as_deref(),
+        Some("minecraft:noise_biomes")
+    );
+    let r = retro_chunk.get("retrogen").expect("retrogen");
+    assert_eq!(r.get("has_below_zero_retrogen"), Some(&Tag::Byte(1)));
+
+    // 5121 ice_ball Item stack walked under V5121
+    let entity = snbt(
+        "{id: \"minecraft:ice_ball\", Item: {id: \"snowball\", count: 1}}",
+    );
+    let fixed_entity = Tag::Compound(upgrade_entity(5121, compound(entity)).unwrap());
+    assert_eq!(
+        dynamic::as_str(fixed_entity.get("Item").and_then(|i| i.get("id"))).as_deref(),
+        Some("minecraft:snowball")
+    );
+
+    // 5122 BlendingDataFix (has_below_zero_retrogen true vs false, overworld only)
+    let mut b_true = snbt(
+        "{DataVersion: 5116, status: \"minecraft:noise_biomes\", retrogen: {target_status: \"minecraft:full\", has_below_zero_retrogen: 1b}}",
+    );
+    update_chunk_to(&mut b_true, "minecraft:overworld", Some("minecraft:noise"), 5122);
+    assert_eq!(
+        b_true.get("blending_data").and_then(|b| b.get("min_section")),
+        Some(&Tag::Int(0))
+    );
+    let mut b_false = snbt(
+        "{DataVersion: 5116, status: \"minecraft:noise_biomes\", retrogen: {target_status: \"minecraft:full\", has_below_zero_retrogen: 0b}}",
+    );
+    update_chunk_to(&mut b_false, "minecraft:overworld", Some("minecraft:noise"), 5122);
+    assert_eq!(
+        b_false.get("blending_data").and_then(|b| b.get("min_section")),
+        Some(&Tag::Int(-4))
+    );
+
+    // 5123 fluid rename on fluid_ticks & UpgradeData.neighbor_fluid_ticks
+    let mut chunk5123 = snbt(
+        "{DataVersion: 5122, status: \"minecraft:full\", fluid_ticks: [{i: \"flowing_water\"}], UpgradeData: {neighbor_fluid_ticks: [{i: \"minecraft:flowing_lava\"}]}}",
+    );
+    update_chunk_to(&mut chunk5123, "minecraft:overworld", Some("minecraft:noise"), 5123);
+    assert_eq!(
+        dynamic::as_str(dynamic::stream(chunk5123.get("fluid_ticks"))[0].get("i")).as_deref(),
+        Some("minecraft:water")
+    );
+    assert_eq!(
+        dynamic::as_str(
+            dynamic::stream(
+                chunk5123
+                    .get("UpgradeData")
+                    .and_then(|u| u.get("neighbor_fluid_ticks"))
+            )[0]
+            .get("i")
+        )
+        .as_deref(),
+        Some("minecraft:lava")
+    );
+
+    // 5125 DefaultComponentSoundRemainderFix (defaults only when absent)
+    let mut comps = snbt(
+        "{\"minecraft:equippable\": {equip_sound: \"custom:equip\"}, \"minecraft:consumable\": {}}",
+    );
+    update(Ty::DataComponents, &mut comps, 5124, 5125);
+    assert_eq!(
+        dynamic::as_str(comps.get("minecraft:equippable").and_then(|e| e.get("equip_sound"))).as_deref(),
+        Some("custom:equip")
+    );
+    assert_eq!(
+        dynamic::as_str(comps.get("minecraft:equippable").and_then(|e| e.get("shearing_sound"))).as_deref(),
+        Some("minecraft:item.shears.snip")
+    );
+    assert_eq!(
+        dynamic::as_str(comps.get("minecraft:consumable").and_then(|c| c.get("sound"))).as_deref(),
+        Some("minecraft:entity.generic.eat")
+    );
+
+    // Old-fix 26.4 diffs: ZombieVillagerType, ItemShulkerBoxColor, ParticleUnflattening
+    let zombie = snbt("{id: \"Zombie\", IsVillager: 1b}");
+    let mut chunk_z = Tag::compound([("Entities", Tag::List(vec![zombie]))]);
+    update(Ty::Chunk, &mut chunk_z, 500, 800);
+    assert_eq!(
+        dynamic::stream(chunk_z.get("Entities"))[0].get("ZombieType"),
+        Some(&Tag::Int(1))
+    );
+
+    let mut plain_shulker = snbt("{Inventory: [{Slot: 0b, id: \"minecraft:shulker_box\", Count: 1b, tag: {BlockEntityTag: {}}}]}");
+    update(Ty::Player, &mut plain_shulker, 800, 820);
+    assert_eq!(
+        dynamic::as_str(dynamic::stream(plain_shulker.get("Inventory"))[0].get("id")).as_deref(),
+        Some("minecraft:shulker_box")
+    );
+
+    let mut red_shulker = snbt("{Inventory: [{Slot: 0b, id: \"minecraft:shulker_box\", Count: 1b, tag: {BlockEntityTag: {Color: 14b}}}]}");
+    update(Ty::Player, &mut red_shulker, 800, 820);
+    let red_item = &dynamic::stream(red_shulker.get("Inventory"))[0];
+    assert_eq!(
+        dynamic::as_str(red_item.get("id")).as_deref(),
+        Some("minecraft:red_shulker_box")
+    );
+    assert!(
+        red_item
+            .get("tag")
+            .and_then(|t| t.get("BlockEntityTag"))
+            .and_then(|b| b.get("Color"))
+            .is_none()
+    );
+
+    let p = items::unflatten_particle("minecraft:item minecraft:diamond{Damage:1}");
+    assert_eq!(
+        dynamic::as_str(p.get("item").and_then(|i| i.get("id"))).as_deref(),
+        Some("minecraft:diamond")
+    );
+    assert!(p.get("item").and_then(|i| i.get("tag")).is_none());
 }
 
 #[test]

@@ -35,6 +35,7 @@ pub enum Ty {
     BlockName,
     ItemName,
     EntityName,
+    FluidName,
     Biome,
     Recipe,
     StructureFeature,
@@ -209,10 +210,22 @@ impl Walker<'_> {
                     }
                 }
                 self.list_of_field(Ty::BlockName, v, "block_ticks", "i");
+                if k >= key(5123, 0) {
+                    self.list_of_field(Ty::FluidName, v, "fluid_ticks", "i");
+                    if let Some(u) = v.get_mut("UpgradeData") {
+                        self.list_of_field(Ty::BlockName, u, "neighbor_block_ticks", "i");
+                        self.list_of_field(Ty::FluidName, u, "neighbor_fluid_ticks", "i");
+                    }
+                }
                 if let Some(Tag::List(sections)) = v.get_mut("sections") {
                     for s in sections {
                         if let Some(b) = s.get_mut("biomes") {
                             self.list(Ty::Biome, b, "palette");
+                        }
+                        if k >= key(5116, 0) {
+                            if let Some(b) = s.get_mut("noise_biomes") {
+                                self.list(Ty::Biome, b, "palette");
+                            }
                         }
                         if let Some(b) = s.get_mut("block_states") {
                             self.list(Ty::BlockState, b, "palette");
@@ -471,6 +484,9 @@ impl Walker<'_> {
             "minecraft:tnt" if k >= key(3683, 0) => self.field(Ty::BlockState, v, "block_state"),
             "minecraft:chest_boat" if k < key(4067, 0) => self.list(Ty::ItemStack, v, "Items"),
             "minecraft:item_display" => self.field(Ty::ItemStack, v, "item"),
+            "minecraft:ice_ball" if k >= key(5121, 0) => {
+                self.field(Ty::ItemStack, v, "Item");
+            }
             "minecraft:block_display" => self.field(Ty::BlockState, v, "block_state"),
             "minecraft:text_display" => self.field(Ty::TextComponent, v, "text"),
             "minecraft:ominous_item_spawner" if k >= key(3825, 0) => {

@@ -912,6 +912,35 @@ fn player_head_profile(cx: &mut Cx) {
 /// `DataComponentRemainderFix`: one component of every component map.
 pub(super) fn component_fix(cx: &mut Cx, id: &str, new_id: &str, f: impl Fn(Tag) -> Option<Tag>) {
     cx.each(Ty::DataComponents, |c| {
+        let n_id = namespaced(id);
+        let n_new = namespaced(new_id);
+        let mut keys_to_rename = Vec::new();
+        if let Tag::Compound(comp) = c {
+            for k in comp.keys() {
+                if let Ok(ks) = k.to_string()
+                    && let Some(raw) = ks.strip_prefix('!')
+                    && namespaced(raw) == n_id
+                {
+                    keys_to_rename.push(ks);
+                }
+            }
+        }
+        for old_k in keys_to_rename {
+            if let Some(v) = remove(c, &old_k) {
+                set(c, &format!("!{n_new}"), v);
+            }
+        }
+        if let Some(Tag::Compound(comp)) = c.get_mut("minecraft:tooltip_display")
+            && let Some(Tag::List(hidden)) = comp.get_mut("hidden_components")
+        {
+            for item in hidden {
+                if let Some(s) = as_str(Some(item))
+                    && namespaced(&s) == n_id
+                {
+                    *item = string(&n_new);
+                }
+            }
+        }
         if let Some(component) = remove(c, id)
             && let Some(new) = f(component)
         {
@@ -1084,14 +1113,18 @@ pub(super) fn unpack_objective(v: &mut Tag) {
     );
 }
 
-/// `Identifier.bySeparator(s, '.')`: namespace before the first dot.
+/// `NamespacedSchema.replaceNamespaceSeparator`.
+pub(super) fn replace_namespace_separator(value: &str, old_sep: char, new_sep: char) -> String {
+    match value.find(old_sep) {
+        Some(0) => format!("minecraft{new_sep}{}", &value[1..]),
+        Some(i) => format!("{}{new_sep}{}", &value[..i], &value[i + 1..]),
+        None => format!("minecraft{new_sep}{value}"),
+    }
+}
+
+/// `NamespacedSchema.namespacedStringBySeparator(s, '.')`.
 fn by_separator(s: &str) -> Option<String> {
-    let (ns, path) = match s.find('.') {
-        Some(i) => (&s[..i], &s[i + 1..]),
-        None => ("minecraft", s),
-    };
-    let ns = if ns.is_empty() { "minecraft" } else { ns };
-    super::identifier(&format!("{ns}:{path}")).map(|(n, p)| format!("{n}:{p}"))
+    Some(replace_namespace_separator(s, '.', ':'))
 }
 
 /// `V1451_6.REPACK_OBJECTIVE_ID`.
@@ -1111,8 +1144,5 @@ pub(super) fn repack_objective(v: &mut Tag) {
     remove(v, "CriteriaType");
 }
 fn pack_with_dot(location: &str) -> String {
-    match super::identifier(location) {
-        Some((ns, path)) => format!("{ns}.{path}"),
-        None => location.to_owned(),
-    }
+    replace_namespace_separator(location, ':', '.')
 }

@@ -1,4 +1,4 @@
-//! Fixes of 1.21.6 to 26.3 (keys 4424 to 5016).
+//! Fixes of 1.21.6 to 26.4 (keys 4424 to 5125).
 use super::dynamic::{
     as_bool, as_double, as_float, as_int, as_long, as_str, as_string, boolean, empty_map, int_list,
     namespaced, remove, rename, rename_and_fix, set, stream, string, update,
@@ -141,7 +141,7 @@ pub(super) fn register(out: &mut Vec<(Key, FixFn)>) {
             set(be, "sherds", unpack_pot_decorations(sherds));
         });
     }));
-    out.push((key(4997, 0), |cx| cx.each_out(Ty::Chunk, blending_data)));
+    // Removed old blending_data at 4997, 0
     out.push((key(5002, 0), |cx| {
         cx.block_entity("minecraft:sign", |be| {
             set(be, "allow_op_features", boolean(true))
@@ -235,6 +235,31 @@ pub(super) fn register(out: &mut Vec<(Key, FixFn)>) {
             },
         );
     }));
+    out.push((key(5116, 0), move_noise_biomes));
+    out.push((key(5122, 0), |cx| cx.each_out(Ty::Chunk, blending_data)));
+    out.push((key(5123, 0), |cx| {
+        cx.each_out(Ty::FluidName, |f| {
+            if let Some(s) = as_str(Some(f)) {
+                *f = string(&namespaced(&s));
+            }
+        });
+        cx.each_out(Ty::BlockName, |b| {
+            if let Some(s) = as_str(Some(b)) {
+                *b = string(&namespaced(&s));
+            }
+        });
+        cx.each_out(Ty::FluidName, |f| {
+            if let Some(s) = as_str(Some(f)) {
+                let norm = namespaced(&s);
+                if norm == "minecraft:flowing_water" {
+                    *f = string("minecraft:water");
+                } else if norm == "minecraft:flowing_lava" {
+                    *f = string("minecraft:lava");
+                }
+            }
+        });
+    }));
+    out.push((key(5125, 0), default_component_sound_remainder));
 }
 
 // ------------------------------------------------------------------ 4424
@@ -876,16 +901,17 @@ fn blending_data(c: &mut Tag) {
         .get("__context")
         .and_then(|ctx| as_str(ctx.get("dimension")))
         .is_some_and(|d| d == "minecraft:overworld");
-    let Some(status) = c.get("Status") else {
+    let Some(status) = c.get("status") else {
         return;
     };
     if !overworld {
         return;
     }
-    const SKIP: [&str; 4] = [
+    const SKIP: [&str; 5] = [
         "minecraft:empty",
         "minecraft:structure_starts",
         "minecraft:structure_references",
+        "minecraft:noise_biomes",
         "minecraft:biomes",
     ];
     let status = namespaced(&as_string(Some(status), "empty"));
@@ -897,10 +923,15 @@ fn blending_data(c: &mut Tag) {
     };
     if !SKIP.contains(&status.as_str()) {
         set(c, "blending_data", blending(384, -64));
-    } else if let Some(retrogen) = c.get("below_zero_retrogen") {
+    } else if let Some(retrogen) = c.get("retrogen") {
         let target = namespaced(&as_string(retrogen.get("target_status"), "empty"));
         if !SKIP.contains(&target.as_str()) {
-            set(c, "blending_data", blending(256, 0));
+            let has_below_zero = super::dynamic::as_bool(retrogen.get("has_below_zero_retrogen"), false);
+            if has_below_zero {
+                set(c, "blending_data", blending(256, 0));
+            } else {
+                set(c, "blending_data", blending(384, -64));
+            }
         }
     }
 }
@@ -1037,6 +1068,99 @@ fn merge_terrain_chunk_status(cx: &mut Cx) {
                         remove(s, "block_states");
                     }
                 }
+            }
+        }
+    });
+}
+
+fn move_noise_biomes(cx: &mut Cx) {
+    cx.each(Ty::Chunk, |c| {
+        if let Some(Tag::List(sections)) = c.get_mut("sections") {
+            for s in sections {
+                if let Some(biomes) = remove(s, "biomes") {
+                    set(s, "noise_biomes", biomes);
+                }
+            }
+        }
+        rename_and_fix(c, "Status", "status", |s| {
+            let n = namespaced(&as_string(Some(&s), ""));
+            if n == "minecraft:biomes" {
+                Some(string("minecraft:noise_biomes"))
+            } else {
+                Some(s)
+            }
+        });
+        rename(c, "below_zero_retrogen", "retrogen");
+        const STATUSES_WITHOUT_BIOMES: [&str; 4] = [
+            "minecraft:empty",
+            "minecraft:structure_starts",
+            "minecraft:structure_references",
+            "minecraft:noise_biomes",
+        ];
+        const ALL_STATUSES: [&str; 11] = [
+            "minecraft:empty",
+            "minecraft:structure_starts",
+            "minecraft:structure_references",
+            "minecraft:noise_biomes",
+            "minecraft:biomes",
+            "minecraft:terrain",
+            "minecraft:features",
+            "minecraft:initialize_light",
+            "minecraft:light",
+            "minecraft:spawn",
+            "minecraft:full",
+        ];
+        let status = namespaced(&as_string(c.get("status"), "minecraft:empty"));
+        let needs_biomes_fixing = !STATUSES_WITHOUT_BIOMES.contains(&status.as_str());
+        let previous_retrogen = c.get("retrogen").cloned();
+        if let Some(mut retro_gen) = previous_retrogen {
+            let target = namespaced(&as_string(retro_gen.get("target_status"), "minecraft:empty"));
+            let mut statuses_to_rerun = Vec::new();
+            let mut collect = false;
+            for rerun_status in ALL_STATUSES {
+                if collect || (needs_biomes_fixing && rerun_status == "minecraft:biomes") {
+                    statuses_to_rerun.push(string(rerun_status));
+                }
+                if rerun_status == target.as_str() {
+                    break;
+                }
+                if rerun_status == status.as_str() {
+                    collect = true;
+                }
+            }
+            if needs_biomes_fixing {
+                set(c, "status", string("minecraft:noise_biomes"));
+            }
+            set(&mut retro_gen, "statuses_to_rerun", Tag::List(statuses_to_rerun));
+            set(&mut retro_gen, "has_below_zero_retrogen", boolean(true));
+            set(c, "retrogen", retro_gen);
+        } else if needs_biomes_fixing {
+            set(c, "status", string("minecraft:noise_biomes"));
+            set(
+                c,
+                "retrogen",
+                Tag::compound([
+                    ("statuses_to_rerun", Tag::List(vec![string("minecraft:biomes")])),
+                    ("target_status", string(&status)),
+                ]),
+            );
+        }
+    });
+}
+
+fn default_component_sound_remainder(cx: &mut Cx) {
+    cx.each(Ty::DataComponents, |c| {
+        if let Some(eq) = c.get_mut("minecraft:equippable") {
+            if eq.get("equip_sound").is_none() {
+                set(eq, "equip_sound", string("minecraft:item.armor.equip_generic"));
+            }
+            if eq.get("shearing_sound").is_none() {
+                set(eq, "shearing_sound", string("minecraft:item.shears.snip"));
+            }
+        }
+        if let Some(con) = c.get_mut("minecraft:consumable") {
+            if con.get("sound").is_none() {
+                set(con, "sound", string("minecraft:entity.generic.eat"));
             }
         }
     });

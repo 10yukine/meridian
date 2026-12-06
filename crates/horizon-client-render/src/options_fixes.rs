@@ -317,8 +317,31 @@ pub fn update(raw: &mut Raw, version: i32) -> Result<(), FixFailed> {
             .to_owned()
         });
     }
-    if version < 4892 {
+    if version < 5117 {
         raw.insert("preferredGraphicsBackend".into(), "default".into());
     }
+    if version < 5121
+        && let Some(v) = raw.remove("key_key.socialInteractions")
+    {
+        raw.insert("key_key.otherPlayers".into(), v);
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_options_fixes_5117_5121() {
+        let mut raw = Raw::new();
+        update(&mut raw, 5116).unwrap();
+        assert_eq!(raw.get("preferredGraphicsBackend").map(|s| s.as_str()), Some("default"));
+
+        let mut raw2 = Raw::new();
+        raw2.insert("key_key.socialInteractions".into(), "key.keyboard.s".into());
+        update(&mut raw2, 5120).unwrap();
+        assert!(raw2.get("key_key.socialInteractions").is_none());
+        assert_eq!(raw2.get("key_key.otherPlayers").map(|s| s.as_str()), Some("key.keyboard.s"));
+    }
 }
