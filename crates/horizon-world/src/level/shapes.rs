@@ -1052,7 +1052,21 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     ) -> BlockStateId {
         let b = self.b;
         let table = &b.table;
-        let cover = self.shape_info_at(top, top_pos).wall_cover;
+        // WallBlock.updateShape (26.4): `#wall_side_shape_override` uses `getShape`
+        // instead of `getCollisionShape` (`minecraft:honey_block` has a full 16x16x16
+        // outline but an inset collision box).
+        // ponytail: `horizon-world` caches collision shapes only (`cached-collision.nbt`);
+        // override blocks are treated as full bottom cover (`0b1_1111`), with a fallback
+        // to `b.named.honey_block` when running against 26.3 resource exports that lack
+        // `wall_side_shape_override.json`. If a future block or mod puts a non-full-bottom
+        // shape in `#wall_side_shape_override`, export outline `wall_cover` in `level/data.rs`.
+        let cover = if b.in_set(top, &b.tags.wall_side_shape_override)
+            || (b.tags.wall_side_shape_override.is_empty() && b.is_block(top, b.named.honey_block))
+        {
+            0b1_1111
+        } else {
+            self.shape_info_at(top, top_pos).wall_cover
+        };
         let mut result = state;
         let directions = [
             Direction::North,

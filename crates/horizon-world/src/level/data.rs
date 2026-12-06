@@ -176,6 +176,9 @@ impl BlockSet {
         let i = block.0 as usize;
         self.0.get(i / 64).is_some_and(|w| w & (1 << (i % 64)) != 0)
     }
+    pub fn is_empty(&self) -> bool {
+        self.0.iter().all(|&w| w == 0)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -415,6 +418,7 @@ tags! {
     rails = "rails",
     beds = "beds",
     wall_post_override = "wall_post_override",
+    wall_side_shape_override = "wall_side_shape_override",
     replaceable = "replaceable",
     dirt = "dirt",
     sand = "sand",

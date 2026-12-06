@@ -1382,6 +1382,22 @@ fn walls_and_panes_connect() {
     assert_eq!(w.prop(BlockPos::new(5, 1, 0), "east"), "true");
 }
 
+/// `WallBlock.updateShape` (26.4): `#wall_side_shape_override` (`honey_block`)
+/// checks outline shape rather than collision shape, raising wall sides to `tall`.
+#[test]
+fn wall_raises_sides_under_honey_block() {
+    let mut w = world!();
+    let wall = w.id("cobblestone_wall", &[]);
+    let honey = w.id("honey_block", &[]);
+    w.set(BlockPos::new(0, 1, 0), wall);
+    w.set(BlockPos::new(0, 1, 1), wall);
+    w.set(BlockPos::new(0, 1, 2), wall);
+    w.set(BlockPos::new(0, 2, 1), honey);
+    assert_eq!(w.prop(BlockPos::new(0, 1, 1), "north"), "tall");
+    assert_eq!(w.prop(BlockPos::new(0, 1, 1), "south"), "tall");
+    assert_eq!(w.prop(BlockPos::new(0, 1, 1), "up"), "false");
+}
+
 #[test]
 fn stairs_form_corners() {
     let mut w = world!();
