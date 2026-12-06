@@ -631,8 +631,10 @@ fn get_bytes(url: &str, max: usize) -> Result<Vec<u8>, String> {
     use std::io::Read;
     https_only(url)?;
     // A stalled read ends the download (a slow one keeps going), so `installing` is never stuck.
-    let response = ureq::get(url)
+    let response = ureq::AgentBuilder::new()
         .timeout_read(std::time::Duration::from_secs(60))
+        .build()
+        .get(url)
         .set("User-Agent", AGENT)
         .call()
         .map_err(|e| e.to_string())?;
