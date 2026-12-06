@@ -631,6 +631,15 @@ pub fn fuse(m: &Mob) -> i32 {
 pub fn primed(m: &Mob) -> bool {
     fuse(m) >= 0
 }
+/// `SulfurCube.readyForShearing` (26.4): holds a body item and is not primed.
+pub fn ready_for_shearing(m: &Mob) -> bool {
+    has_body(m) && !primed(m)
+}
+/// `SulfurCube.equipItem` (26.4) gate: an unprimed adult that does not already
+/// hold the same item.
+pub fn can_equip_item(m: &Mob, item: &str) -> bool {
+    !m.is_baby() && !primed(m) && m.extra.body_id() != Some(item)
+}
 /// `SulfurCube.tick`: tickFuse removes the cube before super.tick can handle
 /// its portal. This happens even when the TNT explosion gamerule is off.
 pub fn removes_before_portal_tick(m: &Mob) -> bool {
@@ -683,6 +692,26 @@ mod burning_arrow_tests {
             assert!(!burning_arrow_hit(&mut m), "{head:?}");
             assert!(!primed(&m) && !m.invulnerable_flag, "{head:?}");
         }
+    }
+
+    #[test]
+    fn primed_sulfur_cube_blocks_shearing_and_equipping() {
+        let empty = cube(None);
+        assert!(!ready_for_shearing(&empty));
+        assert!(can_equip_item(&empty, "minecraft:dirt"));
+
+        let mut dirt = cube(Some("minecraft:dirt"));
+        assert!(ready_for_shearing(&dirt));
+        assert!(!can_equip_item(&dirt, "minecraft:dirt"));
+        assert!(can_equip_item(&dirt, "minecraft:tnt"));
+
+        dirt.extra.age = -24000;
+        assert!(!can_equip_item(&dirt, "minecraft:tnt"));
+
+        let mut primed_tnt = cube(Some("minecraft:tnt"));
+        assert!(prime(&mut primed_tnt, false));
+        assert!(!ready_for_shearing(&primed_tnt));
+        assert!(!can_equip_item(&primed_tnt, "minecraft:dirt"));
     }
 
     /// the arrow's knock, then the fuse lit: the next tick plays

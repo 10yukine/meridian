@@ -10,7 +10,7 @@ use horizon_client::{
     projectiles::Projectile,
     text::Text,
 };
-use horizon_core::position::BlockPos;
+use horizon_core::{position::BlockPos, random::RandomSource};
 
 fn block_transform(base: glam::Mat4, baby: bool) -> glam::Mat4 {
     base * glam::Mat4::from_scale(glam::Vec3::new(1.0, -1.0, -1.0))
@@ -131,15 +131,32 @@ impl Game<'_> {
                 return false;
             }
             sulfur_cube::prime(&mut self.mobs[index], false);
+            let pos = self.mobs[index].position;
+            let block_center = [pos.x.floor() + 0.5, pos.y.floor() + 0.5, pos.z.floor() + 0.5];
             if item == "minecraft:flint_and_steel" {
+                let pitch = self.world.random.next_float() * 0.4 + 0.8;
+                self.audio.play(
+                    "minecraft:item.flintandsteel.use",
+                    Some(block_center),
+                    1.0,
+                    pitch,
+                );
                 self.damage_held_tool();
             } else {
+                let pitch =
+                    (self.world.random.next_float() - self.world.random.next_float()) * 0.2 + 1.0;
+                self.audio.play(
+                    "minecraft:item.firecharge.use",
+                    Some(block_center),
+                    1.0,
+                    pitch,
+                );
                 self.consume_held();
             }
             self.award_stat("used", item, 1);
             return true;
         }
-        if item == "minecraft:shears" && sulfur_cube::has_body(m) {
+        if item == "minecraft:shears" && sulfur_cube::ready_for_shearing(m) {
             // shear: out comes the block, and nothing is swallowed for 5 s.
             let sheared = self.mobs[index].extra.body_stack().map(|s| s.item.clone());
             self.eject_sulfur_block(index);
@@ -163,7 +180,7 @@ impl Game<'_> {
         }
         if sulfur_cube::swallowable(m, item) {
             // equipItem: not the same block again; the old one comes out.
-            if m.extra.body_id() == Some(item) {
+            if !sulfur_cube::can_equip_item(m, item) {
                 return false;
             }
             self.eject_sulfur_block(index);

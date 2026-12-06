@@ -2147,7 +2147,7 @@ impl Game<'_> {
             };
             match m.species() {
                 _ if let Some((part, _)) = part => self.part_shear(i, part, None, &shears),
-                Species::SulfurCube if sulfur_cube::has_body(m) => {
+                Species::SulfurCube if sulfur_cube::ready_for_shearing(m) => {
                     // SulfurCube.shear: the swallowed block comes out at the
                     // passenger attachment, and nothing is swallowed for 5 s.
                     let height = f64::from(m.height());
@@ -2387,7 +2387,7 @@ impl Game<'_> {
             .collect();
         for i in cubes {
             let m = &self.mobs[i];
-            if m.is_baby() || m.extra.body_id() == Some(&*stack.item) {
+            if !sulfur_cube::can_equip_item(m, &stack.item) {
                 continue;
             }
             let (at, height) = (m.position, f64::from(m.height()));
