@@ -67,7 +67,7 @@ IGNORED = {
     # render distance 6 may finish some, as vanilla does when it loads the world at
     # that distance. Their blocks are still compared; only what a full chunk saves
     # differently (no worldgen heightmaps, entities in entities/) is accepted.
-    r'^chunk\.promoted\.(Status|Heightmaps\.(OCEAN_FLOOR_WG|WORLD_SURFACE_WG)|entities)$':
+    r'^chunk\.promoted\.(Status|status|retrogen|Heightmaps\.(OCEAN_FLOOR_WG|WORLD_SURFACE_WG)|entities)$':
         'a proto chunk vanilla left at its view distance, finished by Horizon',
     # Single player's server thread sends the chunks its player tracks (view distance 6
     # and its outer ring), as vanilla's integrated server does, so it finishes some that
@@ -113,7 +113,7 @@ BENIGN = re.compile(r'(Unpacking |OFFLINE/INSECURE|online-mode|authenticate user
 # ---------------------------------------------------------------- vanilla server
 
 class Vanilla:
-    def __init__(self, directory, port=None, world='world', extra=None):
+    def __init__(self, directory, port=None, world='world', extra=None, jar=SERVER):
         port = port or lab.free_port()
         directory.mkdir(parents=True, exist_ok=True)
         (directory / 'eula.txt').write_text('eula=true\n')
@@ -129,7 +129,7 @@ class Vanilla:
         (directory / 'server.properties').write_text(''.join(f'{k}={v}\n' for k, v in props.items()))
         self.port = port
         self.process = subprocess.Popen(
-            ['java', '-Xmx2G', '-jar', str(SERVER), '--nogui'], cwd=directory, stdin=subprocess.PIPE,
+            ['java', '-Xmx2G', '-jar', str(jar), '--nogui'], cwd=directory, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         self.lines = []
         self.queue = queue.Queue()
@@ -263,9 +263,9 @@ def normalize_scoreboard(data):
     return data
 
 
-def build_world(directory):
+def build_world(directory, jar=SERVER):
     """Fill a fresh vanilla world; returns the failed scene commands."""
-    server = Vanilla(directory)
+    server = Vanilla(directory, jar=jar)
     failed = []
     # A bot joins first so the player file exists and the chunks around spawn are loaded.
     server.run('forceload add 0 0 63 63')
@@ -463,13 +463,40 @@ def decode_container(container, count, minimum, default):
     return [palette[i] if i < len(palette) else None for i in unpack(container['data'][1], bits, count)]
 
 
+def chunk_status(root):
+    return root.get('status') or root.get('Status')
+
+
+def decode_biomes(container):
+    palette = list(container.get('palette', ['minecraft:plains']))
+    if len(palette) == 1:
+        return [palette[0]] * 4096
+    bits = max(1, (len(palette) - 1).bit_length())
+    longs = container['data'][1]
+    per = 64 // bits
+    if len(longs) * per >= 4096:
+        return [palette[i] if i < len(palette) else None for i in unpack(longs, bits, 4096)]
+    cells = [palette[i] if i < len(palette) else None for i in unpack(longs, bits, 64)]
+    out = [None] * 4096
+    for qy in range(4):
+        for qz in range(4):
+            for qx in range(4):
+                val = cells[(qy << 4) | (qz << 2) | qx]
+                for dy in range(4):
+                    for dz in range(4):
+                        for dx in range(4):
+                            out[((qy * 4 + dy) << 8) | ((qz * 4 + dz) << 4) | (qx * 4 + dx)] = val
+    return out
+
+
 def normalize_chunk(root):
     root = unwrap(root)
     sections = {}
     for s in root.get('sections', []):
         y = s['Y'][1] if isinstance(s['Y'], tuple) else s['Y']
         blocks = decode_container(s['block_states'], 4096, 4, 'minecraft:air')
-        biomes = decode_container(s['biomes'], 64, 1, 'minecraft:plains') if 'biomes' in s else None
+        biomes = decode_biomes(s['biomes']) if 'biomes' in s else (
+            decode_biomes(s['noise_biomes']) if 'noise_biomes' in s else None)
         sections[y] = {'blocks': blocks, 'biomes': biomes, 'BlockLight': s.get('BlockLight'),
                        'SkyLight': s.get('SkyLight')}
     out = {k: v for k, v in root.items() if k != 'sections'}
@@ -498,9 +525,11 @@ def compare_chunks(vanilla, horizon, report):
         ha, hs = normalize_chunk(horizon[key])
         out = []
         diff(va, ha, 'chunk', out)
-        promoted = va.get('Status') != 'minecraft:full' and ha.get('Status') == 'minecraft:full'
+        va_status = chunk_status(va)
+        ha_status = chunk_status(ha)
+        promoted = va_status != 'minecraft:full' and ha_status == 'minecraft:full'
         if promoted:
-            rule = re.compile(r'^chunk\.(Status|Heightmaps\.\w+_WG|entities)$')
+            rule = re.compile(r'^chunk\.(Status|status|retrogen|Heightmaps\.\w+_WG|entities)$')
             out = [(path.replace('chunk.', 'chunk.promoted.', 1) if rule.match(path) else path, p, q)
                    for path, p, q in out]
         for y in sorted(set(vs) | set(hs)):
@@ -517,12 +546,13 @@ def compare_chunks(vanilla, horizon, report):
                     out.append((f'chunk.sections.{light}[{y}]', None if a[light] is None else 'present',
                                 None if b[light] is None else 'present'))
         # Before its terrain a chunk has no blocks, light or heightmaps yet.
-        if promoted and va.get('Status') in BLANK_STATUSES:
+        is_blank = va_status in BLANK_STATUSES or (va_status == 'minecraft:noise_biomes' and 'retrogen' not in va)
+        if promoted and is_blank:
             blank = re.compile(r'^chunk\.(Heightmaps|sections)\.')
             out = [(path.replace('chunk.', 'chunk.blank.', 1) if blank.match(path) else path, p, q)
                    for path, p, q in out]
         # Before its light step a chunk saves no light; Horizon lights what it finishes.
-        elif promoted and va.get('Status') not in LIT_STATUSES:
+        elif promoted and va_status not in LIT_STATUSES:
             unlit = re.compile(r'^chunk\.sections\.(SkyLight|BlockLight)\[')
             out = [(path.replace('chunk.', 'chunk.unlit.', 1) if unlit.match(path) else path, p, q)
                    for path, p, q in out]
@@ -655,6 +685,8 @@ def main():
     parser.add_argument('--horizon', help='an existing Horizon-saved world folder (skips the Horizon run)')
     parser.add_argument('--skip-vanilla-load', action='store_true')
     parser.add_argument('--gen-only', action='store_true', help='stop after building the vanilla world')
+    parser.add_argument('--from', dest='from_version', help='older Minecraft version to generate V0 with and upgrade from (e.g. 26.3)')
+    parser.add_argument('--from-jar', help='explicit server.jar path for --from')
     args = parser.parse_args()
     RUN.mkdir(parents=True, exist_ok=True)
     failures = 0
@@ -662,7 +694,14 @@ def main():
         v0 = Path(args.vanilla)
     else:
         shutil.rmtree(RUN / 'v0', ignore_errors=True)
-        failed, problems = build_world(RUN / 'v0')
+        src_jar = SERVER
+        if args.from_version or args.from_jar:
+            if args.from_jar:
+                src_jar = Path(args.from_jar).resolve()
+            else:
+                import datafix_worlds
+                src_jar = datafix_worlds.server_jar(args.from_version)[0]
+        failed, problems = build_world(RUN / 'v0', jar=src_jar)
         v0 = RUN / 'v0' / 'world'
         for command, out in failed:
             print('scene command failed:', command[:100], out[:2])
@@ -670,6 +709,13 @@ def main():
             print('vanilla log:', line)
     if args.gen_only:
         return
+    if args.from_version or args.from_jar:
+        baseline = RUN / 'v1_upgraded'
+        shutil.rmtree(baseline, ignore_errors=True)
+        subprocess.run([sys.executable, str(ROOT / 'tools' / 'upgrade_world.py'), str(v0), str(baseline)],
+                       cwd=ROOT, check=True)
+    else:
+        baseline = v0
     if args.horizon:
         h = Path(args.horizon)
     else:
@@ -678,15 +724,15 @@ def main():
             subprocess.run(fast_bins.command('horizon-client', 'horizon-ctl'), cwd=ROOT, check=True)
             bin_dir = ROOT / os.environ.get('CARGO_TARGET_DIR', 'target') / 'fast'
         h = horizon_resave(v0, RUN / 'h', bin_dir)
-    print('comparing', v0, 'with', h)
-    report = compare_worlds(v0, h)
+    print('comparing', baseline, 'with', h)
+    report = compare_worlds(baseline, h)
     failures += summarize(report)
     if not args.skip_vanilla_load:
         shutil.rmtree(RUN / 'v1', ignore_errors=True)
         shutil.copytree(h, RUN / 'v1' / 'world')
         views1, problems1 = view_of_world(RUN / 'v1')
         shutil.rmtree(RUN / 'v0view', ignore_errors=True)
-        shutil.copytree(v0, RUN / 'v0view' / 'world')
+        shutil.copytree(baseline, RUN / 'v0view' / 'world')
         views0, problems0 = view_of_world(RUN / 'v0view')
         untimed = re.compile(r'^\[[0-9:]+\] ')
         seen0 = {untimed.sub('', line) for line in problems0}

@@ -10823,13 +10823,13 @@ mod calculated_blending_save_tests {
         assert_eq!(text(tag.get("status")).as_deref(), Some("minecraft:noise_biomes"));
         assert!(tag.get("retrogen").is_some());
 
-        let Some((assets, biomes)) = crate::assets::resources() else {
+        let Some((assets, biomes)) = resources() else {
             return;
         };
         let chunk = decode_with(
             &NamedTag { name: "".into(), tag },
             assets.registry,
-            biomes,
+            &biomes,
             None,
             ColumnLayout::VANILLA,
         )
@@ -10852,21 +10852,21 @@ mod calculated_blending_save_tests {
             Some("minecraft:lava".to_owned())
         );
 
-        let Some((assets, biomes)) = crate::assets::resources() else {
+        let Some((assets, biomes)) = resources() else {
             return;
         };
         let mut chunk = Chunk::empty(0, 0);
-        let mut extras = ChunkExtras::default();
+        let mut extras = crate::chunk::ChunkExtras::default();
         extras.root.insert(
             "Status".into(),
-            Tag::String("minecraft:full".into()),
+            string("minecraft:full"),
         );
         extras.root.insert(
             "retrogen".into(),
             Tag::compound([("target_status", string("minecraft:full"))]),
         );
-        chunk.extras = Some(Arc::new(extras));
-        let encoded = encode_with(&chunk, assets.registry, biomes, None, LevelShape::OVERWORLD);
+        chunk.saved = Some(Arc::new(extras));
+        let encoded = encode_with(&chunk, assets.registry, &biomes, None, LevelShape::OVERWORLD);
         assert_eq!(text(encoded.tag.get("status")).as_deref(), Some("minecraft:full"));
         assert!(encoded.tag.get("Status").is_none());
         assert!(encoded.tag.get("retrogen").is_none());

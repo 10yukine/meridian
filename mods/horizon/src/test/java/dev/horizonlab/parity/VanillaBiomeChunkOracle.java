@@ -30,6 +30,7 @@ public final class VanillaBiomeChunkOracle {
                 var factory=new PalettedContainerFactory(Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY),Blocks.AIR.defaultBlockState(),null,ids.byId(f.get("default").getAsInt()),Strategy.createForNoiseBiomes(ids),null,Strategy.createForBiomes(ids),null);
                 var bounds=new int[]{min,min+height-1};
                 var chunk=new ProtoChunk(new ChunkPos(f.get("cx").getAsInt(),f.get("cz").getAsInt()),UpgradeData.EMPTY,LevelHeightAccessor.create(min,height),factory,null){@Override public LevelHeightAccessor getHeightAccessorForGeneration(){return LevelHeightAccessor.create(bounds[0],bounds[1]-bounds[0]+1);}};
+                chunk.setNoiseBiomeChunk(new NoiseBiomeChunk(chunk,chunk.getPos(),factory));
                 chunk.setPersistedStatus(net.minecraft.world.level.chunk.status.ChunkStatus.BIOMES);
                 for(var value:f.getAsJsonArray("ops")) {
                     var op=value.getAsJsonArray();bounds[0]=op.get(3).getAsInt();bounds[1]=op.get(4).getAsInt();var calls=new int[1];boolean ok=true;

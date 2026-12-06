@@ -117,8 +117,10 @@ ITEMS_C = [
     '{id:"minecraft:filled_map",count:1,components:{"minecraft:map_id":2,"minecraft:map_color":255}}',
     '{id:"minecraft:chain",count:1}',
     '{id:"minecraft:name_tag",count:1,components:{"minecraft:custom_name":"Bob"}}',
-    '{id:"minecraft:golden_apple",count:1,components:{"minecraft:consumable":{},"minecraft:equippable":{}}}',
-    '{id:"minecraft:iron_chestplate",count:1,components:{"minecraft:equippable":{}}}',
+    '{id:"minecraft:golden_apple",count:1,components:{"minecraft:consumable":{}}}',
+    '{id:"minecraft:cooked_beef",count:1,components:{"minecraft:consumable":{sound:"minecraft:entity.player.burp"}}}',
+    '{id:"minecraft:iron_chestplate",count:1,components:{"minecraft:equippable":{slot:"chest"}}}',
+    '{id:"minecraft:diamond_helmet",count:1,components:{"minecraft:equippable":{slot:"head",equip_sound:"minecraft:item.armor.equip_diamond"}}}',
 ]
 
 
@@ -371,6 +373,11 @@ def entities(e, version):
         out.append(('copper_golem', ''))
     if version >= 4543:
         out.append(('mannequin', ''))
+    if version >= 5023:
+        out.append(('pig', 'equipment:{saddle:{id:"minecraft:saddle",count:1}}'))
+        out.append(('strider', 'equipment:{saddle:{id:"minecraft:saddle",count:1}}'))
+        out.append(('husk', ''))
+        out.append(('drowned', ''))
     return out
 
 

@@ -31,8 +31,8 @@ import net.minecraft.world.level.chunk.storage.RegionStorageInfo;
 import net.minecraft.world.level.storage.LevelStorageSource;
 
 /**
- * Opens a world saved by an older game version the way 26.3 does and writes out
- * what 26.3 reads: the file fixes (FileFixerUpper) on the folder, level.dat fixed
+ * Opens a world saved by an older game version the way 26.4 does and writes out
+ * what 26.4 reads: the file fixes (FileFixerUpper) on the folder, level.dat fixed
  * to the current DataVersion, then every chunk, entity chunk and POI chunk
  * (SimpleRegionStorage.upgradeChunkTag with ChunkMap's context), player file
  * (PlayerDataStorage.load), saved data file (SavedDataStorage.readTagFromDisk),
