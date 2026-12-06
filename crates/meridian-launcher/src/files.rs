@@ -201,6 +201,7 @@ pub(crate) fn copy_zip_atomically(zip_path: &Path, dest: &Path) -> Result<(), St
         let mut dst = File::create(&part)?;
         io::copy(&mut src, &mut dst)?;
         dst.flush()?;
+        dst.sync_all()?;
         Ok(())
     })();
     if let Err(e) = copy_res {
@@ -704,6 +705,11 @@ pub(crate) fn prepare_mod(
     }
     if !sunrise {
         fs::copy(path, dest).map_err(|e| format!("Could not stage mod: {e}"))?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(dest)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| format!("Could not stage mod: {e}"))?;
         check_prepared_size(dest)?;
         return read_hmod_manifest(dest, name);
     }
