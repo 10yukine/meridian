@@ -1105,7 +1105,7 @@ impl<'r> BlockSurvivalRegistry<'r> {
                 let below = relative(position, Direction::Down);
                 let fluid_below = world.fluid_state(below).map_err(SurvivalError::World)?;
                 let fluid_here = world.fluid_state(position).map_err(SurvivalError::World)?;
-                Ok((self.fluid_matches(2, fluid_below)
+                Ok(((fluid_below.is_source() && self.fluid_matches(2, fluid_below))
                     || self.frogspawn.contains(&self.read(world, below)?))
                     && fluid_here.kind() == FluidKind::Empty)
             }

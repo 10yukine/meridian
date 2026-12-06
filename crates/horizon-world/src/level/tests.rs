@@ -1398,6 +1398,24 @@ fn wall_raises_sides_under_honey_block() {
     assert_eq!(w.prop(BlockPos::new(0, 1, 1), "up"), "false");
 }
 
+/// `FrogspawnBlock.supportsFrogSpawn` (26.4): only source fluid (not flowing or
+/// falling fluid) supports frogspawn.
+#[test]
+fn frogspawn_requires_water_source_below() {
+    let mut w = world!();
+    let frogspawn = w.id("frogspawn", &[]);
+    let pos = BlockPos::new(0, 65, 0);
+    let below = BlockPos::new(0, 64, 0);
+    for (level, expect) in [("0", true), ("1", false), ("8", false)] {
+        w.put(below, w.id("water", &[("level", level)]));
+        assert_eq!(
+            w.b().can_survive(&mut w.level, &mut w.ticks, pos, frogspawn),
+            expect,
+            "water level {level}"
+        );
+    }
+}
+
 #[test]
 fn stairs_form_corners() {
     let mut w = world!();

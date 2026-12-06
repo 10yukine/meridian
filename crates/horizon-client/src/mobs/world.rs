@@ -300,6 +300,11 @@ impl MobWorld<'_> {
     pub fn fluid(&self, x: i32, y: i32, z: i32) -> Fluid {
         self.facts.get(self.world.block(x, y, z)).fluid
     }
+    /// `FluidState.isSourceOfType(FluidTags.WATER)` (26.4): level 8, non-falling water.
+    pub fn is_water_source(&self, x: i32, y: i32, z: i32) -> bool {
+        let f = self.facts.get(self.world.block(x, y, z));
+        f.fluid == Fluid::Water && f.fluid_level == 8 && !f.fluid_falling
+    }
     pub fn block_name(&self, x: i32, y: i32, z: i32) -> &str {
         &self.facts.get(self.world.block(x, y, z)).name
     }

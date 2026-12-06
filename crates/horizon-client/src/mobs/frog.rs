@@ -354,7 +354,7 @@ impl LaySpawn {
         }
         HORIZONTAL.iter().any(|d| {
             let n = [p[0] + d[0], p[1], p[2] + d[1]];
-            Self::is_air(w, n) && w.fluid(n[0], n[1] - 1, n[2]) == Fluid::Water
+            Self::is_air(w, n) && w.is_water_source(n[0], n[1] - 1, n[2])
         })
     }
     fn find(&mut self, m: &mut Mob, cx: &mut Cx) {
@@ -363,7 +363,7 @@ impl LaySpawn {
             m.position.y.floor() as i32,
             m.position.z.floor() as i32,
         ];
-        if cx.w.fluid(at[0], at[1], at[2]) == Fluid::Water {
+        if cx.w.is_water_source(at[0], at[1], at[2]) {
             return;
         }
         let now = cx.w.game_time;
@@ -403,7 +403,7 @@ impl LaySpawn {
             let open_top =
                 cx.w.collision_bounds(rel)
                     .is_none_or(|b| b.max_position().y < 1.0);
-            let supports = cx.w.fluid(rel[0], rel[1], rel[2]) == Fluid::Water
+            let supports = cx.w.is_water_source(rel[0], rel[1], rel[2])
                 || cx.w.has_tag(
                     "minecraft:supports_frogspawn",
                     cx.w.block_name(rel[0], rel[1], rel[2]),
