@@ -112,6 +112,8 @@ pub(crate) struct TestLevel {
     /// `Level.getWorldBorder`, for `within_world_border`: centred on the
     /// origin at vanilla's default size unless a test moves it.
     pub border: horizon_core::geometry::border::BorderGeometry,
+    /// Dimension key returned by `LevelAccess::level_key`.
+    pub level_key: LevelKey,
 }
 impl TestLevel {
     pub(super) fn new(b: &Behaviours) -> Self {
@@ -163,6 +165,7 @@ impl TestLevel {
                 29_999_984,
             )
             .unwrap(),
+            level_key: LevelKey::OVERWORLD,
         }
     }
 }
@@ -393,6 +396,9 @@ impl LevelAccess for TestLevel {
         _shape: &PortalShape,
     ) -> bool {
         !self.refuse_portals
+    }
+    fn level_key(&self) -> LevelKey {
+        self.level_key
     }
 }
 pub(super) struct World<'f> {
@@ -1416,6 +1422,50 @@ fn torch_and_door_halves_break_with_support() {
         air,
         "upper door half goes with the lower"
     );
+}
+
+/// `IceBlock.melt` (26.4): `BLOCK_DESTROY` game event is emitted before the
+/// `water_evaporates` check, so melting ice in ultrawarm dimensions vibrates too.
+#[test]
+fn ice_melt_emits_block_destroy_even_when_water_evaporates() {
+    let mut w = world!();
+    w.level.level_key = LevelKey::NETHER;
+    let pos = BlockPos::new(0, 64, 0);
+    let ice = w.id("ice", &[]);
+    w.put(pos, ice);
+    w.level.block_light.insert(pos, 15);
+    w.b().random_tick(&mut w.level, &mut w.ticks, pos);
+    assert_eq!(w.name(pos), "air");
+    assert!(w.level.events.iter().any(|event| matches!(
+        event,
+        LevelEvent::GameEvent {
+            pos: p,
+            event: "minecraft:block_destroy",
+            state: Some(s),
+        } if *p == pos && *s == ice
+    )));
+}
+
+/// `CrackingIceBlock.slightlyMelt` (26.4): advancing frosted ice age below 3
+/// emits `BLOCK_CHANGE`.
+#[test]
+fn frosted_ice_cracking_emits_block_change() {
+    let mut w = world!();
+    let pos = BlockPos::new(0, 64, 0);
+    let frosted0 = w.id("frosted_ice", &[("age", "0")]);
+    w.put(pos, frosted0);
+    w.level.block_light.insert(pos, 15);
+    w.b().schedule_tick(&mut w.level, &mut w.ticks, pos, 1);
+    w.tick();
+    assert_eq!(w.name(pos), "frosted_ice[age=1]");
+    assert!(w.level.events.iter().any(|event| matches!(
+        event,
+        LevelEvent::GameEvent {
+            pos: p,
+            event: "minecraft:block_change",
+            state: Some(s),
+        } if *p == pos && *s == frosted0
+    )));
 }
 
 #[test]
