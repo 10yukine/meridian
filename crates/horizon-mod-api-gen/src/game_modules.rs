@@ -102,6 +102,190 @@ pub fn materialize_game_modules(root: &Path) -> Result<(), String> {
             fs::write(&file.path, expanded).map_err(|e| format!("{}: {e}", file.path.display()))?;
         }
     }
+    let root = root
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", root.display()))?;
+    inline_parent_paths(&root.join("crates/horizon-client/src"), &root)
+}
+
+/// `#[path = "..."]` of a `mod x;` item, when it has one.
+fn path_value(attribute: &syn::Attribute) -> Option<String> {
+    let syn::Meta::NameValue(value) = &attribute.meta else {
+        return None;
+    };
+    let syn::Expr::Lit(syn::ExprLit {
+        lit: syn::Lit::Str(path),
+        ..
+    }) = &value.value
+    else {
+        return None;
+    };
+    value.path.is_ident("path").then(|| path.value())
+}
+
+/// What in an inlined file resolves relative to the file it sits in, if anything.
+#[derive(Default)]
+struct Relative(Option<String>);
+
+impl<'a> syn::visit::Visit<'a> for Relative {
+    fn visit_item_mod(&mut self, item: &'a syn::ItemMod) {
+        if item.content.is_none() {
+            self.0.get_or_insert(format!("`mod {};`", item.ident));
+        }
+        syn::visit::visit_item_mod(self, item);
+    }
+
+    fn visit_attribute(&mut self, attribute: &'a syn::Attribute) {
+        if path_value(attribute).is_some() {
+            self.0.get_or_insert("a `#[path]`".to_owned());
+        }
+    }
+
+    fn visit_macro(&mut self, mac: &'a syn::Macro) {
+        if let Some(name) = mac.path.get_ident()
+            && ["include", "include_str", "include_bytes"]
+                .iter()
+                .any(|n| name == n)
+            && syn::parse2::<syn::LitStr>(mac.tokens.clone()).is_ok()
+        {
+            self.0
+                .get_or_insert(format!("`{name}!` of a relative path"));
+        }
+    }
+}
+
+/// Byte offset in `source` of a span position (lines count from 1, columns in chars).
+fn offset(source: &str, at: proc_macro2::LineColumn) -> usize {
+    let line: usize = source
+        .split_inclusive('\n')
+        .take(at.line - 1)
+        .map(str::len)
+        .sum();
+    source[line..]
+        .char_indices()
+        .nth(at.column)
+        .map_or(source.len(), |(i, _)| line + i)
+}
+
+/// The edits that take the `mod x;` items with a `..` in their `#[path]` out of `items`: the ones
+/// under `#[cfg(test)]` are removed, the others replaced by the file they name as a module body.
+/// `horizon-mixins` rejects any `..` and no bundle compiles tests; module paths stay the same.
+fn parent_path_edits(
+    items: &[syn::Item],
+    (file, source, root): (&Path, &str, &Path),
+    (test, nested): (bool, bool),
+    edits: &mut Vec<(usize, usize, String)>,
+) -> Result<(), String> {
+    use syn::spanned::Spanned;
+    for item in items {
+        let syn::Item::Mod(item) = item else { continue };
+        let test = test
+            || item.attrs.iter().any(|attribute| {
+                attribute.path().is_ident("cfg")
+                    && attribute
+                        .parse_args::<syn::Meta>()
+                        .is_ok_and(|meta| meta.path().is_ident("test"))
+            });
+        if let Some((_, inner)) = &item.content {
+            parent_path_edits(inner, (file, source, root), (test, true), edits)?;
+            continue;
+        }
+        let (Some(semi), Some((attribute, path))) = (
+            &item.semi,
+            item.attrs.iter().find_map(|attribute| {
+                path_value(attribute)
+                    .filter(|path| {
+                        Path::new(path)
+                            .components()
+                            .any(|part| part == std::path::Component::ParentDir)
+                    })
+                    .map(|path| (attribute, path))
+            }),
+        ) else {
+            continue;
+        };
+        let start = offset(source, item.span().start());
+        let end = offset(source, semi.span.end());
+        if test {
+            edits.push((start, end, String::new()));
+            continue;
+        }
+        let here = format!(
+            "{}: `#[path = \"{path}\"] mod {};`",
+            file.display(),
+            item.ident
+        );
+        if nested {
+            return Err(format!(
+                "{here} sits inside an inline module, which is not handled"
+            ));
+        }
+        let target = file
+            .parent()
+            .ok_or("game source has no parent")?
+            .join(&path)
+            .canonicalize()
+            .map_err(|e| format!("{here}: {e}"))?;
+        if !target.starts_with(root) {
+            return Err(format!("{here} names a file outside the source tree"));
+        }
+        let body = fs::read_to_string(&target).map_err(|e| format!("{here}: {e}"))?;
+        let body = body.trim_start_matches('\u{feff}').trim_end();
+        let mut relative = Relative::default();
+        syn::visit::Visit::visit_file(
+            &mut relative,
+            &syn::parse_file(body).map_err(|e| format!("{here}: {e}"))?,
+        );
+        if let Some(what) = relative.0 {
+            return Err(format!(
+                "{here}: {} holds {what}, which would resolve differently once inlined",
+                target.display()
+            ));
+        }
+        let from = offset(source, attribute.pound_token.span.start());
+        let to = offset(source, attribute.bracket_token.span.close().end());
+        let tail = source[to..offset(source, semi.span.start())].trim_start();
+        edits.push((
+            start,
+            end,
+            format!("{}{tail} {{\n{body}\n}}", &source[start..from]),
+        ));
+    }
+    Ok(())
+}
+
+/// Rewrite every file under `src` so no `mod x;` keeps a `#[path]` with a `..`.
+fn inline_parent_paths(src: &Path, root: &Path) -> Result<(), String> {
+    for entry in fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path.is_dir() {
+            inline_parent_paths(&path, root)?;
+            continue;
+        }
+        let source = match fs::read_to_string(&path) {
+            Ok(source)
+                if path.extension().is_some_and(|e| e == "rs") && source.contains("#[path") =>
+            {
+                source
+            }
+            _ => continue,
+        };
+        let file = syn::parse_file(&source).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut edits = Vec::new();
+        parent_path_edits(
+            &file.items,
+            (&path, &source, root),
+            (false, false),
+            &mut edits,
+        )?;
+        let mut code = source.clone();
+        for (start, end, text) in edits.into_iter().rev() {
+            code.replace_range(start..end, &text);
+        }
+        if code != source {
+            fs::write(&path, code).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+    }
     Ok(())
 }
 
@@ -341,5 +525,50 @@ mod tests {
                 .contains("duplicate game module remote")
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn parent_paths_are_removed_under_cfg_test_inlined_otherwise_and_refused_when_unsafe() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("tree/crates/horizon-client/src");
+        fs::create_dir_all(src.join("a")).unwrap();
+        fs::create_dir_all(src.join("shared")).unwrap();
+        let root = dir.path().join("tree").canonicalize().unwrap();
+        let src = root.join("crates/horizon-client/src");
+        fs::write(
+            src.join("shared/plain.rs"),
+            "//! Docs.\n#![allow(dead_code)]\nfn plain() {}",
+        )
+        .unwrap();
+        let source = "#[path = \"../shared/plain.rs\"]\npub(super) mod plain;\n#[cfg(test)]\n#[path = \"../shared/missing_tests.rs\"]\nmod tests;\nfn keep() {}\n";
+        fs::write(src.join("a/mod.rs"), source).unwrap();
+        inline_parent_paths(&src, &root).unwrap();
+        let code = fs::read_to_string(src.join("a/mod.rs")).unwrap();
+        assert_eq!(
+            code,
+            "pub(super) mod plain {\n//! Docs.\n#![allow(dead_code)]\nfn plain() {}\n}\n\nfn keep() {}\n"
+        );
+        syn::parse_file(&code).unwrap();
+        assert!(!code.contains(".."));
+        // Nothing is left to rewrite.
+        inline_parent_paths(&src, &root).unwrap();
+        assert_eq!(fs::read_to_string(src.join("a/mod.rs")).unwrap(), code);
+        for (target, holds) in [
+            ("mod child;", "mod child;"),
+            ("include_str!(\"x.txt\");", "include_str!"),
+        ] {
+            fs::write(src.join("shared/plain.rs"), target).unwrap();
+            fs::write(src.join("a/mod.rs"), source).unwrap();
+            let error = inline_parent_paths(&src, &root).unwrap_err();
+            assert!(error.contains(holds), "{error}");
+        }
+        fs::write(
+            src.join("a/mod.rs"),
+            "#[path = \"../../../../../outside.rs\"]\nmod outside;\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("outside.rs"), "").unwrap();
+        let error = inline_parent_paths(&src, &root).unwrap_err();
+        assert!(error.contains("outside the source tree"), "{error}");
     }
 }

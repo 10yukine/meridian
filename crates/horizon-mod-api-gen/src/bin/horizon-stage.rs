@@ -6,6 +6,10 @@
 //! the source tree at ROOT to OUT, and with `--calls` the calls and core a wasm mod is checked by
 //! (`mod_surface::boundary`) to CALLS. It only reads the tree, so a working tree is fine.
 //!
+//! `horizon-stage materialize ROOT`: rewrite the generated module includes of the source tree at ROOT
+//! into plain `#[path] mod` declarations, so `horizon-mixins` can follow them, and inline the
+//! `mod x;` items whose `#[path]` has a `..` (removing the `#[cfg(test)]` ones). Run it on a copy only.
+//!
 //! `horizon-stage uses SURFACE MOD_DIR [--json OUT --made-for BUILD]`: list
 //! what the mod in MOD_DIR uses of SURFACE, each item with the place that brought it in, then
 //! how it builds each struct it builds with a literal; with `--json`, write the table a package
@@ -79,6 +83,18 @@ fn surface(root: &std::path::Path, out: &std::path::Path, calls: Option<&std::pa
         "stage_phase=surface seconds={:.3}",
         started.elapsed().as_secs_f64()
     );
+}
+
+fn materialize(root: &std::path::Path) {
+    // `expand()` strips the canonical game dir off absolute paths, so ROOT must be canonical too.
+    let root = std::fs::canonicalize(root).unwrap_or_else(|error| {
+        eprintln!("horizon-stage materialize: {}: {error}", root.display());
+        std::process::exit(1)
+    });
+    if let Err(error) = horizon_mod_api_gen::materialize_game_modules(&root) {
+        eprintln!("horizon-stage materialize: {error}");
+        std::process::exit(1);
+    }
 }
 
 /// Prints `message` as an error and exits 2.
@@ -294,6 +310,7 @@ fn main() {
         _ => {}
     }
     match &args[..] {
+        [command, root] if command == "materialize" => return materialize(root),
         [command, root, out] if command == "surface" => return surface(root, out, None),
         [command, root, out, flag, calls] if command == "surface" && flag == "--calls" => {
             return surface(root, out, Some(calls));
@@ -302,7 +319,7 @@ fn main() {
     }
     let usage = || {
         eprintln!(
-            "usage: horizon-stage ROOT POINTS_JSON INTERNALS_JSON COMMIT [--sync-internals]\n       horizon-stage surface ROOT OUT [--calls CALLS]\n       horizon-stage surface-diff OLD NEW [--calls OLD_CALLS NEW_CALLS] [--notes DIR] [--base-notes DIR] [--json OUT] [--gate]\n       horizon-stage uses SURFACE MOD_DIR [--json OUT --made-for BUILD]\n       horizon-stage fits USES_JSON TARGET_SURFACE"
+            "usage: horizon-stage ROOT POINTS_JSON INTERNALS_JSON COMMIT [--sync-internals]\n       horizon-stage materialize ROOT\n       horizon-stage surface ROOT OUT [--calls CALLS]\n       horizon-stage surface-diff OLD NEW [--calls OLD_CALLS NEW_CALLS] [--notes DIR] [--base-notes DIR] [--json OUT] [--gate]\n       horizon-stage uses SURFACE MOD_DIR [--json OUT --made-for BUILD]\n       horizon-stage fits USES_JSON TARGET_SURFACE"
         );
         std::process::exit(2)
     };

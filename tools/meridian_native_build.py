@@ -1024,6 +1024,9 @@ def _export_clean_source(root: Path, dst: Path, commit: str) -> None:
                 if member.issym() or member.islnk():
                     continue
                 tf.extract(member, dst, filter="data")
+        # tarfile can stop before git has finished writing archive padding.
+        while proc.stdout.read(64 * 1024):
+            pass
     except BaseException:
         # Nobody reads the pipe any more: stop git, or wait() would hang and hide this error.
         proc.kill()
@@ -1273,6 +1276,26 @@ def _ensure_cargo_horizon_mod(root: Path, target_dir: Path) -> Path:
     return exe
 
 
+def _ensure_horizon_stage(root: Path, target_dir: Path) -> Path:
+    # Always build: a stale horizon-stage in the shared target lacks `materialize`; cargo no-ops when current.
+    subprocess.run(
+        ["cargo", "build", "--locked", "-p", "horizon-mod-api-gen", "--bin", "horizon-stage", "--target-dir", str(target_dir)],
+        cwd=root,
+        check=True,
+    )
+    return target_dir / "debug" / f"horizon-stage{EXE_SUFFIX}"
+
+
+def _apply_mixins(stage_tool: Path, mixins_tool: Path, src: Path, mods_in: Path, out: Path) -> None:
+    # horizon-mixins follows plain `mod` declarations, not game.rs's generated include; Horizon's launcher does
+    # the same step (launcher/src/native_mods.rs prepare_mixins_source). `src` is a disposable export, so in place is fine.
+    subprocess.run([str(stage_tool), "materialize", str(src)], check=True)
+    subprocess.run(
+        [str(mixins_tool), "apply", "--workspace", str(src), "--mods", str(mods_in), "--out", str(out)],
+        check=True,
+    )
+
+
 def pack_bundle(
     out_zip: str | os.PathLike[str],
     build_json_dict: dict[str, Any],
@@ -1487,19 +1510,8 @@ def _build_native(
         needs_apply = _stage_mixins_inputs(normalized_mods, mixins_in, commit)
         if needs_apply:
             mixins_tool = ensure_horizon_mixins(clean_src, cache_dir, target_dir)
-            subprocess.run(
-                [
-                    str(mixins_tool),
-                    "apply",
-                    "--workspace",
-                    str(clean_src),
-                    "--mods",
-                    str(mixins_in),
-                    "--out",
-                    str(applied_src),
-                ],
-                check=True,
-            )
+            stage_tool = _ensure_horizon_stage(root, target_dir)
+            _apply_mixins(stage_tool, mixins_tool, clean_src, mixins_in, applied_src)
         else:
             applied_src = clean_src
 
