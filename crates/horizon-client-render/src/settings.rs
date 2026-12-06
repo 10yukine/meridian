@@ -602,6 +602,7 @@ impl Settings {
             resource_packs: f.list("resourcePacks"),
             keys,
             file: f,
+            fresh_install: false,
         }
     }
     /// `Options.createInformation`: what the server learns about this player.
