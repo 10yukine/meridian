@@ -18,7 +18,7 @@
 </p>
 
 > [!NOTE]
-> **Meridian 0.1.4 is out:** lower Android texture memory with high-res packs, a 25% minimum world resolution scale, in-game Modrinth resource and shader pack browsers, and mobile shader fixes plus `.hshader` imports. Download `meridian-release-arm64-v8a.apk` from the [latest release](https://github.com/10yukine/meridian/releases/latest). Android is the current focus.
+> **Meridian 0.1.5 is out:** packs and shaders in Profiles with Modrinth search, OptiFine and FabricSkyBoxes skies and lightmaps, Sunrise content mod imports, and pack downloads that no longer hang Play. Download `meridian-release-arm64-v8a.apk` from the [latest release](https://github.com/10yukine/meridian/releases/latest). Android is the current focus.
 
 <p align="center">
   <img src="docs/media/meridian/gameplay.png" alt="Meridian running on a Galaxy A32, looking up at a jungle cliff with the on-screen joystick and action buttons visible" width="100%"><br>
