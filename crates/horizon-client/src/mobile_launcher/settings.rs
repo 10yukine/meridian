@@ -610,7 +610,8 @@ impl MobileLauncher {
                 content_h
             }
             SettingsTab::Files => {
-                let content_h = 5.0 * f_row_h + if status_shown { 24.0 } else { 0.0 };
+                // Five import rows and Export World.
+                let content_h = 6.0 * f_row_h + if status_shown { 24.0 } else { 0.0 };
                 content_h
             }
             SettingsTab::Launcher => {
