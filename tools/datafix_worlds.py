@@ -46,7 +46,7 @@ def worlds_dir(name):
     return LOCAL / 'worlds-pre-1.17' if name.split('-')[0] in LEGACY else LOCAL / 'worlds'
 
 
-VERSIONS = ['1.8.9', '1.9.4', '1.10.2', '1.11.2', '1.12.2', '1.13.2', '1.14.4', '1.15.2', '1.16.1', '1.16.5', '1.17.1', '1.18.1', '1.18.2', '1.19', '1.19.2', '1.19.3', '1.19.4', '1.20.1', '1.20.2', '1.20.4', '1.20.5', '1.20.6', '1.21.1',
+VERSIONS = ['1.8.9', '1.9.4', '1.10.2', '1.11.2', '1.12.2', '1.13.2', '1.14.4', '1.15.2', '1.16.1', '1.16.5', '1.17.1', '1.18.1', '1.18.2', '1.19', '1.19.2', '1.19.3', '1.19.4', '1.20.1', '1.20.2', '1.20.4', '26.3', '1.20.5', '1.20.6', '1.21.1',
             '1.21.3', '1.21.4', '1.21.5', '1.21.6', '1.21.8', '1.21.9', '1.21.10', '1.21.11', '26.1', '26.1.2', '26.2']
 # Extra worlds of one version with another world type, for the level.dat generator settings:
 # name -> (version, server.properties). They get no scene, only a joined player.
@@ -360,6 +360,9 @@ def build_scene(server, run, Bot, port, protocol, props, era, data_version):
         run('forceload add -48 -48 79 79')
         run('fill 0 99 0 47 99 47 minecraft:stone')
         run('fill 0 100 0 47 112 47 minecraft:air')
+        if data_version >= 5023:
+            run('setblock 40 105 40 minecraft:water')
+            run('setblock 44 105 40 minecraft:lava')
         for i, (block, nbt) in enumerate(scene.block_entities(era, data_version)):
             x, z = 1 + 3 * (i % 15), 1 + 3 * (i // 15)
             run(f'setblock {x} 100 {z} minecraft:{block}{nbt}')
