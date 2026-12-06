@@ -510,8 +510,8 @@ pub(super) enum Hurt {
     Landed { full: bool },
     /// It returned false (dying, too little damage, fire on a part).
     Refused,
-    /// A perched dragon's `onHurt` took a direct arrow's or wind charge's
-    /// damage away (and set it alight for a second).
+    /// A perched dragon's `onHurt` took a `#cannot_hurt_perching_ender_dragon`
+    /// projectile's damage away (and set it alight for a second).
     Shrugged,
 }
 /// The dragon's body among its parts (head, neck, body, ...).
@@ -522,12 +522,24 @@ struct DragonHitOrigin<'a> {
     from: Option<Vec3>,
     invulnerability_checked: bool,
 }
-/// A direct `AbstractArrow` or `WindCharge`, which a perched dragon shrugs off
-/// (`AbstractDragonSittingPhase.onHurt`); a breeze's `BreezeWindCharge` is neither.
-fn shrugs(direct: Option<&ProjectileKind>) -> bool {
+/// `#minecraft:cannot_hurt_perching_ender_dragon` (`arrow`, `thrown`,
+/// `trident`, `wind_charge`), which a perched dragon shrugs off
+/// (`AbstractDragonSittingPhase.onHurt`, 26.4).
+fn shrugs(kind: DamageKind, direct: Option<&ProjectileKind>) -> bool {
     matches!(
+        kind,
+        DamageKind::Arrow | DamageKind::Thrown | DamageKind::WindCharge
+    ) || matches!(
         direct,
-        Some(ProjectileKind::Arrow { .. } | ProjectileKind::Trident | ProjectileKind::WindCharge)
+        Some(
+            ProjectileKind::Arrow { .. }
+                | ProjectileKind::Trident
+                | ProjectileKind::WindCharge
+                | ProjectileKind::BreezeWindCharge
+                | ProjectileKind::Snowball
+                | ProjectileKind::Egg
+                | ProjectileKind::Thrown(_)
+        )
     )
 }
 /// `#minecraft:no_knockback` by the damage type's id: `dealDefaultKnockback` skips these.
@@ -700,10 +712,10 @@ impl Dragon {
     }
     /// `EnderDragonPart.hurtServer`: `isInvulnerableToBase` refuses fire
     /// (the dragon's type is fire immune) before `EnderDragon.hurt`.
-    /// `direct` is the projectile that hit: a direct `AbstractArrow` or a
-    /// `WindCharge` is the arrow a perched dragon shrugs off, a breeze's
-    /// `BreezeWindCharge` is neither. Gameplay calls `hurt_part_from`; this
-    /// is the no-attacker form the tests use.
+    /// `kind` and `direct` identify `#cannot_hurt_perching_ender_dragon`
+    /// (`arrow`, `thrown`, `trident`, `wind_charge`), which a perched dragon
+    /// shrugs off. Gameplay calls `hurt_part_from`; this is the no-attacker
+    /// form the tests use.
     #[cfg(test)]
     fn hurt_part(
         &mut self,
@@ -739,7 +751,7 @@ impl Dragon {
             part,
             damage,
             counts,
-            shrugs(direct),
+            shrugs(kind, direct),
             from,
             invulnerability_checked,
         )
@@ -747,9 +759,9 @@ impl Dragon {
     /// `EnderDragon.hurt(part, source, damage)`: whether the hit landed
     /// (an arrow is spent, else it turns back). `counts` is the source
     /// `reallyHurt` takes when `source.getEntity() instanceof Player` or its
-    /// type always hurts dragons (explosions), and none otherwise; `arrow` a
-    /// direct arrow or wind charge, which a perched dragon shrugs off
-    /// (`AbstractDragonSittingPhase.onHurt`).
+    /// type always hurts dragons (explosions), and none otherwise; `arrow`
+    /// is `#cannot_hurt_perching_ender_dragon`, which a perched dragon
+    /// shrugs off (`AbstractDragonSittingPhase.onHurt`).
     #[cfg(test)]
     fn hurt(
         &mut self,
@@ -1721,12 +1733,14 @@ impl Game<'_> {
             position: from.map(|p| [p.x, p.y, p.z]),
         };
         let level = super::entity::damage_level_of!(self, scoped);
+        let perching_ignored =
+            ty.trim_start_matches("minecraft:") == "trident" || shrugs(kind, direct.as_ref());
         let reaches_base = self.dragon.as_ref().is_some_and(|d| {
             d.reaches_base_check(
                 BODY,
                 amount,
                 player.is_some() || is_explosion_type(ty),
-                shrugs(direct.as_ref()),
+                perching_ignored,
             )
         });
         if reaches_base
@@ -1748,7 +1762,7 @@ impl Game<'_> {
                         BODY,
                         amount,
                         None,
-                        shrugs(direct.as_ref()),
+                        perching_ignored,
                         None,
                         true
                     ),
@@ -1901,7 +1915,9 @@ impl Game<'_> {
             && self
                 .dragon
                 .as_ref()
-                .is_some_and(|d| d.reaches_base_check(part, damage, counts, shrugs(origin.direct)))
+                .is_some_and(|d| {
+                    d.reaches_base_check(part, damage, counts, shrugs(kind, origin.direct))
+                })
         {
             let Some(id) = self.dragon.as_ref().map(|d| d.id) else {
                 return Hurt::Refused;
@@ -5885,8 +5901,9 @@ mod tests {
     fn a_perched_dragon_shrugs_a_players_wind_charge_off() {
         let mut test_level = horizon_client::health::TestLevel::new(0);
         let level = &mut test_level.level();
-        // AbstractDragonSittingPhase.onHurt: a direct WindCharge does
-        // nothing, a breeze's BreezeWindCharge is not one.
+        // AbstractDragonSittingPhase.onHurt (26.4): a perched dragon shrugs
+        // `#cannot_hurt_perching_ender_dragon` (`arrow`, `thrown`, `trident`,
+        // `wind_charge`), so both WindCharge and BreezeWindCharge are shrugged off.
         let charge = ProjectileKind::WindCharge;
         let mut d = dragon(Phase::Scanning { time: 0 });
         let hurt = d.hurt_part(level, 0, 1.0, HIT, DamageKind::WindCharge, Some(&charge));
@@ -5894,13 +5911,33 @@ mod tests {
         assert_eq!(d.health, MAX_HEALTH);
         let breeze = ProjectileKind::BreezeWindCharge;
         let hurt = d.hurt_part(level, 0, 1.0, HIT, DamageKind::WindCharge, Some(&breeze));
-        assert_eq!(hurt, Hurt::Landed { full: true });
-        assert_eq!(d.health, MAX_HEALTH - 1.0);
-        // In flight the player's charge lands too.
+        assert_eq!(hurt, Hurt::Shrugged);
+        assert_eq!(d.health, MAX_HEALTH);
+        // In flight both land.
         let mut d = dragon(flying());
         let hurt = d.hurt_part(level, 0, 1.0, HIT, DamageKind::WindCharge, Some(&charge));
         assert_eq!(hurt, Hurt::Landed { full: true });
         assert_eq!(d.health, MAX_HEALTH - 1.0);
+        let hurt = d.hurt_part(level, 0, 1.0, HIT, DamageKind::WindCharge, Some(&breeze));
+        assert_eq!(hurt, Hurt::Landed { full: true });
+        assert_eq!(d.health, MAX_HEALTH - 2.0);
+    }
+
+    #[test]
+    fn a_perched_dragon_shrugs_thrown_projectiles_off() {
+        let mut test_level = horizon_client::health::TestLevel::new(0);
+        let level = &mut test_level.level();
+        for kind in [ProjectileKind::Snowball, ProjectileKind::Egg] {
+            let mut d = dragon(Phase::Scanning { time: 0 });
+            let hurt = d.hurt_part(level, 0, 1.0, HIT, DamageKind::Thrown, Some(&kind));
+            assert_eq!(hurt, Hurt::Shrugged);
+            assert_eq!(d.health, MAX_HEALTH);
+
+            let mut d = dragon(flying());
+            let hurt = d.hurt_part(level, 0, 1.0, HIT, DamageKind::Thrown, Some(&kind));
+            assert_eq!(hurt, Hurt::Landed { full: true });
+            assert_eq!(d.health, MAX_HEALTH - 1.0);
+        }
     }
 
     #[test]
