@@ -7,7 +7,8 @@
 //! (`mod_surface::boundary`) to CALLS. It only reads the tree, so a working tree is fine.
 //!
 //! `horizon-stage materialize ROOT`: rewrite the generated module includes of the source tree at ROOT
-//! into plain `#[path] mod` declarations, so `horizon-mixins` can follow them. Run it on a copy only.
+//! into plain `#[path] mod` declarations, so `horizon-mixins` can follow them, and inline the
+//! `mod x;` items whose `#[path]` has a `..` (removing the `#[cfg(test)]` ones). Run it on a copy only.
 //!
 //! `horizon-stage uses SURFACE MOD_DIR [--json OUT --made-for BUILD]`: list
 //! what the mod in MOD_DIR uses of SURFACE, each item with the place that brought it in, then
