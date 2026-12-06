@@ -447,6 +447,69 @@ class BundleAndStagingHelpersTests(unittest.TestCase):
         self.assertEqual((dst / "crates" / "change.rs").read_text(encoding="utf-8"), "v2\n")
         self.assertTrue((dst / "target" / "artifact.rlib").is_file())
 
+    def _write_build_env(self, commit: str, **over) -> Path:
+        files = {}
+        for name in ("wasm", "zoom", "hud"):
+            files[name] = self.tmp / f"{name}.bin"
+            files[name].write_bytes(b"x")
+        data = {
+            "HORIZON_MSA_CLIENT_ID": "client",
+            "MERIDIAN_RELEASE": True,
+            "MERIDIAN_GAME_BUILD_ID": commit,
+            "MERIDIAN_WASM_STD": str(files["wasm"]),
+            "MERIDIAN_BUILTIN_LOGICAL_ZOOM": str(files["zoom"]),
+            "MERIDIAN_EXPORTERS_ZIP": None,
+            "MERIDIAN_BUILTIN_BEDROCK_HUD": str(files["hud"]),
+        }
+        data.update(over)
+        path = self.tmp / mnb.ANDROID_BUILD_ENV_FILE
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return path
+
+    def test_android_build_env_is_required_and_checked(self) -> None:
+        commit = "a" * 40
+        with self.assertRaisesRegex(mnb.ModBuildError, "Build-Apk.ps1"):
+            mnb.load_android_build_env(self.tmp, commit)
+        self._write_build_env("b" * 40)
+        with self.assertRaisesRegex(mnb.ModBuildError, "another commit"):
+            mnb.load_android_build_env(self.tmp, commit)
+        self._write_build_env(commit, MERIDIAN_WASM_STD=str(self.tmp / "gone.wasm"))
+        with self.assertRaisesRegex(mnb.ModBuildError, "missing file"):
+            mnb.load_android_build_env(self.tmp, commit)
+        env_file = self._write_build_env(commit)
+        env = mnb.load_android_build_env(self.tmp, commit)
+        self.assertEqual(env["MERIDIAN_RELEASE"], "1")
+        self.assertEqual(env["HORIZON_MSA_CLIENT_ID"], "client")
+        self.assertIsNone(env["MERIDIAN_EXPORTERS_ZIP"])
+        self.assertTrue(Path(env["MERIDIAN_WASM_STD"]).is_file())
+        self._write_build_env(commit, MERIDIAN_RELEASE=False)
+        self.assertIsNone(mnb.load_android_build_env(self.tmp, commit)["MERIDIAN_RELEASE"])
+        self.assertTrue(env_file.is_file())
+
+    def test_native_stage_dir_is_stable_per_mod_set(self) -> None:
+        a = mnb._native_stage_dir(self.tmp, "c" * 40, "android", "fast", ["b", "a"])
+        self.assertEqual(a, mnb._native_stage_dir(self.tmp, "c" * 40, "android", "fast", ["a", "b"]))
+        self.assertNotEqual(a, mnb._native_stage_dir(self.tmp, "c" * 40, "android", "fast", ["a"]))
+        self.assertNotEqual(a, mnb._native_stage_dir(self.tmp, "c" * 40, "android", "release", ["a", "b"]))
+
+    def test_export_clean_source_does_not_hang_when_extraction_fails(self) -> None:
+        import subprocess
+        from unittest import mock
+
+        repo = self.tmp / "repo"
+        repo.mkdir()
+        for i in range(200):
+            (repo / f"f{i}.txt").write_bytes(os.urandom(50_000))
+        git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run([*git, "init", "-q"], check=True)
+        subprocess.run([*git, "add", "."], check=True)
+        subprocess.run([*git, "commit", "-qm", "x"], check=True)
+        commit = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+        with mock.patch.object(mnb.tarfile, "open", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                mnb._export_clean_source(repo, self.tmp / "out", commit)
+
     def test_apply_unified_diff_and_generate_native_mods_rs(self) -> None:
         tree = self.tmp / "patch_tree"
         (tree / "src").mkdir(parents=True)

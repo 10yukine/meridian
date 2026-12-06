@@ -1024,10 +1024,15 @@ def _export_clean_source(root: Path, dst: Path, commit: str) -> None:
                 if member.issym() or member.islnk():
                     continue
                 tf.extract(member, dst, filter="data")
-    finally:
-        rc = proc.wait()
-        if rc != 0:
-            raise ModBuildError(f"git archive failed with exit code {rc}")
+    except BaseException:
+        # Nobody reads the pipe any more: stop git, or wait() would hang and hide this error.
+        proc.kill()
+        proc.stdout.close()
+        proc.wait()
+        raise
+    rc = proc.wait()
+    if rc != 0:
+        raise ModBuildError(f"git archive failed with exit code {rc}")
     (dst / ".horizon-revision").write_text(commit, encoding="utf-8")
 
 
@@ -1375,6 +1380,51 @@ def _build_wasm(
     return built_paths
 
 
+ANDROID_BUILD_ENV_FILE = Path("android") / "meridian-build-env.json"
+_ANDROID_ENV_FILES = (
+    "MERIDIAN_WASM_STD",
+    "MERIDIAN_BUILTIN_LOGICAL_ZOOM",
+    "MERIDIAN_EXPORTERS_ZIP",
+    "MERIDIAN_BUILTIN_BEDROCK_HUD",
+)
+
+
+def load_android_build_env(target_dir: Path, commit: str) -> dict[str, str | None]:
+    """Reads the environment `Build-Apk.ps1` built the APK's game library with.
+
+    Returns the variables to set (a `None` value means "unset it"). A custom `libmeridian.so`
+    replaces the whole game library, so it must be built the way the APK was.
+    """
+    path = target_dir / ANDROID_BUILD_ENV_FILE
+    hint = f"Run packaging/android/Build-Apk.ps1 for commit {commit[:12]} first."
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise ModBuildError(f"No APK build environment at {path}. {hint}") from None
+    except (OSError, ValueError) as e:
+        raise ModBuildError(f"Unreadable APK build environment {path}: {e}. {hint}") from None
+    if not isinstance(raw, dict):
+        raise ModBuildError(f"Invalid APK build environment {path}. {hint}")
+    if raw.get("MERIDIAN_GAME_BUILD_ID") != commit:
+        raise ModBuildError(f"The APK build environment is for another commit ({raw.get('MERIDIAN_GAME_BUILD_ID')}). {hint}")
+    out: dict[str, str | None] = {"MERIDIAN_RELEASE": "1" if raw.get("MERIDIAN_RELEASE") is True else None}
+    for key in ("HORIZON_MSA_CLIENT_ID", *_ANDROID_ENV_FILES):
+        value = raw.get(key)
+        if value is not None and not isinstance(value, str):
+            raise ModBuildError(f"Invalid {key} in {path}. {hint}")
+        if key in _ANDROID_ENV_FILES and value and not Path(value).is_file():
+            raise ModBuildError(f"{key} points to a missing file: {value}. {hint}")
+        out[key] = value
+    return out
+
+
+def _native_stage_dir(cache_dir: Path, commit: str, mode: str, profile: str, mod_ids: Sequence[str]) -> Path:
+    """A stable build directory per commit, mode, profile and mod set, so Cargo's fingerprints
+    (which follow the source path) stay valid between runs."""
+    key = hashlib.sha256("\x00".join([commit, mode, profile, *sorted(mod_ids)]).encode("utf-8")).hexdigest()[:16]
+    return cache_dir / "stage" / key
+
+
 def _build_native(
     mod_sources: Sequence[Path],
     out_dir: Path,
@@ -1390,6 +1440,7 @@ def _build_native(
     cache_dir = _default_cache_dir(target_dir)
     commit = _head_commit(root)
     repin_commit = commit if repin else None
+    android_env = load_android_build_env(target_dir, commit) if mode == "android" else None
 
     target_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1488,12 +1539,18 @@ def _build_native(
                 t_deps[dep_alias] = {"package": pkg_name, "path": rel_path}
             android_cargo_path.write_text(dump_toml(android_cargo), encoding="utf-8")
 
-        build_dir = applied_src
+        build_dir = _native_stage_dir(cache_dir, commit, mode, profile, [info.id for info, _ in normalized_mods])
+        sync_tree_incremental(applied_src, build_dir)
 
         env = dict(os.environ)
         env["CARGO_TARGET_DIR"] = str(target_dir)
         env["HORIZON_GAME_BUILD_ID"] = commit
         env["MERIDIAN_GAME_BUILD_ID"] = commit
+        for key, value in (android_env or {}).items():
+            if value is None:
+                env.pop(key, None)
+            else:
+                env[key] = value
 
         mods_json = [
             {
@@ -1544,6 +1601,7 @@ def _build_native(
                 "apk_version": apk_ver,
                 "abi": DEFAULT_ABI,
                 "library": "libmeridian.so",
+                "release": android_env["MERIDIAN_RELEASE"] is not None,
                 "mods": mods_json,
             }
             bundle_out = out_dir / "meridian-native.mnbundle"
