@@ -1418,10 +1418,10 @@ def load_android_build_env(target_dir: Path, commit: str) -> dict[str, str | Non
     return out
 
 
-def _native_stage_dir(cache_dir: Path, commit: str, mode: str, profile: str, mod_ids: Sequence[str]) -> Path:
-    """A stable build directory per commit, mode, profile and mod set, so Cargo's fingerprints
+def _native_stage_dir(cache_dir: Path, mode: str, profile: str, mod_ids: Sequence[str]) -> Path:
+    """A stable build directory per mode, profile and mod set, so Cargo's fingerprints
     (which follow the source path) stay valid between runs."""
-    key = hashlib.sha256("\x00".join([commit, mode, profile, *sorted(mod_ids)]).encode("utf-8")).hexdigest()[:16]
+    key = hashlib.sha256("\x00".join([mode, profile, *sorted(mod_ids)]).encode("utf-8")).hexdigest()[:16]
     return cache_dir / "stage" / key
 
 
@@ -1539,7 +1539,7 @@ def _build_native(
                 t_deps[dep_alias] = {"package": pkg_name, "path": rel_path}
             android_cargo_path.write_text(dump_toml(android_cargo), encoding="utf-8")
 
-        build_dir = _native_stage_dir(cache_dir, commit, mode, profile, [info.id for info, _ in normalized_mods])
+        build_dir = _native_stage_dir(cache_dir, mode, profile, [info.id for info, _ in normalized_mods])
         sync_tree_incremental(applied_src, build_dir)
 
         env = dict(os.environ)

@@ -488,10 +488,10 @@ class BundleAndStagingHelpersTests(unittest.TestCase):
         self.assertTrue(env_file.is_file())
 
     def test_native_stage_dir_is_stable_per_mod_set(self) -> None:
-        a = mnb._native_stage_dir(self.tmp, "c" * 40, "android", "fast", ["b", "a"])
-        self.assertEqual(a, mnb._native_stage_dir(self.tmp, "c" * 40, "android", "fast", ["a", "b"]))
-        self.assertNotEqual(a, mnb._native_stage_dir(self.tmp, "c" * 40, "android", "fast", ["a"]))
-        self.assertNotEqual(a, mnb._native_stage_dir(self.tmp, "c" * 40, "android", "release", ["a", "b"]))
+        a = mnb._native_stage_dir(self.tmp, "android", "fast", ["b", "a"])
+        self.assertEqual(a, mnb._native_stage_dir(self.tmp, "android", "fast", ["a", "b"]))
+        self.assertNotEqual(a, mnb._native_stage_dir(self.tmp, "android", "fast", ["a"]))
+        self.assertNotEqual(a, mnb._native_stage_dir(self.tmp, "android", "release", ["a", "b"]))
 
     def test_export_clean_source_does_not_hang_when_extraction_fails(self) -> None:
         import subprocess
