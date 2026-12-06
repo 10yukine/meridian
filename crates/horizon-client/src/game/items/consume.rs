@@ -516,6 +516,11 @@ impl EmissionWorld for Emitter<'_, '_> {
     }
 }
 
+/// `TeleportRandomlyConsumeEffect.apply` (26.4): suppresses teleport sound when silent.
+fn teleport_sound_enabled(silent: bool) -> bool {
+    !silent
+}
+
 /// The local player as `TeleportRandomlyConsumeEffect`'s user.
 struct Teleporter<'a, 'g>(&'a mut Game<'g>, Option<&'a mod_api::ItemStack>);
 impl Teleporter<'_, '_> {
@@ -759,12 +764,19 @@ impl TeleportConsumeWorld for FoxTeleporter<'_, '_> {
         true
     }
     fn teleport_sound(&mut self, _: Dim, at: Vec3, _: bool) -> Result<(), ()> {
-        self.game.audio.play(
-            "minecraft:entity.fox.teleport",
-            Some([at.x, at.y, at.z]),
-            1.0,
-            1.0,
-        );
+        let silent = self
+            .game
+            .mobs
+            .iter()
+            .any(|m| m.id == self.decision.mob && m.silent);
+        if teleport_sound_enabled(silent) {
+            self.game.audio.play(
+                "minecraft:entity.fox.teleport",
+                Some([at.x, at.y, at.z]),
+                1.0,
+                1.0,
+            );
+        }
         Ok(())
     }
     fn block_position(&mut self) -> Result<BlockPos, ()> {
@@ -1246,5 +1258,14 @@ mod fox_consumption_hook_tests {
                 );
             })
         });
+    }
+}
+
+#[cfg(test)]
+mod teleport_sound_tests {
+    #[test]
+    fn silent_entities_suppress_random_teleport_sound() {
+        assert!(super::teleport_sound_enabled(false));
+        assert!(!super::teleport_sound_enabled(true));
     }
 }
