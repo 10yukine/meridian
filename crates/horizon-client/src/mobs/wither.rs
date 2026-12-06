@@ -479,8 +479,8 @@ pub fn custom_server_ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEven
                     }
                 }
             }
-            if destroyed {
-                // Level event 1022, once the game has broken a block.
+            if destroyed && !m.silent {
+                // Level event 1022, once the game has broken a block (suppressed if silent in 26.4).
                 let start = events.len();
                 events.push(MobEvent::LevelEventSound {
                     sound: "entity.wither.break_block",
@@ -620,6 +620,27 @@ mod tests {
                     ));
                     assert_eq!((plain, deferred), (!asks, asks), "asks: {asks}");
                 }
+
+                let mut silent_wither = Mob::new(2, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+                silent_wither.silent = true;
+                silent_wither.extra.counter = 0;
+                silent_wither.extra.counter2 = 1;
+                let mut events = Vec::new();
+                custom_server_ai_step(&mut silent_wither, &world, &mut events);
+                assert!(events.iter().any(|e| matches!(
+                    e,
+                    MobEvent::BreakBlock {
+                        pos: [0, 64, 0],
+                        ..
+                    }
+                )));
+                assert!(!events.iter().any(|e| matches!(
+                    e,
+                    MobEvent::LevelEventSound {
+                        sound: "entity.wither.break_block",
+                        ..
+                    } | MobEvent::IfBroke { .. }
+                )));
             }
         ));
     }
