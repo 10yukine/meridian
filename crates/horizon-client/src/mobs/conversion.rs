@@ -71,6 +71,18 @@ pub fn pig_thunder_hit(from: &mut Mob, to: &mut Mob) {
     to.persistent = true;
 }
 
+fn is_bucketable(species: super::Species) -> bool {
+    matches!(
+        species,
+        super::Species::Cod
+            | super::Species::Salmon
+            | super::Species::Pufferfish
+            | super::Species::TropicalFish
+            | super::Species::Axolotl
+            | super::Species::Tadpole
+    )
+}
+
 /// `ConversionType.SINGLE.convert` and `ConversionType.convertCommon`: `to`
 /// is a fresh mob (`EntityType.create(level, CONVERSION)`, no spawn
 /// finalization) that takes `from`'s place, motion, ride, lead, equipment,
@@ -111,6 +123,10 @@ pub fn single(from: &Mob, to: &mut Mob, params: Params) {
     // A zombie that turns into another zombie keeps canBreakDoors.
     if super::doors::is_zombie(from.species()) && super::doors::is_zombie(to.species()) {
         super::doors::set_can_break_doors(to, from.extra.can_break_doors);
+    }
+    // ConversionType.SINGLE: a bucketable mob turning into another keeps fromBucket.
+    if is_bucketable(from.species()) && is_bucketable(to.species()) {
+        to.extra.from_bucket = super::aquatic::from_bucket(from);
     }
 }
 
@@ -322,6 +338,38 @@ mod tests {
                     .insert("minecraft:max_absorption".into(), 3.0);
                 single(&z, &mut d, Params::KEEP_ALL);
                 assert_eq!(d.absorption, 3.0, "the absorption crosses the conversion");
+            }),
+            "vanilla data is missing"
+        );
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn single_conversion_copies_from_bucket_between_bucketables() {
+        assert!(
+            with_test_world(&[], |_, types| {
+                let mob = |id, kind: &str| {
+                    Mob::new(
+                        id,
+                        Arc::new(types.types[kind].clone()),
+                        Vec3::new(3.5, 70.0, -2.5),
+                        0.0,
+                    )
+                };
+                let mut cod = mob(1, "minecraft:cod");
+                cod.extra.from_bucket = true;
+                let mut salmon = mob(2, "minecraft:salmon");
+                single(&cod, &mut salmon, Params::KEEP_ALL);
+                assert!(salmon.extra.from_bucket);
+
+                let tadpole = mob(3, "minecraft:tadpole");
+                let mut axolotl = mob(4, "minecraft:axolotl");
+                single(&tadpole, &mut axolotl, Params::KEEP_ALL);
+                assert!(axolotl.extra.from_bucket);
+
+                let mut frog = mob(5, "minecraft:frog");
+                single(&tadpole, &mut frog, Params::KEEP_ALL);
+                assert!(!frog.extra.from_bucket);
             }),
             "vanilla data is missing"
         );
