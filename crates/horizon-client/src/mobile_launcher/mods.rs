@@ -779,7 +779,14 @@ impl MobileLauncher {
         let local_page = self.mods_list_page.min(local_pages - 1);
         self.mod_pages.set([local_pages, 1]);
         if files.is_empty() {
-            draw_pack_text(ui, x, top, w, tr("No packs installed."), palette::muted());
+            draw_pack_text(
+                ui,
+                x,
+                top,
+                w,
+                tr(empty_pack_installed_label(self.profile_content)),
+                palette::muted(),
+            );
         }
         for (row, file) in files
             .iter()
@@ -817,7 +824,7 @@ impl MobileLauncher {
                 let message = if browser.busy {
                     tr("Searching the catalogue...")
                 } else {
-                    tr("No packs matched.")
+                    tr(empty_pack_matched_label(self.profile_content))
                 };
                 draw_pack_text(ui, right_x, catalog_top, w, message, palette::muted());
             }
@@ -1370,6 +1377,20 @@ pub(super) fn draw_wrapped_status(
         }
     }
     shown.len() as f32 * 16.0 + 4.0
+}
+
+pub(super) fn empty_pack_installed_label(content: ProfileContent) -> &'static str {
+    match content {
+        ProfileContent::Shaders => "No shader packs installed.",
+        _ => "No packs installed.",
+    }
+}
+
+pub(super) fn empty_pack_matched_label(content: ProfileContent) -> &'static str {
+    match content {
+        ProfileContent::Shaders => "No shader packs matched.",
+        _ => "No packs matched.",
+    }
 }
 
 /// Vanilla's note within `room` above its button: on a short screen,

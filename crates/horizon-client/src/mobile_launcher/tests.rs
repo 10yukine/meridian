@@ -3840,3 +3840,33 @@ fn desktop_pack_shader_and_file_pages_fit_without_overlap() {
         "no Native Build row on a PC"
     );
 }
+
+
+#[test]
+fn shader_empty_labels_name_shader_packs() {
+    assert_eq!(
+        super::mods::empty_pack_installed_label(ProfileContent::Shaders),
+        "No shader packs installed."
+    );
+    assert_eq!(
+        super::mods::empty_pack_installed_label(ProfileContent::Packs),
+        "No packs installed."
+    );
+    assert_eq!(
+        super::mods::empty_pack_installed_label(ProfileContent::Mods),
+        "No packs installed."
+    );
+
+    assert_eq!(
+        super::mods::empty_pack_matched_label(ProfileContent::Shaders),
+        "No shader packs matched."
+    );
+    assert_eq!(
+        super::mods::empty_pack_matched_label(ProfileContent::Packs),
+        "No packs matched."
+    );
+    assert_eq!(
+        super::mods::empty_pack_matched_label(ProfileContent::Mods),
+        "No packs matched."
+    );
+}

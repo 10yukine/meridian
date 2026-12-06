@@ -18,6 +18,14 @@ pub(crate) struct BedrockHudLayout {
     pub unfocused_chat_max_width: i32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TopLeftPlacement {
+    pub doll_rect: [f32; 4],
+    pub position_x: f32,
+    pub position_y: f32,
+    pub bottom_y: f32,
+}
+
 impl BedrockHudLayout {
     pub(crate) fn top_left(insets: [f32; 4], doll_enabled: bool) -> ([f32; 4], f32, f32) {
         let safe_left = insets[0].max(0.0).floor();
@@ -32,6 +40,66 @@ impl BedrockHudLayout {
             safe_left,
             position_y,
         )
+    }
+
+    pub(crate) fn place_top_left(
+        insets: [f32; 4],
+        doll_enabled: bool,
+        coords_box_w: Option<f32>,
+        mut place: impl FnMut(f32, f32) -> (f32, f32),
+    ) -> TopLeftPlacement {
+        let safe_left = insets[0].max(0.0).floor();
+        let top_y = if insets[1] > 0.0 {
+            insets[1].floor()
+        } else {
+            2.0
+        };
+        let mut bottom_y = top_y;
+        let doll_rect;
+        let position_x;
+        let position_y;
+
+        if doll_enabled {
+            let (px, py) = place(DOLL_W, DOLL_H);
+            let x = safe_left.max(px);
+            let y = if insets[1] > 0.0 { top_y.max(py) } else { py };
+            doll_rect = [x, y, x + DOLL_W, y + DOLL_H];
+            bottom_y = y + DOLL_H;
+        } else {
+            doll_rect = [safe_left, top_y, safe_left + DOLL_W, top_y + DOLL_H];
+        }
+
+        if let Some(box_w) = coords_box_w {
+            let (px, py) = place(box_w, POS_H);
+            position_x = safe_left.max(px);
+            position_y = if !doll_enabled && insets[1] > 0.0 {
+                top_y.max(py)
+            } else {
+                py
+            };
+            bottom_y = position_y + POS_H;
+        } else {
+            position_x = safe_left;
+            position_y = bottom_y;
+        }
+
+        TopLeftPlacement {
+            doll_rect,
+            position_x,
+            position_y,
+            bottom_y,
+        }
+    }
+
+    pub(crate) fn chat_top_with_stack(base_chat_top: i32, stack_bottom: f32, height: i32) -> i32 {
+        if stack_bottom > 0.0 {
+            base_chat_top
+                .max((stack_bottom + 2.0).ceil() as i32)
+                .min(height.saturating_sub(1))
+                .max(0)
+        } else {
+            base_chat_top
+        }
     }
 
     pub(crate) fn compute(
@@ -218,5 +286,63 @@ mod tests {
                 assert_eq!(l.bottom_margin, 26);
             }
         }
+    }
+
+    #[test]
+    fn test_place_top_left_with_keystrokes_first() {
+        let mut used = 0.0;
+        let mut place = |_w: f32, h: f32| {
+            let edge = used + 2.0;
+            used = edge + h;
+            (2.0, edge)
+        };
+        // keystrokes: 70.0 x 82.0, occupies y = 2..84
+        let _ = place(70.0, 82.0);
+        let placement = BedrockHudLayout::place_top_left([0.0; 4], false, Some(100.0), &mut place);
+        assert_eq!(placement.position_y, 86.0);
+        assert_eq!(BedrockHudLayout::chat_top_with_stack(50, placement.bottom_y, 200), 100);
+
+        let mut used_insets = 0.0;
+        let mut place_insets = |_w: f32, h: f32| {
+            let edge = used_insets + 2.0;
+            used_insets = edge + h;
+            (2.0, edge)
+        };
+        let _ = place_insets(70.0, 82.0);
+        let insets_placement =
+            BedrockHudLayout::place_top_left([14.0, 4.0, 18.0, 0.0], false, Some(100.0), &mut place_insets);
+        assert_eq!(insets_placement.position_x, 14.0);
+        assert_eq!(insets_placement.position_y, 86.0);
+    }
+
+    #[test]
+    fn test_place_top_left_with_coords_hud_first() {
+        let mut used = 0.0;
+        let mut place = |_w: f32, h: f32| {
+            let edge = used + 2.0;
+            used = edge + h;
+            (2.0, edge)
+        };
+        // coords_hud: 120.0 x 22.0, occupies y = 2..24
+        let _ = place(120.0, 22.0);
+        let placement = BedrockHudLayout::place_top_left([0.0; 4], false, Some(100.0), &mut place);
+        assert_eq!(placement.position_y, 26.0);
+        assert_eq!(BedrockHudLayout::chat_top_with_stack(20, placement.bottom_y, 200), 40);
+    }
+
+    #[test]
+    fn test_place_top_left_empty_with_doll() {
+        let mut used = 0.0;
+        let mut place = |_w: f32, h: f32| {
+            let edge = used + 2.0;
+            used = edge + h;
+            (2.0, edge)
+        };
+        let placement = BedrockHudLayout::place_top_left([0.0; 4], true, Some(100.0), &mut place);
+        assert_eq!(placement.doll_rect, [2.0, 2.0, 46.0, 46.0]);
+        assert_eq!(placement.position_y, 48.0);
+        assert_eq!(placement.bottom_y, 60.0);
+        let next = place(80.0, 12.0);
+        assert_eq!(next.1, 62.0);
     }
 }
