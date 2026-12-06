@@ -3,6 +3,18 @@
 //! or an emptied bucket.
 use super::*;
 
+/// `Player.interactOn` (26.4): whether `stack`'s cooldown group is active.
+fn item_is_on_cooldown(
+    cooldowns: &horizon_client::cooldowns::Cooldowns,
+    stack: Option<&ItemStack>,
+    default_cooldown: Option<&horizon_client::cooldowns::UseCooldown>,
+) -> bool {
+    let Some(stack) = stack else {
+        return false;
+    };
+    cooldowns.is_on_cooldown(&horizon_client::cooldowns::group(stack, default_cooldown))
+}
+
 impl Game<'_> {
     /// The hand whose use ended the click, if any.
     pub(super) fn use_item(&mut self) -> Result<Option<Hand>> {
@@ -87,6 +99,14 @@ impl Game<'_> {
         list.iter().position(|e| id(e) as i32 == target)
     }
 
+    /// `Player.interactOn` (26.4): an item on cooldown passes entity interaction.
+    pub(in crate::game) fn stack_on_cooldown(&self, stack: Option<&ItemStack>) -> bool {
+        let default_cooldown = stack
+            .and_then(|s| self.items().get(&s.item))
+            .and_then(|info| info.use_cooldown.as_ref());
+        item_is_on_cooldown(&self.cooldowns, stack, default_cooldown)
+    }
+
     /// `Player.interactOn` with the acting hand: whether it took the click. A
     /// guest's interact packet names its entity (`target`), which the helpers
     /// use as it is; the local player picks from the crosshair instead, the
@@ -94,6 +114,9 @@ impl Game<'_> {
     /// `native_interact_entity` hear it first; a claim swings the hand and
     /// ends the click.
     pub(super) fn interact_entity(&mut self, target: Option<InteractTarget>) -> Result<bool> {
+        if self.stack_on_cooldown(self.held()) {
+            return Ok(false);
+        }
         // Native mods, where Player.interactOn starts: before the entity's
         // own interact and the item's interactLivingEntity. The entity is the
         // one the packet named, or the one the crosshair picked.
@@ -324,5 +347,24 @@ mod interaction_click_tests {
                 })
             );
         });
+    }
+
+    #[test]
+    fn held_item_on_cooldown_blocks_entity_interaction_gate() {
+        let mut cooldowns = horizon_client::cooldowns::Cooldowns::default();
+        let stack = ItemStack::new("minecraft:ender_pearl", 1);
+        assert!(!item_is_on_cooldown(&cooldowns, None, None));
+        assert!(!item_is_on_cooldown(&cooldowns, Some(&stack), None));
+
+        cooldowns.add(std::sync::Arc::from("minecraft:ender_pearl"), 20);
+        assert!(item_is_on_cooldown(&cooldowns, Some(&stack), None));
+
+        let custom = horizon_client::cooldowns::UseCooldown {
+            seconds: 1.0,
+            group: Some(std::sync::Arc::from("test:shared")),
+        };
+        assert!(!item_is_on_cooldown(&cooldowns, Some(&stack), Some(&custom)));
+        cooldowns.add(std::sync::Arc::from("test:shared"), 10);
+        assert!(item_is_on_cooldown(&cooldowns, Some(&stack), Some(&custom)));
     }
 }

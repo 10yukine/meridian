@@ -31,6 +31,10 @@ impl Game<'_> {
             Hand::Main => self.stack_in(self.selected),
             Hand::Off => self.offhand.as_ref(),
         };
+        // Player.interactOn (26.4): an item on cooldown passes entity interaction.
+        if self.stack_on_cooldown(stack) {
+            return false;
+        }
         let item = stack.map_or("", |s| &*s.item);
         let baby = m.is_baby();
         // Mob.checkAndHandleImportantInteractions: a lead, a named name tag,
@@ -205,6 +209,10 @@ impl Game<'_> {
             Hand::Main => self.stack_in(self.selected),
             Hand::Off => self.offhand.as_ref(),
         };
+        // Player.interactOn (26.4): an item on cooldown passes entity interaction.
+        if self.stack_on_cooldown(stack) {
+            return false;
+        }
         let item = stack.map_or("", |s| &*s.item);
         // NameTagItem.interactLivingEntity: only a named tag answers (SUCCESS);
         // an unnamed one passes on to the trader's trading (SUCCESS_SERVER).
@@ -225,6 +233,10 @@ impl Game<'_> {
             Hand::Main => self.stack_in(self.selected),
             Hand::Off => self.offhand.as_ref(),
         };
+        // Player.interactOn (26.4): an item on cooldown passes entity interaction.
+        if self.stack_on_cooldown(stack) {
+            return;
+        }
         let item = stack.map_or("", |s| &*s.item);
         if !ages_on_food(m, item) {
             return;
