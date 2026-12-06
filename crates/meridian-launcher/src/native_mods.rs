@@ -295,6 +295,54 @@ fn unique_staging_dir(parent: &Path, prefix: &str) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// Deletes `.staging-*` directories an interrupted import left behind.
+fn remove_stale_staging(native_root: &Path) {
+    let Ok(entries) = fs::read_dir(native_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(".staging-") {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// True when `installed` holds the same verified files as the freshly checked `staging`:
+/// its library still hashes to `library_sha256` and every small file matches byte for byte.
+fn same_install(
+    staging: &Path,
+    installed: &Path,
+    library_sha256: &str,
+    record: &NativeBuildRecord,
+) -> bool {
+    let Ok(mut lib) = File::open(installed.join("libmeridian.so")) else {
+        return false;
+    };
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match lib.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(_) => return false,
+        }
+    }
+    if format!("{:x}", hasher.finalize()) != library_sha256 {
+        return false;
+    }
+    let mut small: Vec<String> = ["manifest.json", "profile", "for", "apk"]
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+    small.extend(record.mods.iter().map(|item| format!("mods/{}.hmod", item.id)));
+    small
+        .iter()
+        .all(|name| match (fs::read(staging.join(name)), fs::read(installed.join(name))) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        })
+}
+
 fn profile_id(app_root: &Path, profile_home: &Path) -> Result<String, String> {
     let root = fs::canonicalize(app_root).map_err(|e| format!("Invalid app root: {e}"))?;
     let home = fs::canonicalize(profile_home).map_err(|e| format!("Invalid profile home: {e}"))?;
@@ -492,6 +540,7 @@ fn import_native_bundle_for_build(
                 return Err("Native bundle contains missing or unexpected files.".into());
             }
             let native_root = app_root.join("native");
+            remove_stale_staging(&native_root);
             let staging = unique_staging_dir(&native_root, ".staging")?;
             let target_dir = native_root.join(&key);
 
@@ -542,8 +591,18 @@ fn import_native_bundle_for_build(
             }
 
             if target_dir.exists() {
-                let _ = fs::remove_dir_all(&staging);
-                return Err("This native bundle is already installed; clear its directory before reinstalling.".into());
+                // Importing the same bundle again (or after another one) just selects it, when
+                // what is on disk still verifies. Anything else is replaced.
+                if same_install(&staging, &target_dir, &expected_sha, &record) {
+                    let _ = fs::remove_dir_all(&staging);
+                    write_atomic_file(&native_root.join("current"), key.as_bytes())?;
+                    let _ = fs::remove_file(native_root.join("notice"));
+                    return Ok(record);
+                }
+                if let Err(e) = fs::remove_dir_all(&target_dir) {
+                    let _ = fs::remove_dir_all(&staging);
+                    return Err(format!("Could not replace {}: {e}", target_dir.display()));
+                }
             }
             if let Err(e) = fs::rename(&staging, &target_dir) {
                 let _ = fs::remove_dir_all(&staging);
@@ -729,6 +788,85 @@ mod tests {
             fs::read(native.join(&key).join("mods/fixture.hmod")).unwrap(),
             package
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reimporting_a_bundle_selects_it_again() {
+        let root = scratch("reimport");
+        let native = root.join("native");
+        fs::create_dir_all(&native).unwrap();
+        let revision = "a".repeat(40);
+        let mod_manifest = format!(
+            "id='fixture'
+name='Fixture'
+version='1.0.0'
+api='0.2'
+side='client'
+capabilities=['registries']
+[native]
+game='26.3'
+horizon='{revision}'
+mixins='{revision}'
+"
+        );
+        let package = root.join("fixture.hmod");
+        write_zip(
+            &package,
+            &[
+                ("horizon-mod.toml", mod_manifest.as_bytes()),
+                ("Cargo.toml", b"[package]
+name='fixture'
+version='1.0.0'
+"),
+                ("src/lib.rs", b"// native fixture"),
+            ],
+        );
+        let package = fs::read(package).unwrap();
+        // One bundle per library; each is approved by its own digest.
+        let make = |name: &str, library: &[u8]| {
+            let record = format!(
+                r#"{{"schema":1,"meridian_commit":"{revision}","apk_version":"1","abi":"arm64-v8a","sha256":"{}","mods":[{{"id":"fixture","version":"1.0.0","side":"client"}}]}}"#,
+                sha256_hex(library)
+            );
+            let bundle = root.join(name);
+            write_zip(
+                &bundle,
+                &[
+                    ("build.json", record.as_bytes()),
+                    ("libmeridian.so", library),
+                    ("mods/fixture.hmod", &package),
+                ],
+            );
+            let digest = sha256_hex(&fs::read(&bundle).unwrap());
+            let trusted = native.join("trusted-sha256.txt");
+            let mut lines = fs::read_to_string(&trusted).unwrap_or_default();
+            lines.push_str(&format!("{digest}
+"));
+            fs::write(trusted, lines).unwrap();
+            bundle
+        };
+        let a = make("a.mnbundle", b"library a");
+        let b = make("b.mnbundle", b"library b");
+        let import = |bundle: &Path| {
+            import_native_bundle_for_build(bundle, &root, &root, "1", Some("123:4"), Some(&revision))
+                .unwrap();
+            fs::read_to_string(native.join("current")).unwrap()
+        };
+        let key_a = import(&a);
+        assert_eq!(import(&a), key_a, "same bundle twice");
+        let key_b = import(&b);
+        assert_ne!(key_a, key_b);
+        assert_eq!(import(&a), key_a, "A, B, then A again");
+        // A damaged install is replaced rather than trusted.
+        fs::write(native.join(&key_a).join("libmeridian.so"), b"torn").unwrap();
+        fs::create_dir_all(native.join(".staging-0000000000000001")).unwrap();
+        assert_eq!(import(&a), key_a);
+        assert_eq!(
+            fs::read(native.join(&key_a).join("libmeridian.so")).unwrap(),
+            b"library a"
+        );
+        assert!(!native.join(".staging-0000000000000001").exists());
         fs::remove_dir_all(root).unwrap();
     }
 
