@@ -25,7 +25,8 @@ import net.minecraft.commands.CommandBuildContext;
 import net.minecraft.commands.CommandSource;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
-import net.minecraft.commands.SharedSuggestionProvider;
+import net.minecraft.commands.ParseContext;
+import net.minecraft.commands.suggestions.SuggestionContext;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.Registry;
 import net.minecraft.core.RegistryAccess;
@@ -73,28 +74,42 @@ public final class VanillaCommandParseOracle {
     static final String[] OBJECTIVES = {"kills", "health", "obj"};
     static final String[] TRACKED = {"#total", "Steve", "fake"};
 
-    static final class Src extends CommandSourceStack {
+    /** What the suggestion providers read (26.4 moved this off CommandSourceStack into SuggestionContext). */
+    static final class Sugg implements SuggestionContext {
+        final MinecraftServer server;
+        final net.minecraft.server.level.ServerLevel level;
+        final PermissionSet perms;
         final RegistryAccess access;
         final HolderLookup.Provider lookup;
-        Src(MinecraftServer server, PermissionSet perms, RegistryAccess access, HolderLookup.Provider lookup) {
-            this(server, null, perms, access, lookup);
-        }
-        Src(MinecraftServer server, net.minecraft.server.level.ServerLevel level, PermissionSet perms, RegistryAccess access, HolderLookup.Provider lookup) {
-            super(CommandSource.NULL, Vec3.ZERO, Vec2.ZERO, level, perms, Component.literal("Player"), server);
+        Sugg(MinecraftServer server, net.minecraft.server.level.ServerLevel level, PermissionSet perms, RegistryAccess access, HolderLookup.Provider lookup) {
+            this.server = server;
+            this.level = level;
+            this.perms = perms;
             this.access = access;
             this.lookup = lookup;
         }
-        @Override public Collection<String> getOnlinePlayerNames() { return new ArrayList<>(List.of(PLAYERS)); }
-        @Override public Collection<String> getSelectedEntities() { return new ArrayList<>(List.of(SELECTED)); }
-        @Override public Collection<String> getAllTeams() { return new ArrayList<>(List.of(TEAMS)); }
-        @Override public RegistryAccess registryAccess() { return access; }
+        @Override public PermissionSet permissions() { return perms; }
+        @Override public Collection<String> onlinePlayerNames() { return new ArrayList<>(List.of(PLAYERS)); }
+        @Override public Collection<String> selectedEntities() { return new ArrayList<>(List.of(SELECTED)); }
+        @Override public Collection<String> allTeams() { return new ArrayList<>(List.of(TEAMS)); }
+        @Override public java.util.stream.Stream<net.minecraft.resources.Identifier> availableSounds() { return BuiltInRegistries.SOUND_EVENT.stream().map(net.minecraft.sounds.SoundEvent::location); }
+        @Override public java.util.stream.Stream<net.minecraft.resources.Identifier> availablePostEffects() { return java.util.stream.Stream.empty(); }
+        @Override public MinecraftServer server() { return server; }
+        @Override public Level level() { return level; }
         @Override public Set<ResourceKey<Level>> levels() { return Set.of(Level.OVERWORLD, Level.NETHER, Level.END); }
+        @Override public net.minecraft.world.entity.Entity entity() { return null; }
+        @Override public Vec3 position() { return Vec3.ZERO; }
         @Override public FeatureFlagSet enabledFeatures() { return FeatureFlags.VANILLA_SET; }
-        @Override public <E> java.util.concurrent.CompletableFuture<Suggestions> suggestRegistryElements(ResourceKey<? extends Registry<E>> key, SharedSuggestionProvider.ElementSuggestionType elements, com.mojang.brigadier.suggestion.SuggestionsBuilder builder, com.mojang.brigadier.context.CommandContext<?> context, java.util.function.Predicate<E> filter) {
-            java.util.Optional<? extends HolderLookup<E>> registry = access.lookup(key);
+        @Override public HolderLookup.Provider holderLookups() { return lookup; }
+        @Override public java.util.concurrent.CompletableFuture<Suggestions> suggestObjectiveNames(com.mojang.brigadier.context.CommandContext<?> context, com.mojang.brigadier.suggestion.SuggestionsBuilder builder) {
+            return SuggestionContext.suggest(server.getScoreboard().getObjectiveNames(), builder);
+        }
+        @Override public java.util.concurrent.CompletableFuture<Suggestions> customSuggestion(com.mojang.brigadier.context.CommandContext<?> context) { return Suggestions.empty(); }
+        @Override public <E> java.util.concurrent.CompletableFuture<Suggestions> suggestRegistryElements(com.mojang.brigadier.context.CommandContext<?> context, ResourceKey<? extends Registry<? extends E>> key, SuggestionContext.ElementSuggestionType elements, com.mojang.brigadier.suggestion.SuggestionsBuilder builder, java.util.function.Predicate<E> filter) {
+            java.util.Optional<? extends HolderLookup<? extends E>> registry = access.lookup(key);
             if (registry.isEmpty()) registry = lookup.lookup(key);
             if (registry.isEmpty()) return Suggestions.empty();
-            this.suggestRegistryElements(registry.get(), elements, builder, filter);
+            this.suggestRegistryElements((HolderLookup<E>) registry.get(), elements, builder, filter);
             return builder.buildFuture();
         }
     }
@@ -143,14 +158,18 @@ public final class VanillaCommandParseOracle {
             return;
         }
         FeatureFlagSet features = FeatureFlags.VANILLA_SET;
-        CommandBuildContext buildContext = CommandBuildContext.simple(lookup, features);
+        CommandBuildContext buildContext = CommandBuildContext.simple(features);
         // `tree OUT_DIR ALL` exports the tree of every command (dedicated and integrated).
         var selection = args[0].equals("tree") && args.length > 2 ? Commands.CommandSelection.valueOf(args[2]) : Commands.CommandSelection.INTEGRATED;
-        Commands commands = new Commands(selection, buildContext);
-        CommandDispatcher<CommandSourceStack> dispatcher = commands.getDispatcher();
+        CommandDispatcher<CommandSourceStack>[] tree = new CommandDispatcher[1];
+        Commands commands = new Commands(d -> {
+            tree[0] = d;
+            Commands.registerVanillaCommands(d, selection, buildContext);
+        });
+        CommandDispatcher<CommandSourceStack> dispatcher = tree[0];
 
         if (args[0].equals("tree")) {
-            Files.writeString(out.resolve("tree.json"), net.minecraft.commands.synchronization.ArgumentUtils.serializeNodeToJson(dispatcher, dispatcher.getRoot()).toString());
+            Files.writeString(out.resolve("tree.json"), net.minecraft.commands.ArgumentUtils.serializeNodeToJson(dispatcher, dispatcher.getRoot()).toString());
             return;
         }
         MinecraftServer server = (MinecraftServer) unsafe.allocateInstance(DedicatedServer.class);
@@ -196,7 +215,11 @@ public final class VanillaCommandParseOracle {
         for (String tracked : TRACKED)
             scoreboard.getOrCreatePlayerScore(net.minecraft.world.scores.ScoreHolder.forNameOnly(tracked), scoreboard.getObjective("kills"));
         PermissionSet perms = LevelBasedPermissionSet.forLevel(PermissionLevel.byId(Integer.parseInt(args[3])));
-        Src source = new Src(server, level, perms, access, lookup);
+        ParseContext source = new ParseContext.Simple(perms, lookup, FeatureFlags.VANILLA_SET,
+            net.minecraft.commands.arguments.ValidationWrapper.Provider.IMMEDIATE);
+        Sugg suggestionSource = new Sugg(server, level, perms, access, lookup);
+        Field parseResults = net.minecraft.commands.ParseBox.Result.class.getDeclaredField("parseResults");
+        parseResults.setAccessible(true);
 
         List<String> lines = Files.readAllLines(Path.of(args[2]), StandardCharsets.UTF_8);
         java.io.BufferedWriter sb = Files.newBufferedWriter(out.resolve("vanilla.jsonl"));
@@ -205,7 +228,7 @@ public final class VanillaCommandParseOracle {
             JsonObject row = new JsonObject();
             row.addProperty("in", input);
             try {
-                ParseResults<CommandSourceStack> parse = dispatcher.parse(new StringReader(input), source);
+                ParseResults<ParseContext> parse = (ParseResults<ParseContext>) parseResults.get(commands.parseBox().parse(input, source));
                 JsonObject result = new JsonObject();
                 String error = null;
                 int cursor = 0;
@@ -231,9 +254,9 @@ public final class VanillaCommandParseOracle {
                 if (error == null) {
                     result.addProperty("ok", true);
                     JsonArray nodes = new JsonArray();
-                    CommandContextBuilder<CommandSourceStack> b = parse.getContext();
+                    CommandContextBuilder<ParseContext> b = parse.getContext();
                     while (b != null) {
-                        for (ParsedCommandNode<CommandSourceStack> n : b.getNodes()) nodes.add(n.getNode().getName());
+                        for (ParsedCommandNode<ParseContext> n : b.getNodes()) nodes.add(n.getNode().getName());
                         b = b.getChild();
                     }
                     result.add("nodes", nodes);
@@ -243,7 +266,7 @@ public final class VanillaCommandParseOracle {
                     result.addProperty("cursor", cursor);
                 }
                 row.add("parse", result);
-                Suggestions suggestions = dispatcher.getCompletionSuggestions(parse, input.length()).get();
+                Suggestions suggestions = commands.suggestionBox().parse(input, suggestionSource).computeSuggestions(input.length()).get();
                 JsonObject sg = new JsonObject();
                 sg.addProperty("start", suggestions.getRange().getStart());
                 sg.addProperty("end", suggestions.getRange().getEnd());
