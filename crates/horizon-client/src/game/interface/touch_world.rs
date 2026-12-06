@@ -95,6 +95,17 @@ impl Game<'_> {
         touch::screen_direction(forward, up, point, aspect, fov)
     }
 
+    /// The yaw and pitch a server's use of the held item aims along (`UseItem`): the finger's ray
+    /// in the tap schemes, so a bucket, a boat or a spawn egg acts where the player tapped, not at
+    /// the middle of the screen. `None` is the camera's own (the crosshair schemes, no finger).
+    pub(super) fn touch_use_rotation(&self) -> Option<[f32; 2]> {
+        if !self.touch_shown() {
+            return None;
+        }
+        let ray = self.touch_direction(super::pick_view_vector(self.yaw, self.pitch));
+        touch::rotation::use_rotation(self.pad.touch.crosshair(), self.touch_point(), ray)
+    }
+
     /// Before a finger lands: what a hold on the world does with the item in hand.
     pub(super) fn touch_prepare(&mut self) {
         self.pad.touch.projectile_crosshair = self

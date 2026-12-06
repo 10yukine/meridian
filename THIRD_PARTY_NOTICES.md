@@ -600,3 +600,12 @@ text or assets from that mod.
 `mods/bedrock-hud/` independently implements HUD behavior observed in BedrockIfy
 1.11.8+mc26.2 (Juan Carlos and contributors, GPL-3.0) and Bedrock Hotbar
 1.11.3-fabric+26.3 (Bizarre Cube, MIT). No original source text, code or assets are included.
+
+## TouchController
+
+`crates/horizon-client-render/src/touch/rotation.rs` is adapted from
+[TouchController](https://github.com/TouchController/TouchController) (its `touchcontroller`
+subproject) at commit `24a4b41bf3fe`: the player-rotation helper `calculatePlayerRotation` of
+`util/crosshair/CrosshairTargetHelper.kt`, translated from Kotlin to Rust. TouchController is
+licensed under the GNU Lesser General Public License v3.0 or later (Copyright (C) 2026
+fifth_light), as Meridian is. No art or other assets are taken from it.

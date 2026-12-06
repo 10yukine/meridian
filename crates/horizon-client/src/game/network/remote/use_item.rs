@@ -16,12 +16,24 @@ impl Game<'_> {
             return false;
         }
         let seq = self.next_sequence();
+        // Meridian: a tap in the tap schemes aims the use at the finger (`touch_world`): the server
+        // snaps to the packet's rotation to use the item, so the camera's goes back right after
+        // (TouchController's silent head turn), or other players would see the head stuck there.
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let finger = self.touch_use_rotation();
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let finger: Option<[f32; 2]> = None;
+        let [yaw, pitch] = finger.unwrap_or([self.yaw, self.pitch]);
         self.send(S::UseItem(play::UseItem {
             hand: hand_id(hand),
             sequence: seq,
-            yaw: self.yaw,
-            pitch: self.pitch,
+            yaw,
+            pitch,
         }));
+        if finger.is_some() {
+            log::debug!("Meridian: UseItem aimed at the finger: yaw {yaw:.1}, pitch {pitch:.1}");
+            self.remote_look_back();
+        }
         let Some(info) = self.items().get(&held.item).cloned() else {
             return false;
         };
@@ -163,5 +175,18 @@ impl Game<'_> {
             self.with_hand(hand, Game::swing_arm);
         }
         ends
+    }
+
+    /// The camera's rotation, sent right after a `UseItem` that carried another one. Flags as
+    /// `remote_send_state_body`'s rotation packet has them.
+    fn remote_look_back(&self) {
+        let Some(p) = self.player.as_ref() else {
+            return;
+        };
+        self.send(S::MovePlayerRot(play::MovePlayerRot {
+            yaw: self.yaw,
+            pitch: self.pitch,
+            flags: u8::from(p.ground.on_ground) | u8::from(p.collision.horizontal) << 1,
+        }));
     }
 }
