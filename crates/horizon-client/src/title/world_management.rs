@@ -49,7 +49,9 @@ fn collect_symlinks(dir: &Path, found: &mut Vec<PathBuf>) -> crate::Result<()> {
 }
 
 pub fn rename(saves: &Path, folder: &str, name: &str) -> crate::Result<()> {
-    let path = world_path(saves, folder)?.join("level.dat");
+    let world = world_path(saves, folder)?;
+    crate::save::refuse_newer_world(&world)?;
+    let path = world.join("level.dat");
     let mut root = read_dat(&path).ok_or("Could not read level.dat")?;
     let Some(Tag::Compound(data)) = root.get_mut("Data") else {
         return Err("Missing level data".into());
@@ -59,7 +61,9 @@ pub fn rename(saves: &Path, folder: &str, name: &str) -> crate::Result<()> {
 }
 
 pub(super) fn reset_icon(saves: &Path, folder: &str) -> crate::Result<()> {
-    fs::remove_file(world_path(saves, folder)?.join("icon.png"))?;
+    let world = world_path(saves, folder)?;
+    crate::save::refuse_newer_world(&world)?;
+    fs::remove_file(world.join("icon.png"))?;
     Ok(())
 }
 

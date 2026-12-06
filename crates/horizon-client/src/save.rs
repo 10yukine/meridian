@@ -323,14 +323,29 @@ pub fn saved_by_newer_version(world: &Path) -> Option<String> {
     (number(data.get("DataVersion"))? > i64::from(DATA_VERSION))
         .then(|| saved_version_name(data.get("Version")))
 }
-/// What a player is told when a world is newer than this build.
+/// What a player is told when a world is newer than this build: the saved game version's
+/// name when level.dat has one (empty when it has none).
 pub fn newer_world_message(version: &str) -> String {
-    let version = if version.is_empty() { "unknown" } else { version };
+    if version.is_empty() {
+        return crate::lang::get_or(
+            "horizon.world.newer_version_unnamed",
+            "This world was saved by a newer version of Minecraft. Open it with a newer Meridian.",
+        );
+    }
     crate::lang::get_or(
         "horizon.world.newer_version",
-        "This world was saved by a newer version of Minecraft (%s). Open it with a newer Meridian.",
+        "This world was saved by Minecraft %s, which is newer than this Meridian.          Open it with a newer Meridian.",
     )
     .replace("%s", version)
+}
+/// Err with [`newer_world_message`] when a newer build saved the world. Everything that would
+/// write to a world's level.dat or region files calls it first: this build would drop the
+/// fields it does not know.
+pub fn refuse_newer_world(world: &Path) -> Result<()> {
+    match saved_by_newer_version(world) {
+        Some(version) => Err(newer_world_message(&version).into()),
+        None => Ok(()),
+    }
 }
 /// Run before anything writes to a world that is about to open, on every open path
 /// (`WorldLoader`, which the title screen, the launcher, LAN, the integrated and the
@@ -339,9 +354,7 @@ pub fn newer_world_message(version: &str) -> String {
 /// zip `title::world_management::backup` makes); if that fails the world is not opened.
 /// Returns the backup's path when one was made.
 pub fn guard_world_version(world: &Path) -> Result<Option<PathBuf>> {
-    if let Some(version) = saved_by_newer_version(world) {
-        return Err(newer_world_message(&version).into());
-    }
+    refuse_newer_world(world)?;
     let Some(root) = read_dat(&world.join("level.dat")) else {
         return Ok(None);
     };
@@ -7098,9 +7111,14 @@ mod tests {
         let world = guarded_world("newer", super::DATA_VERSION + 1);
         let before = std::fs::read(world.join("level.dat")).unwrap();
         let err = super::guard_world_version(&world).unwrap_err().to_string();
-        assert!(err.contains("newer version of Minecraft (26.4)"), "{err}");
+        assert!(err.contains("saved by Minecraft 26.4, which is newer"), "{err}");
         assert_eq!(std::fs::read(world.join("level.dat")).unwrap(), before);
         assert!(!world.parent().unwrap().parent().unwrap().join("backups").exists());
+        // Edit World's writes refuse it too.
+        let saves = world.parent().unwrap();
+        assert!(crate::title::world_management::rename(saves, "World", "Renamed").is_err());
+        assert_eq!(std::fs::read(world.join("level.dat")).unwrap(), before);
+        assert!(!super::newer_world_message("").contains("()"));
         let _ = std::fs::remove_dir_all(world.parent().unwrap().parent().unwrap());
     }
     #[test]

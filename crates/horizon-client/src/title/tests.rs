@@ -2084,7 +2084,6 @@ fn a_customized_world_asks_for_a_backup_before_it_opens() {
     assert!(matches!(
         f.title.mode,
         Mode::BackupBeforeUpgrade {
-            downgrade: None,
             stem: Some(StemIssue::Customized),
             ..
         }

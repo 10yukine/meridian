@@ -475,14 +475,11 @@ impl Title {
                     centered(atlas, batch, line, text_top + i as f32 * 9.0, u32::MAX);
                 }
             }
-            Mode::BackupBeforeUpgrade {
-                downgrade, stem, ..
-            } => {
+            Mode::BackupBeforeUpgrade { stem, .. } => {
                 crate::ui::menu_background(batch, atlas, 0.0, 0.0, w, h, false);
                 phases(crate::screen_draw::RenderPhase::Background, batch);
-                // BackupStatus.DOWNGRADE is severe: its question is red (-2142128).
-                let (question, warning, color) = match (downgrade, stem) {
-                    (None, Some(StemIssue::Customized)) => (
+                let (question, warning) = match stem {
+                    Some(StemIssue::Customized) => (
                         lang::get_or(
                             "selectWorld.backupQuestion.customized",
                             "Customized worlds are no longer supported",
@@ -491,9 +488,8 @@ impl Title {
                             "selectWorld.backupWarning.customized",
                             "Unfortunately, we do not support customized worlds in this version of Minecraft. We can still load this world and keep everything the way it was, but any newly generated terrain will no longer be customized. We're sorry for the inconvenience!",
                         ),
-                        u32::MAX,
                     ),
-                    (None, Some(StemIssue::Experimental)) => (
+                    Some(StemIssue::Experimental) => (
                         lang::get_or(
                             "selectWorld.backupQuestion.experimental",
                             "Worlds using Experimental Settings are not supported",
@@ -502,21 +498,8 @@ impl Title {
                             "selectWorld.backupWarning.experimental",
                             "This world uses experimental settings that could stop working at any time. We cannot guarantee it will load or work. Here be dragons!",
                         ),
-                        u32::MAX,
                     ),
-                    (Some(version), _) => (
-                        lang::get_or(
-                            "selectWorld.backupQuestion.downgrade",
-                            "Downgrading a world is not supported",
-                        ),
-                        translate(
-                            "selectWorld.backupWarning.downgrade",
-                            "This world was last played in version %s; you are on version %s. Downgrading a world could cause corruption - we cannot guarantee that it will load or work. If you still want to continue, please make a backup.",
-                            &[version, &crate::save::VERSION_NAME],
-                        ),
-                        rgba(223, 80, 80, 255),
-                    ),
-                    (None, None) => (
+                    None => (
                         lang::get_or(
                             "selectWorld.backupQuestion.file_fixing_required",
                             "Create a backup before upgrading this world?",
@@ -525,13 +508,12 @@ impl Title {
                             "selectWorld.backupWarning.file_fixing_required",
                             "This world needs to be upgraded before you can play it. We strongly suggest creating a backup before continuing in case you experience world corruption.",
                         ),
-                        u32::MAX,
                     ),
                 };
                 let lines = wrapped(atlas, &warning, w - 50.0);
                 self.message_lines.set(lines.len());
                 // BackupConfirmScreen.extractRenderState: the title at 50, the text from 70.
-                centered(atlas, batch, &question, 50.0, color);
+                centered(atlas, batch, &question, 50.0, u32::MAX);
                 for (i, line) in lines.iter().enumerate() {
                     centered(atlas, batch, line, 70.0 + i as f32 * 9.0, u32::MAX);
                 }

@@ -285,13 +285,12 @@ pub enum Mode {
     Backup {
         world: WorldEntry,
     },
-    /// BackupConfirmScreen over a world whose file fixes are due, or, with `downgrade`
-    /// (the saved version's name), over a world saved by a newer version.
+    /// BackupConfirmScreen over a world whose file fixes are due or, with `stem`,
+    /// `WorldOpenFlows.askForBackup` over a customized or experimental world
+    /// (`openWorldCheckWorldStemCompatibility`). A world saved by a newer version is refused,
+    /// never asked about.
     BackupBeforeUpgrade {
         world: WorldEntry,
-        downgrade: Option<String>,
-        /// With neither of the above: `WorldOpenFlows.askForBackup` over a customized or
-        /// experimental world (`openWorldCheckWorldStemCompatibility`).
         stem: Option<StemIssue>,
     },
     /// EditWorldScreen's Optimize World: BackupConfirmScreen with the Erase Cached Data box.
@@ -1597,7 +1596,6 @@ impl Title {
         if crate::save::needs_file_fixes(&self.saves.join(&world.folder)) {
             self.set_mode(Mode::BackupBeforeUpgrade {
                 world,
-                downgrade: None,
                 stem: None,
             });
             return Action::None;
@@ -1633,7 +1631,6 @@ impl Title {
             if let Some(stem) = issue {
                 self.set_mode(Mode::BackupBeforeUpgrade {
                     world,
-                    downgrade: None,
                     stem: Some(stem),
                 });
                 return Action::None;
@@ -2024,19 +2021,13 @@ impl Title {
                 ]),
             ),
             // BackupConfirmScreen narrates its title, the question.
-            Mode::BackupBeforeUpgrade { downgrade, .. } => {
-                let question = match downgrade {
-                    Some(_) => get(
-                        "selectWorld.backupQuestion.downgrade",
-                        "Downgrading a world is not supported",
-                    ),
-                    None => get(
-                        "selectWorld.backupQuestion.file_fixing_required",
-                        "Create a backup before upgrading this world?",
-                    ),
-                };
-                ScreenInfo::new("backup_confirm", question)
-            }
+            Mode::BackupBeforeUpgrade { .. } => ScreenInfo::new(
+                "backup_confirm",
+                get(
+                    "selectWorld.backupQuestion.file_fixing_required",
+                    "Create a backup before upgrading this world?",
+                ),
+            ),
             // EditWorldScreen's Optimize World: a BackupConfirmScreen, which
             // narrates its title.
             Mode::OptimizeConfirm { .. } => ScreenInfo::new(

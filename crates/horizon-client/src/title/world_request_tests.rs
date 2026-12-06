@@ -6,7 +6,7 @@ use horizon_core::nbt::Tag;
 use std::fs;
 use winit::keyboard::KeyCode;
 
-/// Writes `folder`'s level.dat as a save from a newer version: Play's downgrade backup question is due.
+/// Writes `folder`'s level.dat as a save from a newer version: Play refuses it.
 fn write_newer(f: &Fixture, folder: &str) {
     crate::save::write_dat(
         &f.title.saves.join(folder).join("level.dat"),
