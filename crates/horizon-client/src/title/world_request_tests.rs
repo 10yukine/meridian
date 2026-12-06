@@ -109,7 +109,7 @@ fn yes_after_the_save_went_away_opens_nothing_and_creates_nothing() {
 }
 
 #[test]
-fn yes_keeps_the_backup_question_play_asks_for_a_newer_save() {
+fn yes_keeps_the_refusal_play_gives_for_a_newer_save() {
     let mut f = Fixture::new();
     f.world("Newer", "Newer");
     write_newer(&f, "Newer");
@@ -117,8 +117,8 @@ fn yes_keeps_the_backup_question_play_asks_for_a_newer_save() {
     assert_eq!(f.click("Yes"), Action::None);
     assert!(matches!(
         f.title.mode,
-        Mode::BackupBeforeUpgrade {
-            downgrade: Some(_),
+        Mode::Error {
+            alert: Some(Alert::Incompatible),
             ..
         }
     ));
@@ -214,9 +214,20 @@ fn an_alert_after_yes_returns_to_main_not_to_the_question_when_the_title_is_gate
 #[test]
 fn a_backup_question_after_yes_escapes_to_main_not_to_the_world_list() {
     let mut f = Fixture::new();
-    f.world("Newer", "Newer");
-    write_newer(&f, "Newer");
-    assert!(f.title.ask_world_request("Newer", "Clock Mod".into()));
+    f.world("Old", "Old");
+    // DataVersion 4000 is below the file fixes (4899): the open asks for a backup first.
+    crate::save::write_dat(
+        &f.title.saves.join("Old").join("level.dat"),
+        Tag::compound([(
+            "Data",
+            Tag::compound([
+                ("LevelName", Tag::String("Old".into())),
+                ("DataVersion", Tag::Int(4000)),
+            ]),
+        )]),
+    )
+    .unwrap();
+    assert!(f.title.ask_world_request("Old", "Clock Mod".into()));
     assert_eq!(f.click("Yes"), Action::None);
     assert!(matches!(f.title.mode, Mode::BackupBeforeUpgrade { .. }));
     f.title.escape();
