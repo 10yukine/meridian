@@ -2120,7 +2120,7 @@ impl<'a> Tints<'a> {
                 for wx in x_min..=x_max {
                     let (rx, rz) = (wx.div_euclid(16) - cx + 1, wz.div_euclid(16) - cz + 1);
                     let biome = if (0..3).contains(&rx) && (0..3).contains(&rz) {
-                        region[rz as usize][rx as usize].map_or(self.plains, |c| {
+                        self.region[rz as usize][rx as usize].map_or(self.plains, |c| {
                             c.biome(wx & 15, wy, wz & 15)
                         })
                     } else {
