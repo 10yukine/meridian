@@ -4957,11 +4957,10 @@ impl Game<'_> {
     /// `onProjectileHit` of chorus flowers, decorated pots and speleothems
     /// (pointed dripstone, sulfur spikes): an impact projectile
     /// (`#impact_projectiles`) breaks the block when `Projectile.mayInteract`
-    /// and `Projectile.mayBreak` allow it, which takes the
-    /// `projectiles_can_break_blocks` rule and a shooter that may break blocks
-    /// (`canBreakBlockInAdventureMode`: a resolved mob's arrow needs its
-    /// actual projectile predicate and mob_griefing). Other owner/kind paths
-    /// retain their existing policy. A pot is cracked first (flags 260).
+    /// and `Projectile.mayBreak` (`ownerCanBreakBlock`, 26.4) allow it, which
+    /// requires `projectiles_can_break_blocks`, `mob_griefing` for non-player
+    /// owners (`mayInteract`), and either non-Adventure mode or a matching
+    /// `can_break` predicate for players. A pot is cracked first (flags 260).
     fn projectile_breaks_block(&mut self, p: &Projectile, pos: [i32; 3]) {
         use horizon_client::command::args::GameMode;
         let impact = matches!(
@@ -4978,23 +4977,30 @@ impl Game<'_> {
                 | ProjectileKind::BreezeWindCharge
         );
         use horizon_client::arrows::OwnerLookup;
+        let can_break_matches = p
+            .arrow
+            .as_ref()
+            .and_then(|a| a.can_break.as_ref())
+            .is_some_and(|predicate| {
+                super::game_mode::projectile_predicate_supported(predicate)
+                    && self.adventure_predicate_at(predicate, pos)
+            });
+        let mob_griefing = self
+            .ui
+            .rules
+            .bool_at(horizon_client::gamerules::vanilla::MOB_GRIEFING);
         let shooter_may_break = match p.owner {
-            Some(Who::Player) => self.mode != GameMode::Adventure,
-            Some(Who::Mob(_)) => {
-                matches!(p.kind, ProjectileKind::Arrow { .. })
-                    && self
-                        .ui
-                        .rules
-                        .bool_at(horizon_client::gamerules::vanilla::MOB_GRIEFING)
-                    && p.arrow
-                        .as_ref()
-                        .and_then(|a| a.can_break.as_ref())
-                        .is_some_and(|predicate| {
-                            super::game_mode::projectile_predicate_supported(predicate)
-                                && self.adventure_predicate_at(predicate, pos)
-                        })
+            Some(Who::Player) => self.mode != GameMode::Adventure || can_break_matches,
+            Some(Who::Mob(_)) => mob_griefing,
+            None => {
+                if p.owner_uuid.is_some_and(|u| self.non_player_entity(u)) {
+                    mob_griefing
+                } else {
+                    // ponytail: unowned projectiles check server defaultGameType != Adventure
+                    // in vanilla; integrated/local worlds here default to Survival/Creative.
+                    true
+                }
             }
-            None => !p.owner_uuid.is_some_and(|u| self.non_player_entity(u)),
         };
         if !impact
             || !shooter_may_break
@@ -10244,8 +10250,8 @@ mod loaded_mob_arrow_permission_tests {
             let mut missing = Vec::new();
             for (n, predicate, griefing, breaks) in [
                 (1, Some("chorus_flower"), true, true),
-                (2, Some("stone"), true, false),
-                (3, None, true, false),
+                (2, Some("stone"), true, true),
+                (3, None, true, true),
                 (4, Some("chorus_flower"), false, false),
                 (5, Some("stone"), false, false),
                 (6, None, false, false),
