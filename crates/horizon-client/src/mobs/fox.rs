@@ -557,7 +557,7 @@ pub fn finish_ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
         let at = [m.position.x, m.position.y, m.position.z];
         events.push(MobEvent::Sound("entity.fox.aggro", at, 1.0, 1.0));
     }
-    // Faceplanted: crumbs of the snow now and then (level event 2001).
+    // Faceplanted: crumbs of the block now and then (`LevelEvent.playParticlesAndSoundDestroyBlock`).
     if flag(m, FACEPLANTED) && m.random.next_float() < 0.2 {
         let at = [
             m.position.x.floor() as i32,
@@ -565,12 +565,16 @@ pub fn finish_ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
             m.position.z.floor() as i32,
         ];
         events.push(MobEvent::LevelEvent {
-            id: 2001,
+            id: destroy_block_level_event_id(m.silent),
             pos: at,
             data: w.world.block(at[0], at[1], at[2]).0 as i32,
         });
     }
     client_tick(m);
+}
+/// `LevelEvent.playParticlesAndSoundDestroyBlock` (26.4): `2014` when silent, `2001` otherwise.
+fn destroy_block_level_event_id(silent: bool) -> i32 {
+    if silent { 2014 } else { 2001 }
 }
 /// `Fox.aiStep` before the living step: a sleeping or immobile fox takes no input.
 pub fn pre_ai_step(m: &mut Mob) {
@@ -2430,5 +2434,10 @@ mod defend_tests {
             },
         );
         assert!(ran, "vanilla data is missing");
+    }
+    #[test]
+    fn faceplant_destroy_event_uses_2014_when_silent() {
+        assert_eq!(destroy_block_level_event_id(false), 2001);
+        assert_eq!(destroy_block_level_event_id(true), 2014);
     }
 }

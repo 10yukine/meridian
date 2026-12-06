@@ -3444,13 +3444,11 @@ impl Game<'_> {
                     source,
                 } => self.mob_vibration_particle(source, from, to, ticks),
                 MobEvent::DigParticles { at } => self.warden_dig_particles(at),
-                MobEvent::BlockBreakEffect { pos, block } => {
-                    // Turtle.aiStep broadcasts LevelEvent 2001, not the
-                    // particles themselves: the event carries the particles and
-                    // the sand's break sound, and reaches the clients the same
-                    // way a broken block's does.
+                MobEvent::BlockBreakEffect { pos, block, silent } => {
+                    // Turtle.aiStep broadcasts `LevelEvent.playParticlesAndSoundDestroyBlock`
+                    // (2014 particles-only when silent in 26.4, else 2001).
                     let state = self.world.block(block[0], block[1], block[2]);
-                    self.level_event_at(2001, pos, state.0 as i32);
+                    self.level_event_at(if silent { 2014 } else { 2001 }, pos, state.0 as i32);
                 }
                 MobEvent::Darkness { at, radius } => self.apply_darkness(at, radius),
                 MobEvent::CreakingHurt {

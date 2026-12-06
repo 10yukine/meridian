@@ -183,6 +183,7 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
             events.push(MobEvent::BlockBreakEffect {
                 pos: at,
                 block: below,
+                silent: m.silent,
             });
             // Turtle.aiStep: `gameEvent(GameEvent.ENTITY_ACTION)` after the level event.
             events.push(MobEvent::GameEvent {
@@ -769,6 +770,42 @@ mod tests {
             assert_eq!(lr.random().state(), level.state());
             assert_eq!(m.random.state(), own.state());
         });
+        assert!(ran, "vanilla data is missing");
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn digging_turtle_forwards_silent_flag_for_block_break_effect() {
+        let ran = crate::mobs::world::with_built_test_world(
+            &[],
+            |world, registry| {
+                world
+                    .chunks
+                    .insert((0, 0), std::sync::Arc::new(crate::chunk::Chunk::empty(0, 0)));
+                world
+                    .set(0, 63, 0, registry.default_state("minecraft:sand").unwrap())
+                    .unwrap();
+            },
+            |w, _| {
+                for silent in [false, true] {
+                    let mut m = strolling_turtle();
+                    m.position = Vec3::new(0.5, 64.0, 0.5);
+                    m.silent = silent;
+                    m.extra.flag2 = true;
+                    m.extra.counter = 5;
+                    let mut events = Vec::new();
+                    ai_step(&mut m, w, &mut events);
+                    assert!(events.iter().any(|e| matches!(
+                        e,
+                        MobEvent::BlockBreakEffect {
+                            pos: [0, 64, 0],
+                            block: [0, 63, 0],
+                            silent: s,
+                        } if *s == silent
+                    )));
+                }
+            },
+        );
         assert!(ran, "vanilla data is missing");
     }
 }

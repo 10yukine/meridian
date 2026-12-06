@@ -2531,11 +2531,12 @@ pub enum MobEvent {
         mob: u32,
         target: Who,
     },
-    /// `LevelEvent.PARTICLES_DESTROY_BLOCK` (2001) at `pos` for the block at
-    /// `block`: a turtle's digging.
+    /// `LevelEvent.playParticlesAndSoundDestroyBlock` (`2014` if `silent`,
+    /// else `2001`) at `pos` for the block at `block`: a turtle's digging.
     BlockBreakEffect {
         pos: [i32; 3],
         block: [i32; 3],
+        silent: bool,
     },
     /// `Warden.applyDarknessAround`: darkness for survival players nearby.
     Darkness {
