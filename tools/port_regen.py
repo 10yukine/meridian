@@ -83,12 +83,9 @@ def pin(root, version_json):
 def link(target, link_path):
     link_path.parent.mkdir(parents=True, exist_ok=True)
     if link_path.is_symlink() or link_path.exists():
-        if (link_path.is_symlink() and Path(os.readlink(link_path)) == target) or not target.exists()                 or getattr(link_path, "is_junction", lambda: False)():
+        if link_path.is_junction() or (link_path.is_symlink() and Path(os.readlink(link_path)) == target):
             return
         raise SystemExit(f"{link_path} exists and is not a link to {target}; remove it")
-    if not target.exists():  # no shared copy on this machine: the step that needs it (lab.py prepare) fills the directory
-        link_path.mkdir()
-        return
     try:
         link_path.symlink_to(target)
     except OSError:  # Windows without the symlink privilege: a junction needs none
@@ -116,7 +113,10 @@ def prepare_local(root, version, found, store):
     local = root / ".local"
     if local.is_symlink():
         raise SystemExit(f"{local} links to a shared directory; a candidate needs its own")
-    link(shared / "tools", local / "tools")
+    if (shared / "tools").exists():
+        link(shared / "tools", local / "tools")
+    else:  # no shared copy on this machine: lab.py prepare downloads the pinned tools here
+        (local / "tools").mkdir(parents=True, exist_ok=True)
     link(found["reports"], local / "datagen" / "out" / "reports")
     jars = found["client"].parent
     if jars.parent.name == version and (jars.parent / "prepared.json").exists() and store not in jars.parents:
