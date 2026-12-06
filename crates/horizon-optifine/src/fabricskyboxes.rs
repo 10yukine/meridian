@@ -76,13 +76,15 @@ impl FabricSkyLayer {
 
         let kind = root.get("type")?.as_str()?.trim();
         let kind = kind.strip_prefix("fabricskyboxes:").unwrap_or(kind);
-        let textures = root.get("textures")?;
         let (source, primary_source) = match kind {
             "single-sprite-square-textured" => {
-                let path = resolve_texture(textures.as_str()?)?;
+                // The real key is the singular `texture`; `textures` is accepted too.
+                let texture = root.get("texture").or_else(|| root.get("textures"))?;
+                let path = resolve_texture(texture.as_str()?)?;
                 (SkyTexture::Grid3x2(path.clone()), path)
             }
             "square-textured" => {
+                let textures = root.get("textures")?;
                 let bottom = resolve_texture(textures.get("bottom")?.as_str()?)?;
                 let top = resolve_texture(textures.get("top")?.as_str()?)?;
                 let south = resolve_texture(textures.get("south")?.as_str()?)?;
@@ -117,7 +119,7 @@ impl FabricSkyLayer {
             .unwrap_or(false);
         let rotation = props.and_then(|p| p.get("rotation"));
         let speed = rotation
-            .and_then(|r| r.get("speed"))
+            .and_then(|r| r.get("rotationSpeed").or_else(|| r.get("speed")))
             .and_then(as_f32)
             .filter(|s| s.is_finite())
             .unwrap_or(1.0);
@@ -510,6 +512,22 @@ mod tests {
             biome: "minecraft:desert",
             y: 100,
         }));
+    }
+
+    #[test]
+    fn single_sprite_accepts_singular_texture_and_rotation_speed() {
+        let json = r#"{
+            "schemaVersion": 2,
+            "type": "fabricskyboxes:single-sprite-square-textured",
+            "texture": "fabricskyboxes:sky/day.png",
+            "properties": { "shouldRotate": true, "rotation": { "rotationSpeed": 2.5 } }
+        }"#;
+        let parsed = FabricSkyLayer::parse("assets/fabricskyboxes/sky/day.json", json).unwrap();
+        assert_eq!(
+            parsed.source,
+            SkyTexture::Grid3x2("assets/fabricskyboxes/sky/day.png".to_owned())
+        );
+        assert_eq!(parsed.layer.speed, 2.5);
     }
 
     #[test]
