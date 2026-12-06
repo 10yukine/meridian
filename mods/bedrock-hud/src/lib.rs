@@ -6,7 +6,7 @@ use mod_api::{
 };
 use std::sync::{
     Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 mod layout;
@@ -21,6 +21,7 @@ pub struct Mod {
     activity: Mutex<Activity>,
     pending_close: AtomicBool,
     pending_submit: AtomicBool,
+    top_left_bottom: AtomicU32,
 }
 
 #[derive(Default)]
@@ -132,6 +133,7 @@ impl Hooks for Mod {
         if !host.playing() {
             return;
         }
+        let stack_bottom = f32::from_bits(self.top_left_bottom.load(Ordering::Relaxed));
         let coordinates = coordinates_shown(host);
         let doll = host.setting_bool(DOLL).unwrap_or(false);
         let hud = BedrockHudLayout::compute(
@@ -141,7 +143,11 @@ impl Hooks for Mod {
             doll,
             coordinates,
         );
-        *event.top = Some(hud.chat_top);
+        *event.top = Some(BedrockHudLayout::chat_top_with_stack(
+            hud.chat_top,
+            stack_bottom,
+            event.gui_height,
+        ));
         *event.left = Some(hud.chat_left);
         *event.max_width = Some(hud.unfocused_chat_max_width);
         *event.bottom_margin = None;
@@ -154,24 +160,65 @@ impl Hooks for Mod {
 
     fn render_gui_post(&self, host: &dyn ClientHost, event: &mut RenderGuiPostEvent<'_>) {
         if chat_mode_enabled(host) && chat_screen_open(host) {
+            self.top_left_bottom.store(0, Ordering::Relaxed);
             return;
         }
         if !host.playing() {
             *self.activity.lock().unwrap_or_else(|e| e.into_inner()) = Activity::default();
+            self.top_left_bottom.store(0, Ordering::Relaxed);
             return;
         }
         let Some(player) = host.local_player() else {
             *self.activity.lock().unwrap_or_else(|e| e.into_inner()) = Activity::default();
+            self.top_left_bottom.store(0, Ordering::Relaxed);
             return;
         };
         let entity = player.entity();
         if !host.native_corner_shown(Corner::TopLeft) {
+            self.top_left_bottom.store(0, Ordering::Relaxed);
             return;
         }
         let doll_enabled = host.setting_bool(DOLL).unwrap_or(false);
         let coords_enabled = coordinates_shown(host);
-        let (doll_rect, position_x, position_y) =
-            BedrockHudLayout::top_left(host.safe_insets(), doll_enabled);
+
+        let coords_text = if coords_enabled {
+            if let Some([x, y, z]) = host.camera_entity().unwrap_or(entity).position(host) {
+                let text = Text::translate(
+                    "meridian_bedrock_hud.position",
+                    vec![
+                        Text::literal(format!("{}", x.floor() as i64)),
+                        Text::literal(format!("{}", y.floor() as i64)),
+                        Text::literal(format!("{}", z.floor() as i64)),
+                    ],
+                );
+                if let Ok(text) = host.text_string(&text) {
+                    let width = event.draw.text_width(&text);
+                    let box_w = width + 8.0;
+                    Some((text, box_w))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let placement = BedrockHudLayout::place_top_left(
+            host.safe_insets(),
+            doll_enabled,
+            coords_text.as_ref().map(|(_, w)| *w),
+            |w, h| event.corners.place(Corner::TopLeft, w, h),
+        );
+
+        let stored_bottom = if doll_enabled || coords_text.is_some() {
+            placement.bottom_y.to_bits()
+        } else {
+            0
+        };
+        self.top_left_bottom.store(stored_bottom, Ordering::Relaxed);
+
         if doll_enabled {
             let pose = entity.pose(host);
             let active = pose != Some("sleeping")
@@ -189,7 +236,7 @@ impl Hooks for Mod {
                 .visible(entity, now, active);
             if visible && pose != Some("sleeping") {
                 let view = GuiEntityView::new(
-                    doll_rect,
+                    placement.doll_rect,
                     20.0,
                     0.0625,
                     GuiEntityLook::Turned {
@@ -202,30 +249,16 @@ impl Hooks for Mod {
         } else {
             *self.activity.lock().unwrap_or_else(|e| e.into_inner()) = Activity::default();
         }
-        if coords_enabled {
-            if let Some([x, y, z]) = host.camera_entity().unwrap_or(entity).position(host) {
-                let text = Text::translate(
-                    "meridian_bedrock_hud.position",
-                    vec![
-                        Text::literal(format!("{}", x.floor() as i64)),
-                        Text::literal(format!("{}", y.floor() as i64)),
-                        Text::literal(format!("{}", z.floor() as i64)),
-                    ],
-                );
-                if let Ok(text) = host.text_string(&text) {
-                    let width = event.draw.text_width(&text);
-                    let box_w = width + 8.0;
-                    event
-                        .draw
-                        .fill([position_x, position_y, box_w, 12.0], 0x90000000);
-                    event.draw.text(
-                        &text,
-                        [position_x + 4.0, position_y + 2.0],
-                        0xffffffff,
-                        true,
-                    );
-                }
-            }
+        if let Some((text, box_w)) = coords_text {
+            event
+                .draw
+                .fill([placement.position_x, placement.position_y, box_w, 12.0], 0x90000000);
+            event.draw.text(
+                &text,
+                [placement.position_x + 4.0, placement.position_y + 2.0],
+                0xffffffff,
+                true,
+            );
         }
     }
 

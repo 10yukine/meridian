@@ -3730,3 +3730,32 @@ fn pack_view_follows_new_profile_and_fits_small_landscape() {
     assert_eq!(screen.profile_pack_files, ["glow.hshader"]);
     assert_hits_fit_without_overlap(&screen, [800, 360], "shaders-small-landscape");
 }
+
+#[test]
+fn shader_empty_labels_name_shader_packs() {
+    assert_eq!(
+        super::mods::empty_pack_installed_label(ProfileContent::Shaders),
+        "No shader packs installed."
+    );
+    assert_eq!(
+        super::mods::empty_pack_installed_label(ProfileContent::Packs),
+        "No packs installed."
+    );
+    assert_eq!(
+        super::mods::empty_pack_installed_label(ProfileContent::Mods),
+        "No packs installed."
+    );
+
+    assert_eq!(
+        super::mods::empty_pack_matched_label(ProfileContent::Shaders),
+        "No shader packs matched."
+    );
+    assert_eq!(
+        super::mods::empty_pack_matched_label(ProfileContent::Packs),
+        "No packs matched."
+    );
+    assert_eq!(
+        super::mods::empty_pack_matched_label(ProfileContent::Mods),
+        "No packs matched."
+    );
+}
