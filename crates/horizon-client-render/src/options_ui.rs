@@ -1510,6 +1510,7 @@ pub enum Page {
     PackOptions,
     /// Horizon's graphics settings (`graphics_ui`).
     Graphics,
+    GraphicsPerformance,
     GraphicsAdvanced,
     GraphicsHdr,
     /// HDR calibration, full screen (`calibration`).
@@ -2474,6 +2475,7 @@ impl OptionsUi {
     fn graphics_page(page: Page) -> Option<crate::graphics_ui::Page> {
         match page {
             Page::Graphics => Some(crate::graphics_ui::Page::General),
+            Page::GraphicsPerformance => Some(crate::graphics_ui::Page::Performance),
             Page::GraphicsAdvanced => Some(crate::graphics_ui::Page::Advanced),
             Page::GraphicsHdr => Some(crate::graphics_ui::Page::Hdr),
             _ => None,
@@ -2503,7 +2505,7 @@ impl OptionsUi {
             Page::BrowseShaders => "horizon.shader.browse",
             Page::ShaderOptions => "horizon.pages.shader_options",
             Page::PackOptions => "horizon.pack.options.title",
-            Page::Graphics | Page::GraphicsAdvanced | Page::GraphicsHdr | Page::HdrCalibration => {
+            Page::Graphics | Page::GraphicsPerformance | Page::GraphicsAdvanced | Page::GraphicsHdr | Page::HdrCalibration => {
                 "options.videoTitle"
             }
             Page::Controller | Page::PadBinds => "horizon.pages.controller",

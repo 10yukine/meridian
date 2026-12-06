@@ -1202,6 +1202,7 @@ impl Game<'_> {
                     "mods" => Page::Mods,
                     "shader-packs" => Page::ShaderPacks,
                     "graphics" => Page::Graphics,
+                    "graphics-performance" => Page::GraphicsPerformance,
                     "graphics-advanced" => Page::GraphicsAdvanced,
                     "graphics-hdr" => Page::GraphicsHdr,
                     "extras" => Page::Extras,
