@@ -1372,7 +1372,7 @@ impl Chunk {
                             let qx = (q[0] - cx * 4).clamp(0, 3);
                             let qz = (q[2] - cz * 4).clamp(0, 3);
                             let qy = (q[1] - (min_y >> 2)).clamp(0, sections.len() as i32 * 4 - 1);
-                            let val = sections[(qy >> 2) as usize].get(((qy & 3) as usize << 4 | (qz as usize) << 2 | (qx as usize)) as usize); // ponytail: qx/qz clamp to 0..=3 when upscaling a single column without neighboring chunks loaded.
+                            let val = sections[(qy >> 2) as usize].get(((qy & 3) as usize) << 4 | (qz as usize) << 2 | (qx as usize)); // ponytail: qx/qz clamp to 0..=3 when upscaling a single column without neighboring chunks loaded.
                             blocks[(ly << 8 | lz << 4 | lx) as usize] = val;
                         }
                     }
