@@ -20,8 +20,11 @@ pub enum Kind {
     /// `Strategy.createForBlockStates`: 4096 entries, linear palettes up to 4
     /// bits and hash-map palettes from 5 to 8.
     Blocks,
-    /// `Strategy.createForBiomes`: 64 entries, linear palettes up to 3 bits.
+    /// `Strategy.createForBiomes`: 4096 entries, linear palettes up to 4 bits
+    /// and hash-map palettes from 5 to 8.
     Biomes,
+    /// `Strategy.createForNoiseBiomes`: 64 entries, linear palettes up to 3 bits.
+    NoiseBiomes,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Strategy {
@@ -50,10 +53,17 @@ impl Strategy {
             global_bits,
         }
     }
+    pub const fn noise_biomes(global_bits: u8) -> Self {
+        Self {
+            kind: Kind::NoiseBiomes,
+            global_bits,
+        }
+    }
     pub const fn entries(self) -> usize {
         match self.kind {
             Kind::Blocks => 4096,
-            Kind::Biomes => 64,
+            Kind::Biomes => 4096,
+            Kind::NoiseBiomes => 64,
         }
     }
     fn config(self, bits: u8) -> Config {
@@ -61,7 +71,8 @@ impl Strategy {
             (_, 0) => Config::Single,
             (Kind::Blocks, 1..=4) => Config::List(4),
             (Kind::Blocks, 5..=8) => Config::List(bits),
-            (Kind::Biomes, 1..=3) => Config::List(bits),
+            (Kind::Biomes, 1..=8) => Config::List(bits),
+            (Kind::NoiseBiomes, 1..=3) => Config::List(bits),
             _ => Config::Global,
         }
     }
@@ -1142,6 +1153,7 @@ mod tests {
         assert_eq!(budget_a.used(), 0);
     }
     const BIOMES: Strategy = Strategy::biomes(7);
+    const NOISE_BIOMES: Strategy = Strategy::noise_biomes(7);
 
     #[test]
     fn locate_matches_division_for_every_width() {
@@ -1289,7 +1301,7 @@ mod tests {
         for n in 1..=300u32 {
             assert_eq!(c.get(n as usize), n);
         }
-        let mut b = PalettedContainer::new(BIOMES, 3);
+        let mut b = PalettedContainer::new(NOISE_BIOMES, 3);
         for n in 1..=9u32 {
             b.set(n as usize, n + 3);
             let want = match n + 1 {
@@ -1298,12 +1310,35 @@ mod tests {
                 5..=8 => 3,
                 _ => 7,
             };
-            assert_eq!(b.bits(), want, "after {n} biomes");
+            assert_eq!(b.bits(), want, "after {n} noise biomes");
+        }
+        let mut fb = PalettedContainer::new(BIOMES, 3);
+        for n in 1..=260u32 {
+            fb.set(n as usize, n + 3);
+            let want = match n + 1 {
+                2 => 1,
+                3..=4 => 2,
+                5..=8 => 3,
+                9..=16 => 4,
+                17..=32 => 5,
+                33..=64 => 6,
+                65..=128 => 7,
+                129..=256 => 8,
+                _ => 7,
+            };
+            assert_eq!(fb.bits(), want, "after {n} biomes");
         }
     }
     #[test]
     fn matches_a_plain_array_under_random_edits() {
-        for (strategy, distinct) in [(BLOCKS, 700u64), (BLOCKS, 12), (BIOMES, 9), (BIOMES, 3)] {
+        for (strategy, distinct) in [
+            (BLOCKS, 700u64),
+            (BLOCKS, 12),
+            (BIOMES, 9),
+            (BIOMES, 3),
+            (NOISE_BIOMES, 9),
+            (NOISE_BIOMES, 3),
+        ] {
             let entries = strategy.entries();
             let mut state = 0x1234_5678_9ABC_DEF1u64;
             let mut c = PalettedContainer::new(strategy, 5);
@@ -1359,6 +1394,9 @@ mod tests {
             (BIOMES, 2),
             (BIOMES, 3),
             (BIOMES, 5),
+            (NOISE_BIOMES, 2),
+            (NOISE_BIOMES, 3),
+            (NOISE_BIOMES, 5),
         ] {
             let entries = strategy.entries();
             let mut c = PalettedContainer::new(strategy, 0);
@@ -1427,7 +1465,8 @@ mod tests {
         assert!(PalettedContainer::from_wire(BLOCKS, 4, vec![1, 2], vec![0x3333; 256]).is_err());
         assert!(PalettedContainer::from_wire(BLOCKS, 4, vec![], vec![0; 256]).is_err());
         assert!(PalettedContainer::from_wire(BLOCKS, 0, vec![1, 2], vec![]).is_err());
-        assert!(PalettedContainer::from_wire(BIOMES, 2, vec![1, 2, 3, 4, 5], vec![0; 4]).is_err());
+        assert!(PalettedContainer::from_wire(NOISE_BIOMES, 2, vec![1, 2, 3, 4, 5], vec![0; 4]).is_err());
+        assert!(PalettedContainer::from_wire(BIOMES, 2, vec![1, 2, 3, 4, 5], vec![0; 128]).is_err());
         assert!(PalettedContainer::from_wire(BLOCKS, 0, vec![9], vec![]).is_ok());
     }
     /// Every word of every width against the entry-at-a-time scan, over
@@ -1467,11 +1506,11 @@ mod tests {
             }
         }
         let mut state = 0x2545_F491_4F6C_DD1Du64;
-        for strategy in [BLOCKS, BIOMES] {
+        for strategy in [BLOCKS, BIOMES, NOISE_BIOMES] {
             let entries = strategy.entries();
             let max_len = match strategy.kind {
-                Kind::Blocks => 256,
-                Kind::Biomes => 8,
+                Kind::Blocks | Kind::Biomes => 256,
+                Kind::NoiseBiomes => 8,
             };
             for len in 2..=max_len {
                 let bits = match strategy.config(ceil_log2(len)) {
@@ -1589,7 +1628,7 @@ mod tests {
                 (a, b) => panic!("loader disagreement: {a:?} vs {b:?}"),
             }
         }
-        for strategy in [BLOCKS, BIOMES] {
+        for strategy in [BLOCKS, BIOMES, NOISE_BIOMES] {
             for len in [
                 0, 1, 2, 3, 4, 5, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255,
                 256, 257, 511, 512, 513, 1023, 1024, 1025, 2047, 2048, 2049, 4096, 4097,
@@ -1889,7 +1928,8 @@ mod tests {
         let mut dead = PalettedContainer::new(BLOCKS, 5);
         dead.set(100, 9);
         dead.set(100, 5);
-        let biomes: Vec<u32> = (0..64).map(|i| (i % 6) as u32 * 2).collect();
+        let biomes: Vec<u32> = (0..4096).map(|i| (i % 6) as u32 * 2).collect();
+        let noise_biomes: Vec<u32> = (0..64).map(|i| (i % 6) as u32 * 2).collect();
         vec![
             ("single", PalettedContainer::new(BLOCKS, 5)),
             ("dead slot", dead),
@@ -1900,6 +1940,10 @@ mod tests {
             ),
             ("global uniform", global_uniform(3000)),
             ("biomes", PalettedContainer::from_values(BIOMES, &biomes)),
+            (
+                "noise_biomes",
+                PalettedContainer::from_values(NOISE_BIOMES, &noise_biomes),
+            ),
         ]
     }
     #[test]

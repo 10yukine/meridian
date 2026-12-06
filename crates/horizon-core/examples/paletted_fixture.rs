@@ -86,10 +86,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut out = io::BufWriter::new(fs::File::create(&args[2])?);
     for line in fs::read_to_string(&args[1])?.lines() {
         let t: Vec<&str> = line.split_whitespace().collect();
-        let strategy = if t[1] == "blocks" {
-            Strategy::blocks(16)
-        } else {
-            Strategy::biomes(7)
+        let strategy = match t[1] {
+            "blocks" => Strategy::blocks(16),
+            "noise_biomes" => Strategy::noise_biomes(7),
+            _ => Strategy::biomes(16),
         };
         let mut c = PalettedContainer::new(strategy, t[2].parse()?);
         let every: usize = t[3].parse()?;

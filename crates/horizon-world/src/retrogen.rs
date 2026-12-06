@@ -7,6 +7,107 @@ use {
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetroGen {
+    target_status: ChunkStatus,
+    missing_bedrock: Vec<u64>,
+    statuses_to_rerun: Vec<ChunkStatus>,
+    has_below_zero_retrogen: bool,
+}
+
+impl RetroGen {
+    pub fn new(
+        target_status: ChunkStatus,
+        statuses_to_rerun: Vec<ChunkStatus>,
+        has_below_zero_retrogen: bool,
+        mut missing_bedrock: Vec<u64>,
+    ) -> io::Result<Self> {
+        if target_status == ChunkStatus::Empty {
+            return Err(invalid("retrogen target status cannot be empty"));
+        }
+        while missing_bedrock.last() == Some(&0) {
+            missing_bedrock.pop();
+        }
+        Ok(Self {
+            target_status,
+            missing_bedrock,
+            statuses_to_rerun,
+            has_below_zero_retrogen,
+        })
+    }
+    pub fn target_status(&self) -> ChunkStatus {
+        self.target_status
+    }
+    pub fn statuses_to_rerun(&self) -> &[ChunkStatus] {
+        &self.statuses_to_rerun
+    }
+    pub fn has_below_zero_retrogen(&self) -> bool {
+        self.has_below_zero_retrogen
+    }
+    pub fn needs_biomes(&self) -> bool {
+        self.statuses_to_rerun.contains(&ChunkStatus::Biomes)
+            || self.statuses_to_rerun.contains(&ChunkStatus::NoiseBiomes)
+    }
+    pub fn keeps_light(&self) -> bool {
+        self.target_status >= ChunkStatus::InitializeLight
+            && !self.statuses_to_rerun.contains(&ChunkStatus::InitializeLight)
+    }
+    pub fn from_nbt(tag: &Tag) -> io::Result<Self> {
+        if !matches!(tag, Tag::Compound(_)) {
+            return Err(invalid("retrogen is not a compound"));
+        }
+        let target = ChunkStatus::from_nbt(
+            tag.get("target_status")
+                .ok_or_else(|| invalid("missing retrogen target status"))?,
+        )?;
+        let statuses = match tag.get("statuses_to_rerun") {
+            Some(Tag::List(list)) => {
+                let mut v = Vec::new();
+                for item in list {
+                    v.push(ChunkStatus::from_nbt(item)?);
+                }
+                v
+            }
+            _ => Vec::new(),
+        };
+        let has_below_zero = match tag.get("has_below_zero_retrogen") {
+            Some(Tag::Byte(b)) => *b != 0,
+            Some(Tag::Int(i)) => *i != 0,
+            _ => false,
+        };
+        let words = tag
+            .get("missing_bedrock")
+            .and_then(long_stream)
+            .unwrap_or_default();
+        Self::new(target, statuses, has_below_zero, words)
+    }
+    pub fn to_nbt(&self) -> Tag {
+        let mut fields = vec![
+            ("target_status", self.target_status.to_nbt()),
+            (
+                "statuses_to_rerun",
+                Tag::List(self.statuses_to_rerun.iter().map(|s| s.to_nbt()).collect()),
+            ),
+            (
+                "has_below_zero_retrogen",
+                Tag::Byte(if self.has_below_zero_retrogen { 1 } else { 0 }),
+            ),
+        ];
+        if !self.missing_bedrock.is_empty() {
+            fields.push((
+                "missing_bedrock",
+                Tag::LongArray(
+                    self.missing_bedrock
+                        .iter()
+                        .map(|word| *word as i64)
+                        .collect(),
+                ),
+            ));
+        }
+        Tag::compound(fields)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BelowZeroRetrogen {
     target: ChunkStatus,
     missing_bedrock: Vec<u64>,
@@ -176,5 +277,27 @@ impl<F> RetrogenBiomeResolver<F> {
         } else {
             old_biome([quart[0], 0, quart[2]])
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use horizon_core::nbt::parse_snbt;
+
+    #[test]
+    fn retrogen_round_trips_and_reports_biome_and_light_state() {
+        let tag = parse_snbt(
+            "{target_status: \"minecraft:full\", statuses_to_rerun: [\"minecraft:biomes\"], has_below_zero_retrogen: 1b}",
+        )
+        .unwrap()
+        .0;
+        let retro = RetroGen::from_nbt(&tag).expect("parse retrogen");
+        assert_eq!(retro.target_status(), ChunkStatus::Full);
+        assert_eq!(retro.statuses_to_rerun(), &[ChunkStatus::Biomes]);
+        assert!(retro.has_below_zero_retrogen());
+        assert!(retro.needs_biomes());
+        assert!(retro.keeps_light());
+        assert_eq!(RetroGen::from_nbt(&retro.to_nbt()).unwrap(), retro);
     }
 }

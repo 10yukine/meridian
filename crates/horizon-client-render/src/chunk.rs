@@ -263,6 +263,7 @@ impl Default for ColumnLayout {
 
 /// Biomes are 4x4x4 containers with 16-bit IDs, including saved placeholders.
 pub const BIOME_STRATEGY: Strategy = Strategy::biomes(16);
+pub const NOISE_BIOME_STRATEGY: Strategy = Strategy::noise_biomes(16);
 
 /// Bits of the block states' global palette: 16 for vanilla's 35,723 states
 /// (what vanilla servers and clients send), more when content mods add states
@@ -1290,18 +1291,40 @@ impl Chunk {
     /// the quart y clamped to the column).
     #[inline(always)]
     pub fn biome(&self, x: i32, y: i32, z: i32) -> u16 {
-        let qy = ((y - self.min_y) >> 2).clamp(0, self.sections.len() as i32 * 4 - 1);
-        self.sections[(qy >> 2) as usize]
+        let by = (y - self.min_y).clamp(0, self.sections.len() as i32 * 16 - 1);
+        self.sections[(by >> 4) as usize]
             .biomes
-            .get(((qy & 3) << 4 | ((z & 15) >> 2) << 2 | (x & 15) >> 2) as usize) as u16
+            .get(((by & 15) << 8 | (z & 15) << 4 | (x & 15)) as usize) as u16
+    }
+    /// Sets the biome of a single block.
+    pub fn set_biome(&mut self, x: i32, y: i32, z: i32, biome: u16) {
+        let by = (y - self.min_y).clamp(0, self.sections.len() as i32 * 16 - 1);
+        let section = Arc::make_mut(&mut self.sections[(by >> 4) as usize]);
+        section.biomes.set(
+            ((by & 15) << 8 | (z & 15) << 4 | (x & 15)) as usize,
+            u32::from(biome),
+        );
     }
     /// Sets the biome of one quart cell (`qy` counts from the column's bottom).
     pub fn set_biome_cell(&mut self, qx: i32, qy: i32, qz: i32, biome: u16) {
-        let section = Arc::make_mut(&mut self.sections[(qy >> 2) as usize]);
-        section.biomes.set(
-            ((qy & 3) << 4 | (qz & 3) << 2 | (qx & 3)) as usize,
-            u32::from(biome),
-        );
+        let qy = qy.clamp(0, self.sections.len() as i32 * 4 - 1);
+        let section_index = (qy >> 2) as usize;
+        let base_y = (qy & 3) * 4;
+        let base_z = (qz & 3) * 4;
+        let base_x = (qx & 3) * 4;
+        let section = Arc::make_mut(&mut self.sections[section_index]);
+        for dy in 0..4 {
+            for dz in 0..4 {
+                for dx in 0..4 {
+                    let by = base_y + dy;
+                    let bz = base_z + dz;
+                    let bx = base_x + dx;
+                    section
+                        .biomes
+                        .set((by << 8 | bz << 4 | bx) as usize, u32::from(biome));
+                }
+            }
+        }
     }
 }
 
@@ -1742,6 +1765,9 @@ mod tests {
         assert_eq!(chunk.light(0, -65, 0), 0);
         chunk.set_biome_cell(0, 130 * 4 + 3, 0, 9);
         assert_eq!(chunk.biome(0, 5000, 0), 9);
+        chunk.set_biome(1, -64, 2, 11);
+        assert_eq!(chunk.biome(1, -64, 2), 11);
+        assert_eq!(chunk.biome(0, -64, 2), 0);
     }
 
     #[test]
