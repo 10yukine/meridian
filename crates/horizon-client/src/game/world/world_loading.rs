@@ -169,6 +169,8 @@ impl WorldRequest {
             )
             .into());
         }
+        // A newer world is refused and an older one backed up, before anything writes to it.
+        horizon_client::save::guard_world_version(&save_root)?;
         horizon_client::save::upgrade_older_world_with(&save_root, upgrade)?;
         horizon_client::save::migrate_legacy(&save_root)?;
         let session_lock = horizon_client::save::SessionLock::acquire(&save_root)?;

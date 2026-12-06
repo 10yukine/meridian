@@ -1602,17 +1602,14 @@ impl Title {
             });
             return Action::None;
         }
-        // BackupStatus.DOWNGRADE: a world from a newer version asks for a backup too.
-        if let Some(version) = crate::save::downgraded_from(&self.saves.join(&world.folder)) {
-            let version = if version.is_empty() {
-                lang::get_or("selectWorld.versionUnknown", "unknown")
-            } else {
-                version
-            };
-            self.set_mode(Mode::BackupBeforeUpgrade {
-                world,
-                downgrade: Some(version),
-                stem: None,
+        // BackupStatus.DOWNGRADE: vanilla asks for a backup and opens it anyway; Meridian
+        // refuses a world a newer build saved, since opening it would re-save it in the old format.
+        if let Some(version) = crate::save::saved_by_newer_version(&self.saves.join(&world.folder))
+        {
+            self.set_mode(Mode::Error {
+                message: crate::save::newer_world_message(&version),
+                return_to: Box::new(return_to),
+                alert: Some(Alert::Incompatible),
             });
             return Action::None;
         }
@@ -1675,6 +1672,7 @@ impl Title {
         // `getUnfixedDataTagWithFallback`: level.dat_old stands in for a level.dat that does not read.
         crate::save::fall_back_to_level_dat_old(&dir);
         if crate::save::needs_file_fixes(&dir)
+            || crate::save::saved_by_newer_version(&dir).is_some()
             || crate::save::level_data_needs_recovery(&dir).is_some()
         {
             eprintln!("Failed to load datapacks, can't optimize world");

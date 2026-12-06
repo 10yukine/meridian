@@ -311,6 +311,60 @@ pub fn downgraded_from(world: &Path) -> Option<String> {
     }
     Some(saved_version_name(version))
 }
+/// The saved game version's name when the world was written by a newer build than this
+/// one: its `Version.Id` or its `DataVersion` is above ours (`downgraded_from` reads the
+/// first). An older build must never open it, since it would re-save it in its own format.
+pub fn saved_by_newer_version(world: &Path) -> Option<String> {
+    if let Some(name) = downgraded_from(world) {
+        return Some(name);
+    }
+    let root = read_dat(&world.join("level.dat"))?;
+    let data = root.get("Data")?;
+    (number(data.get("DataVersion"))? > i64::from(DATA_VERSION))
+        .then(|| saved_version_name(data.get("Version")))
+}
+/// What a player is told when a world is newer than this build.
+pub fn newer_world_message(version: &str) -> String {
+    let version = if version.is_empty() { "unknown" } else { version };
+    crate::lang::get_or(
+        "horizon.world.newer_version",
+        "This world was saved by a newer version of Minecraft (%s). Open it with a newer Meridian.",
+    )
+    .replace("%s", version)
+}
+/// Run before anything writes to a world that is about to open, on every open path
+/// (`WorldLoader`, which the title screen, the launcher, LAN, the integrated and the
+/// dedicated server all go through). A world saved by a newer build is refused untouched.
+/// One older than this build is backed up first (the title screen's backups folder, the
+/// zip `title::world_management::backup` makes); if that fails the world is not opened.
+/// Returns the backup's path when one was made.
+pub fn guard_world_version(world: &Path) -> Result<Option<PathBuf>> {
+    if let Some(version) = saved_by_newer_version(world) {
+        return Err(newer_world_message(&version).into());
+    }
+    let Some(root) = read_dat(&world.join("level.dat")) else {
+        return Ok(None);
+    };
+    // A `level.dat` with no `Data` is read as current, as `upgrade_older_world_with` does;
+    // saves of 1.8 and before have no DataVersion (-1).
+    let version = root.get("Data").map_or(i64::from(DATA_VERSION), |d| {
+        number(d.get("DataVersion")).unwrap_or(-1)
+    });
+    if version >= i64::from(DATA_VERSION) {
+        return Ok(None);
+    }
+    let (Some(saves), Some(folder)) = (world.parent(), world.file_name().and_then(|f| f.to_str()))
+    else {
+        return Err(format!("{} is not a world folder", world.display()).into());
+    };
+    let (backup, _) = crate::title::world_management::backup(saves, folder).map_err(|e| {
+        format!(
+            "Could not back up \"{folder}\" before upgrading it from DataVersion {version} to              {DATA_VERSION} ({e}). The world was not opened."
+        )
+    })?;
+    log::info!("Backed up {} to {} before upgrading", world.display(), backup.display());
+    Ok(Some(backup))
+}
 /// `LevelStorageAccess.checkForLowDiskSpace`: under 64 MiB usable.
 pub const LOW_DISK_SPACE: u64 = 67_108_864;
 
@@ -7027,6 +7081,54 @@ mod tests {
         assert_eq!(version(&dir), Some(i64::from(super::DATA_VERSION)));
         super::upgrade_older_world(&dir).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// `<temp>/<tag>/saves/World` with a level.dat of `DataVersion` `v`; `Version` as 26.4 saves it.
+    fn guarded_world(tag: &str, v: i32) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("horizon-guard-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let world = root.join("saves").join("World");
+        std::fs::create_dir_all(&world).unwrap();
+        let version = Tag::compound([("Name", Tag::String("26.4".into())), ("Id", Tag::Int(v))]);
+        let data = Tag::compound([("DataVersion", Tag::Int(v)), ("Version", version)]);
+        super::write_dat(&world.join("level.dat"), Tag::compound([("Data", data)])).unwrap();
+        world
+    }
+    #[test]
+    fn a_newer_world_is_refused_and_nothing_is_written() {
+        let world = guarded_world("newer", super::DATA_VERSION + 1);
+        let before = std::fs::read(world.join("level.dat")).unwrap();
+        let err = super::guard_world_version(&world).unwrap_err().to_string();
+        assert!(err.contains("newer version of Minecraft (26.4)"), "{err}");
+        assert_eq!(std::fs::read(world.join("level.dat")).unwrap(), before);
+        assert!(!world.parent().unwrap().parent().unwrap().join("backups").exists());
+        let _ = std::fs::remove_dir_all(world.parent().unwrap().parent().unwrap());
+    }
+    #[test]
+    fn an_older_world_is_backed_up_before_it_is_upgraded_and_a_current_one_is_not() {
+        let world = guarded_world("older", 2586);
+        let before = std::fs::read(world.join("level.dat")).unwrap();
+        let backup = super::guard_world_version(&world).unwrap().expect("backup");
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&backup).unwrap()).unwrap();
+        let mut saved = Vec::new();
+        std::io::Read::read_to_end(&mut zip.by_name("World/level.dat").unwrap(), &mut saved).unwrap();
+        assert_eq!(saved, before, "the backup holds the world as it was");
+        assert_eq!(std::fs::read(world.join("level.dat")).unwrap(), before);
+        let current = guarded_world("current", super::DATA_VERSION);
+        assert_eq!(super::guard_world_version(&current).unwrap(), None);
+        let _ = std::fs::remove_dir_all(world.parent().unwrap().parent().unwrap());
+        let _ = std::fs::remove_dir_all(current.parent().unwrap().parent().unwrap());
+    }
+    #[test]
+    fn a_failed_backup_refuses_the_world() {
+        let world = guarded_world("failed", 2586);
+        // A file where the backups folder must go: `create_dir_all` fails.
+        let blocker = world.parent().unwrap().parent().unwrap().join("backups");
+        std::fs::write(&blocker, b"in the way").unwrap();
+        let before = std::fs::read(world.join("level.dat")).unwrap();
+        let err = super::guard_world_version(&world).unwrap_err().to_string();
+        assert!(err.contains("was not opened"), "{err}");
+        assert_eq!(std::fs::read(world.join("level.dat")).unwrap(), before);
+        let _ = std::fs::remove_dir_all(world.parent().unwrap().parent().unwrap());
     }
     #[test]
     fn region_files_kept_open_stay_under_vanillas_cache_size() {
