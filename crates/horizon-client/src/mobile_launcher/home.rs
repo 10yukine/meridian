@@ -56,6 +56,22 @@ impl MobileLauncher {
             return;
         }
 
+        if self.desktop {
+            let card_h = self.draw_home_card(
+                ui,
+                hits,
+                x,
+                y,
+                w,
+                setup,
+                profiles,
+                col_success,
+                col_danger,
+            );
+            let log_y = y + card_h + 14.0;
+            self.draw_game_log(ui, hits, x, log_y, w, y + avail_h - log_y, profile, col_danger);
+            return;
+        }
         // The page is the backdrop. Name and status sit on it; the log fills what is left.
         let hero_h = avail_h;
         let pad_y = if compact_v { 2.0 } else { 4.0 };
@@ -543,6 +559,8 @@ impl MobileLauncher {
         dock_y: f32,
         bar_x: f32,
         bar_w: f32,
+        // A PC: the list drops down from `top_h` (Home's picker) instead of rising to `dock_y`.
+        drop_down: bool,
         setup: &Setup,
         profiles: &[Profile],
         col_success: u32,
@@ -579,7 +597,11 @@ impl MobileLauncher {
 
         let rows_h = visible as f32 * row_h + visible.saturating_sub(1) as f32 * row_gap;
         let popup_h = (pad_y * 2.0 + header_total + rows_h).min(max_popup_h);
-        let popup_y = (dock_y - 4.0 - popup_h).max(top_h + 4.0);
+        let popup_y = if drop_down {
+            top_h + 6.0
+        } else {
+            (dock_y - 4.0 - popup_h).max(top_h + 4.0)
+        };
 
         // 4 non-overlapping dismiss bands around the dropdown (the dim scrim is drawn by layout
         // so it fades without scaling with the dropdown card).

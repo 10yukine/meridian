@@ -110,6 +110,46 @@ pub struct Launch {
     pub session: bool,
 }
 
+/// What the game process needs from the launcher: its folder and environment.
+pub struct GameEnv {
+    /// The profile's folder, which the game runs in.
+    pub dir: PathBuf,
+    pub vars: Vec<(&'static str, std::ffi::OsString)>,
+}
+
+/// The hand-off for `launch`: set these on the game's process (Android sets them on itself, a PC
+/// on the `Command` it spawns).
+pub fn game_env(root: &Path, launch: &Launch) -> GameEnv {
+    let mut vars: Vec<(&'static str, std::ffi::OsString)> = vec![
+        ("HORIZON_HOME", root.into()),
+        ("HORIZON_RESOURCES", resources_dir(root).into()),
+    ];
+    if launch.session {
+        vars.push(("HORIZON_SESSION_FILE", session_file(root).into()));
+    }
+    if let Some(name) = &launch.name {
+        vars.push(("HORIZON_PLAYER_NAME", name.into()));
+        // The skin this offline name chose on the launcher's Skins page.
+        if let Some((skin, slim)) = offline_skin(root, name) {
+            vars.push(("HORIZON_OFFLINE_SKIN", skin.into()));
+            vars.push((
+                "HORIZON_OFFLINE_SKIN_MODEL",
+                if slim { "slim" } else { "classic" }.into(),
+            ));
+        }
+    }
+    // The game's arguments from Settings.
+    let args = game_args(root);
+    if !args.is_empty() {
+        vars.push(("HORIZON_EXTRA_ARGS", args.join("
+").into()));
+    }
+    GameEnv {
+        dir: crate::profile_dir(root, &launch.profile),
+        vars,
+    }
+}
+
 /// The profile the last game ran with. Every profile's game logs into the shared home
 /// (`logs/latest.log`, upstream's layout), so that log is this profile's. None before any.
 pub fn last_played(root: &Path) -> Option<String> {
@@ -226,6 +266,13 @@ pub fn free_install_cache(root: &Path) -> io::Result<()> {
 
 /// Writes the hand-off for the next process: the session first, then the file that names it.
 pub fn write(root: &Path, launch: &Launch, session: Option<&GameSession>) -> io::Result<()> {
+    write_for_pc(root, launch, session)?;
+    fs::write(root.join(FILE), serde_json::to_vec(launch)?)
+}
+
+/// What a PC hands the game it starts itself: the session, and which profile played last. No
+/// `launch.json`: the launcher stays, so there is no next process to read it.
+pub fn write_for_pc(root: &Path, launch: &Launch, session: Option<&GameSession>) -> io::Result<()> {
     remove(&session_file(root))?;
     if let Some(session) = session {
         let mut options = fs::OpenOptions::new();
@@ -237,8 +284,7 @@ pub fn write(root: &Path, launch: &Launch, session: Option<&GameSession>) -> io:
             session.as_json().as_bytes(),
         )?;
     }
-    fs::write(root.join(LAST_PLAYED), &launch.profile)?;
-    fs::write(root.join(FILE), serde_json::to_vec(launch)?)
+    fs::write(root.join(LAST_PLAYED), &launch.profile)
 }
 
 /// The launch the previous process asked for, deleted before it is read, so one the game can't
@@ -432,6 +478,55 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn the_game_env_carries_name_skin_session_and_args() {
+        let root = scratch();
+        let get = |env: &GameEnv, key: &str| {
+            env.vars
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.clone())
+        };
+        let offline = Launch {
+            profile: "my-pack".into(),
+            name: Some("Steve".into()),
+            session: false,
+        };
+        let env = game_env(&root, &offline);
+        assert_eq!(env.dir, root.join("profiles").join("my-pack"));
+        assert_eq!(get(&env, "HORIZON_HOME"), Some(root.clone().into_os_string()));
+        assert_eq!(get(&env, "HORIZON_PLAYER_NAME"), Some("Steve".into()));
+        assert_eq!(get(&env, "HORIZON_SESSION_FILE"), None);
+        assert_eq!(get(&env, "HORIZON_OFFLINE_SKIN"), None);
+        assert_eq!(get(&env, "HORIZON_EXTRA_ARGS"), None);
+
+        let png = root.join(SKINS).join("Steve.slim.png");
+        fs::create_dir_all(png.parent().unwrap()).unwrap();
+        fs::write(&png, b"png").unwrap();
+        fs::write(root.join(GAME_ARGS), "--width 800 --height 600").unwrap();
+        let env = game_env(&root, &offline);
+        assert_eq!(get(&env, "HORIZON_OFFLINE_SKIN"), Some(png.into_os_string()));
+        assert_eq!(get(&env, "HORIZON_OFFLINE_SKIN_MODEL"), Some("slim".into()));
+        assert_eq!(
+            get(&env, "HORIZON_EXTRA_ARGS"),
+            Some("--width
+800
+--height
+600".into())
+        );
+
+        let online = Launch {
+            profile: VANILLA.into(),
+            name: None,
+            session: true,
+        };
+        let env = game_env(&root, &online);
+        assert_eq!(env.dir, root);
+        assert_eq!(get(&env, "HORIZON_SESSION_FILE"), Some(session_file(&root).into_os_string()));
+        assert_eq!(get(&env, "HORIZON_PLAYER_NAME"), None);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

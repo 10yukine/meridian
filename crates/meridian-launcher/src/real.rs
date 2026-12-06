@@ -11,6 +11,8 @@ use std::{
 
 #[cfg(all(target_os = "android", target_arch = "aarch64"))]
 mod android;
+#[cfg(not(target_os = "android"))]
+mod desktop_java;
 mod remembered;
 use remembered::{Remembered, Shelf};
 mod appearance;
@@ -136,7 +138,7 @@ pub struct Real {
 
 impl Real {
     pub fn new(root: PathBuf) -> Self {
-        let account_file = if cfg!(target_os = "android") {
+        let account_file = if cfg!(any(target_os = "android", windows)) {
             remembered::private_account_file(&root)
         } else {
             None
@@ -1607,7 +1609,17 @@ fn prepare(
     } else {
         android::LENGTH as u64
     };
-    #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+    // A PC finds Java now, or plans downloading Mojang's runtime, which counts in the total.
+    #[cfg(not(target_os = "android"))]
+    let desktop_java = {
+        let major = lock["minecraft"]["java_major"]
+            .as_i64()
+            .ok_or("Missing Java version pin.")?;
+        desktop_java::plan(root, &game, &pins.version, major, cancel)?
+    };
+    #[cfg(not(target_os = "android"))]
+    let java_bytes = desktop_java.bytes();
+    #[cfg(all(target_os = "android", not(target_arch = "aarch64")))]
     let java_bytes = 0;
     sized(state, java_bytes + plan.pending_bytes);
 
@@ -1668,7 +1680,12 @@ fn prepare(
                 java.join()
                     .map_err(|_| "The Java download stopped unexpectedly".to_owned())??,
             );
-            #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+            #[cfg(not(target_os = "android"))]
+            let jdk = {
+                note_log("Preparing Java".into());
+                Some(desktop_java.jdk(cancel, Arc::clone(&on_bytes))?)
+            };
+            #[cfg(all(target_os = "android", not(target_arch = "aarch64")))]
             let jdk = None;
             Ok::<_, String>(jdk)
         })?;

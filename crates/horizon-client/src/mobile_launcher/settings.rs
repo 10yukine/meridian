@@ -611,8 +611,9 @@ impl MobileLauncher {
             }
             SettingsTab::Files => {
                 // Five import rows and Export World; a release build has no Native Build row,
-                // because no player can write `native/trusted-sha256.txt` there.
-                let rows = if crate::launcher_backend::RELEASE {
+                // because no player can write `native/trusted-sha256.txt` there. A PC has none
+                // either: a `.mnbundle` swaps the Android library.
+                let rows = if crate::launcher_backend::RELEASE || self.desktop {
                     5.0
                 } else {
                     6.0
@@ -920,7 +921,9 @@ impl MobileLauncher {
                     ImportKind::TouchLayout,
                 ),
             ] {
-                if crate::launcher_backend::RELEASE && matches!(kind, ImportKind::NativeBundle) {
+                if (crate::launcher_backend::RELEASE || self.desktop)
+                    && matches!(kind, ImportKind::NativeBundle)
+                {
                     continue;
                 }
                 if let Some(ry) = rows.next(f_row_h, f_row_h) {

@@ -204,11 +204,17 @@ thread_local! {
     static CACHE: RefCell<Option<Cache>> = const { RefCell::new(None) };
     static PIXEL_FONT: Cell<bool> = const { Cell::new(false) };
     static MIN_DENSITY: Cell<f32> = const { Cell::new(1.0) };
+    static MAX_DENSITY: Cell<f32> = const { Cell::new(f32::INFINITY) };
 }
 /// Meridian: the smallest density `Ui` draws at, the display's own (a phone's ~2.6), so a
 /// phone's launcher has its native apps' size, not a 1040x700 window's squeezed onto it.
 pub fn set_min_density(density: f32) {
     MIN_DENSITY.with(|d| d.set(density));
+}
+/// Meridian: the largest density `Ui` draws at (no limit unless set). The PC launcher sets it to the
+/// same value as the floor, so it keeps its own page size at any window size (R1).
+pub fn set_max_density(density: f32) {
+    MAX_DENSITY.with(|d| d.set(density));
 }
 /// Whether `Ui` draws text with the resource pack's pixel bitmap font instead of the modern
 /// TrueType faces (default: `false`, modern font).
@@ -488,6 +494,7 @@ impl<'a> Ui<'a> {
         let density = (pw / 1040.0)
             .min(ph / 700.0)
             .max(MIN_DENSITY.with(Cell::get))
+            .min(MAX_DENSITY.with(Cell::get))
             .clamp(1.0, 4.0);
         Self {
             atlas,

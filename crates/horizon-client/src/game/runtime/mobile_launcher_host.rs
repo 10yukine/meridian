@@ -1,9 +1,10 @@
-// game-module-cfg: target_os = "android"
+// game-module-cfg: any(target_os = "android", windows)
 // game-module-visibility: pub
-//! Meridian's launcher on Android (`docs/launcher-spec.md`, "Hand-off"): the launcher screens
+//! Meridian's launcher on Android and on Windows (`docs/launcher-spec.md`, "Hand-off"): the launcher screens
 //! (`horizon_client::mobile_launcher`) in a process of their own, before any game starts. Play
 //! writes the hand-off (`launcher_backend::launch`); the platform then starts the app again, and
-//! that process plays.
+//! that process plays. On Windows (R1) the same host runs in a window of its own: Play starts
+//! the game as a child process of this same executable and the launcher steps aside until it ends.
 use super::*;
 use horizon_client::launcher_backend::{
     Account, AppearanceSync, ImportKind, Real, Setup, Stage, VANILLA, VERSION, controls_art,
@@ -11,7 +12,9 @@ use horizon_client::launcher_backend::{
     launch::{self, Launch},
     native_mods, profile_dir,
 };
-use horizon_client::mobile_launcher::{Action, MobileLauncher, PendingOpenPrompt, SafeInsets};
+#[cfg(target_os = "android")]
+use horizon_client::mobile_launcher::SafeInsets;
+use horizon_client::mobile_launcher::{Action, MobileLauncher, PendingOpenPrompt};
 use horizon_client::ui_theme::Ui;
 use horizon_client_render::android_runtime;
 use horizon_client_render::gamepad::{Button, PadState};
@@ -94,6 +97,7 @@ struct Host {
     /// The display cutout's insets (left, top, right, bottom) in pixels, as last given to the
     /// launcher: the window reaches under a notch, the controls stay clear of it. `None` until
     /// the first frame gives them.
+    #[cfg(target_os = "android")]
     cutout: Option<[u32; 4]>,
     /// The controller last time, and when the pointer last moved by it: its cursor shows while
     /// it's in use, a finger hides it.
@@ -124,6 +128,15 @@ struct Host {
     staged_open: Option<(files::StagedFile, std::path::PathBuf)>,
     file_transfer: Option<FileTransferJob>,
     play_requested_at: Option<Instant>,
+    /// The game, while it plays: the launcher's window is hidden until it ends (a PC).
+    #[cfg(windows)]
+    child: Option<std::process::Child>,
+    /// Ctrl is held, without Alt (a PC's shortcuts).
+    #[cfg(windows)]
+    ctrl: bool,
+    /// The pointer is a hand, over something that takes a click.
+    #[cfg(windows)]
+    hand: bool,
     started: Instant,
     shown: bool,
     runtime_warmed: bool,
@@ -151,6 +164,9 @@ pub fn run(root: &std::path::Path) -> Result<bool> {
     );
     let mut screen = MobileLauncher::new(Box::new(backend));
     screen.set_pack_root(root.to_path_buf());
+    // A PC's shell: the sidebar, the account at the top right, Play on Home.
+    #[cfg(windows)]
+    screen.set_desktop(true);
     if launch::closed_unexpectedly(root) {
         screen.note(horizon_client::launcher_backend::i18n::tr(
             "The game closed unexpectedly last time.",
@@ -181,6 +197,7 @@ pub fn run(root: &std::path::Path) -> Result<bool> {
         finger: None,
         keyboard: false,
         ime: 0,
+        #[cfg(target_os = "android")]
         cutout: None,
         pad: PadState::default(),
         pad_used: None,
@@ -199,6 +216,12 @@ pub fn run(root: &std::path::Path) -> Result<bool> {
         staged_open: None,
         file_transfer: None,
         play_requested_at: None,
+        #[cfg(windows)]
+        child: None,
+        #[cfg(windows)]
+        ctrl: false,
+        #[cfg(windows)]
+        hand: false,
         started,
         shown: false,
         runtime_warmed: false,
@@ -211,6 +234,17 @@ pub fn run(root: &std::path::Path) -> Result<bool> {
     }
     result?;
     host.error.map_or(Ok(host.play), Err)
+}
+
+/// A PC lays the launcher out at 1024x576 dp and scales it to the window (1280x720 is 1.25, 1920x1080
+/// is 1.875), never below 1.25 of the display's own scale: the same page at any 16:9 size.
+#[cfg(windows)]
+fn desktop_density(size: winit::dpi::PhysicalSize<u32>, scale: f64) {
+    let density = (size.width as f32 / 1024.0)
+        .min(size.height as f32 / 576.0)
+        .max(1.25 * scale as f32);
+    horizon_client::ui_theme::set_min_density(density);
+    horizon_client::ui_theme::set_max_density(density);
 }
 
 /// The atlas of the prepared game files, the pack's font sheets in it.
@@ -965,6 +999,16 @@ impl Host {
             name,
             session: session.is_some(),
         };
+        // A PC plays in a child process and the launcher stays: only the session is written.
+        #[cfg(windows)]
+        {
+            let _ = event_loop;
+            if let Err(error) = self.spawn_game(&launch, session.as_ref()) {
+                eprintln!("Meridian: could not start the game: {error}");
+                self.screen.note(format!("Could not start the game: {error}"));
+            }
+        }
+        #[cfg(not(windows))]
         match launch::write(&self.root, &launch, session.as_ref()) {
             Ok(()) => {
                 self.play = true;
@@ -972,6 +1016,79 @@ impl Host {
             }
             Err(error) => eprintln!("Meridian: could not hand the game its profile: {error}"),
         }
+    }
+
+    /// Starts the game as this executable again (no arguments, `HORIZON_RESOURCES` set: it plays),
+    /// in the profile's folder with its output in `logs/game-output.log`, and hides the launcher.
+    #[cfg(windows)]
+    fn spawn_game(
+        &mut self,
+        launch: &Launch,
+        session: Option<&horizon_client::launcher_backend::GameSession>,
+    ) -> std::io::Result<()> {
+        launch::write_for_pc(&self.root, launch, session)?;
+        let env = launch::game_env(&self.root, launch);
+        std::fs::create_dir_all(&env.dir)?;
+        // A new profile plays the way Vanilla does (options, graphics).
+        if let Err(error) = launch::inherit_settings(&self.root, &env.dir) {
+            eprintln!("Meridian: profile {} keeps the default settings: {error}", launch.profile);
+        }
+        launch::seed_builtin_mods(&self.root, &env.dir);
+        let logs = self.root.join("logs");
+        std::fs::create_dir_all(&logs)?;
+        let output = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(logs.join("game-output.log"))?;
+        let child = std::process::Command::new(std::env::current_exe()?)
+            .current_dir(&env.dir)
+            .envs(env.vars)
+            .stdin(std::process::Stdio::null())
+            .stdout(output.try_clone()?)
+            .stderr(output)
+            .spawn()?;
+        self.child = Some(child);
+        if let Some(window) = &self.window {
+            window.set_visible(false);
+        }
+        Ok(())
+    }
+
+    /// The launcher while the game plays: nothing drawn, the game looked at twice a second. When
+    /// it ends the window comes back, with a note if it didn't end well. True while it plays.
+    #[cfg(windows)]
+    fn wait_for_game(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        let Some(child) = &mut self.child else {
+            return false;
+        };
+        let ended = match child.try_wait() {
+            Ok(None) => {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(
+                    Instant::now() + Duration::from_millis(500),
+                ));
+                return true;
+            }
+            Ok(Some(status)) => Some(status.success()),
+            Err(error) => {
+                eprintln!("Meridian: lost the game's process: {error}");
+                None
+            }
+        };
+        self.child = None;
+        // What Play said ("Compiling mods…") is over with.
+        self.screen.clear_note();
+        if ended == Some(false) {
+            self.screen.note(horizon_client::launcher_backend::i18n::tr(
+                "The game closed unexpectedly last time.",
+            ));
+        }
+        if let Some(window) = &self.window {
+            window.set_visible(true);
+            window.focus_window();
+            window.request_redraw();
+        }
+        self.dirty = true;
+        false
     }
 
     /// The phone's keyboard up while a text field has the focus (again on a tap, after Back put
@@ -1085,8 +1202,15 @@ impl ApplicationHandler for Host {
             "Meridian: launcher window after {} ms",
             self.started.elapsed().as_millis()
         );
+        let attributes = Window::default_attributes().with_title("Meridian");
+        // A PC's window (R1): 1280x720, never smaller than 960x600.
+        #[cfg(windows)]
+        let attributes = attributes
+            .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 720.0))
+            .with_min_inner_size(winit::dpi::LogicalSize::new(960.0, 600.0))
+            .with_resizable(true);
         let made = event_loop
-            .create_window(Window::default_attributes().with_title("Meridian"))
+            .create_window(attributes)
             .map_err(Into::into)
             .and_then(|window| {
                 let window = Arc::new(window);
@@ -1108,7 +1232,10 @@ impl ApplicationHandler for Host {
         match made {
             Ok((window, renderer)) => {
                 // Android's density (420 dpi: 2.625), not the fit of a 1040x700 window (~1.5).
+                #[cfg(not(windows))]
                 horizon_client::ui_theme::set_min_density(window.scale_factor() as f32);
+                #[cfg(windows)]
+                desktop_density(window.inner_size(), window.scale_factor());
                 window.request_redraw();
                 self.window = Some(window);
                 self.renderer = Some(renderer);
@@ -1139,10 +1266,59 @@ impl ApplicationHandler for Host {
                 if let Some(r) = &mut self.renderer {
                     r.resize(size.width, size.height);
                 }
+                #[cfg(windows)]
+                desktop_density(size, window.scale_factor());
                 window.request_redraw();
             }
+            #[cfg(windows)]
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                desktop_density(window.inner_size(), scale_factor);
+                window.request_redraw();
+            }
+            #[cfg(windows)]
+            WindowEvent::ModifiersChanged(modifiers) => {
+                // AltGr is Ctrl and Alt: it types characters, it isn't a shortcut.
+                let state = modifiers.state();
+                self.ctrl = state.control_key() && !state.alt_key();
+            }
+            #[cfg(windows)]
+            WindowEvent::MouseWheel { delta, .. } => {
+                self.with_ui(|screen, ui| {
+                    // UI pixels, positive when the wheel turns up.
+                    let dy = match delta {
+                        winit::event::MouseScrollDelta::LineDelta(_, y) => y * 40.0,
+                        winit::event::MouseScrollDelta::PixelDelta(p) => p.y as f32 / ui.density,
+                    };
+                    screen.wheel(ui.cursor, dy);
+                });
+            }
+            #[cfg(windows)]
+            WindowEvent::DroppedFile(path) => {
+                // Only the Skins page takes a dropped file, as its picked skin.
+                if self.screen.showing_skins()
+                    && let Err(error) =
+                        horizon_client::launcher_backend::desktop_picker::stage_skin(&path, &self.root)
+                {
+                    eprintln!("Meridian: dropped skin not taken: {error}");
+                }
+            }
             WindowEvent::RedrawRequested => self.draw(),
-            WindowEvent::CursorMoved { position, .. } => self.pointer = (position.x, position.y),
+            WindowEvent::CursorMoved { position, .. } => {
+                self.pointer = (position.x, position.y);
+                // A PC's pointer is a hand over what takes a click.
+                #[cfg(windows)]
+                {
+                    let hand = self.with_ui(|screen, ui| screen.hovering(ui));
+                    if hand != self.hand {
+                        self.hand = hand;
+                        window.set_cursor(if hand {
+                            winit::window::CursorIcon::Pointer
+                        } else {
+                            winit::window::CursorIcon::Default
+                        });
+                    }
+                }
+            }
             WindowEvent::MouseInput {
                 state: ElementState::Released,
                 button: MouseButton::Left,
@@ -1160,6 +1336,31 @@ impl ApplicationHandler for Host {
                 self.touch(event_loop, phase, id, (location.x, location.y));
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                // A PC's shortcuts: Esc closes what is open, Ctrl+V pastes (one line); no
+                // other Ctrl key types a character.
+                #[cfg(windows)]
+                if self.ctrl {
+                    if event.physical_key == PhysicalKey::Code(KeyCode::KeyV)
+                        && self.screen.wants_text()
+                    {
+                        let text =
+                            horizon_client_input::clipboard::SystemClipboard::default().text();
+                        let line: String = text
+                            .lines()
+                            .next()
+                            .unwrap_or_default()
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .collect();
+                        self.screen.typed(&line);
+                    }
+                    return;
+                }
+                #[cfg(windows)]
+                if event.physical_key == PhysicalKey::Code(KeyCode::Escape) {
+                    self.screen.escape();
+                    return;
+                }
                 match event.physical_key {
                     PhysicalKey::Code(KeyCode::Backspace) => self.screen.backspace(),
                     PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter) => {
@@ -1178,13 +1379,20 @@ impl ApplicationHandler for Host {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(windows)]
+        if self.wait_for_game(event_loop) {
+            return;
+        }
         let now = Instant::now();
         let seconds = now.duration_since(self.last_tick).as_secs_f64().min(0.1);
         self.last_tick = now;
         let ime = android_runtime::ime_height();
         self.dirty |= ime != self.ime;
         self.ime = ime;
+        // A PC has no display cutout or home bar: its safe area stays zero.
+        #[cfg(target_os = "android")]
         let cutout = android_runtime::safe_insets();
+        #[cfg(target_os = "android")]
         if self.cutout != Some(cutout) {
             self.cutout = Some(cutout);
             self.dirty = true;
