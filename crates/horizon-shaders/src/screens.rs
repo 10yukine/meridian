@@ -135,8 +135,10 @@ impl Screens {
                 let Some(o) = options.get(option) else {
                     continue;
                 };
-                known += usize::from(is_scale(o));
-                cost += option_cost(o, value);
+                if is_scale(o) {
+                    known += 1;
+                    cost += option_cost(o, value);
+                }
             }
             if known > 0 {
                 out.push((name.as_str(), cost));
@@ -322,11 +324,14 @@ mod tests {
         let text = "profile.HIGH = AO BLOOM LEVEL=2\n\
                     profile.TONEMAP_ONLY = TONEMAP=ACES\n\
                     profile.LOW = !AO !BLOOM LEVEL=1\n\
-                    profile.MED = AO !BLOOM LEVEL=1\n";
+                    profile.MED = AO !BLOOM LEVEL=1\n\
+                    profile.MED_ACES = AO !BLOOM LEVEL=1 TONEMAP=ACES\n";
         let screens = Screens::parse(&Properties::parse(text, &Macros::standard()), &options);
         let ranked = screens.profiles_by_cost(&options);
         let names: Vec<_> = ranked.iter().map(|(n, _)| *n).collect();
-        assert_eq!(names, ["LOW", "MED", "HIGH"]);
-        assert!(ranked[0].1 < ranked[1].1 && ranked[1].1 < ranked[2].1);
+        assert_eq!(names, ["LOW", "MED", "MED_ACES", "HIGH"]);
+        // A choice option adds no cost.
+        assert_eq!(ranked[1].1, ranked[2].1);
+        assert!(ranked[0].1 < ranked[1].1 && ranked[2].1 < ranked[3].1);
     }
 }
