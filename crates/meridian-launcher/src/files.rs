@@ -660,9 +660,9 @@ pub fn export_world(
 
 const ERR_HNMOD: &str = "The .hnmod format is retired. Use a compatible Horizon .hmod or Sunrise .smod instead.";
 const ERR_JAR: &str =
-    "Java mods (.jar) aren't supported — Meridian runs Horizon WebAssembly, native, and content .hmod mods.";
+    "Java mods (.jar) aren't supported. On Android, use WebAssembly or content .hmod / .smod mods, or .mnbundle mods compiled on a PC.";
 const ERR_NESTED_MANIFEST: &str = "Invalid .hmod layout: horizon-mod.toml must be at the root of the archive, not inside a subfolder.";
-const ERR_NATIVE_UNBUILT: &str = "Uncompiled native Rust mods (.hmod / .smod with [native]) aren't runnable on Android yet — install WebAssembly, content, or compiled .mnbundle mods instead.";
+const ERR_NATIVE_UNBUILT: &str = "Native Rust mods (.hmod / .smod with [native]) cannot be compiled on a phone due to Android, memory, and storage limitations. Compile them on a PC into a .mnbundle first.";
 
 /// Identity of a locally imported `.hmod` (for syncing launcher profile state and UI).
 #[derive(Clone, Debug, PartialEq, Eq)]
