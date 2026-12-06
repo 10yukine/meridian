@@ -58,7 +58,7 @@ impl Page {
         match self {
             Page::General => "How far you see, the window and the HUD.",
             Page::Quality => "The sky and weather, lighting, textures and the image.",
-            Page::Performance => "Chunk loading, culling and power use.",
+            Page::Performance => "Effects, chunk loading, culling and power use.",
             Page::Shaders => "Shader packs, Horizon's and shaders/ folder ones, and their options.",
             Page::Advanced => "How frames reach the screen, and the performance overlay.",
             Page::Hdr => "Brighter-than-white output on an HDR display.",
@@ -293,11 +293,6 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                 (
                     "Sky and weather",
                     vec![
-                        v(
-                            Opt::Clouds,
-                            Low,
-                            "Cloud layer: off, flat (fast) or 3D (fancy).",
-                        ),
                         v(Opt::CloudRange, Low, "How far clouds reach, in chunks."),
                         h(H::Sky, Low, "Draws the sky, sun, moon and stars."),
                         h(
@@ -311,7 +306,6 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                             Medium,
                             "How far rain and snow fall around you.",
                         ),
-                        v(Opt::Particles, Medium, "How many particles effects spawn."),
                         e(crate::extras::Item::HideBlockParticles, None),
                     ],
                 ),
@@ -319,19 +313,9 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                     "Lighting and entities",
                     vec![
                         v(
-                            Opt::SmoothLighting,
-                            Low,
-                            "Soft shadows in corners. Costs chunk building time only.",
-                        ),
-                        v(
                             Opt::BiomeBlend,
                             Low,
                             "Blends grass and water colours across biomes when building chunks.",
-                        ),
-                        v(
-                            Opt::EntityDistance,
-                            Medium,
-                            "How far away mobs and items are drawn, as a share of normal.",
                         ),
                         v(
                             Opt::EntityShadows,
@@ -371,11 +355,6 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                             Opt::ImprovedTransparency,
                             Medium,
                             "Sorts water and glass more exactly behind each other.",
-                        ),
-                        h(
-                            H::AnimatedTextures,
-                            Low,
-                            "Animates water, lava, fire and other moving textures.",
                         ),
                         h(
                             H::DitherCutoutMips,
@@ -434,6 +413,32 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
         (
             Page::Performance,
             vec![
+                (
+                    "Effects",
+                    vec![
+                        v(
+                            Opt::Clouds,
+                            Low,
+                            "Cloud layer: off, flat (fast) or 3D (fancy).",
+                        ),
+                        v(Opt::Particles, Medium, "How many particles effects spawn."),
+                        h(
+                            H::AnimatedTextures,
+                            Low,
+                            "Animates water, lava, fire and other moving textures.",
+                        ),
+                        v(
+                            Opt::SmoothLighting,
+                            Low,
+                            "Soft shadows in corners. Costs chunk building time only.",
+                        ),
+                        v(
+                            Opt::EntityDistance,
+                            Medium,
+                            "How far away mobs and items are drawn, as a share of normal.",
+                        ),
+                    ],
+                ),
                 (
                     "Chunk loading",
                     vec![
@@ -1882,8 +1887,8 @@ mod tests {
         assert_eq!(
             found,
             [
-                (Page::Quality, Item::Vanilla(Opt::Clouds)),
-                (Page::Quality, Item::Vanilla(Opt::CloudRange))
+                (Page::Quality, Item::Vanilla(Opt::CloudRange)),
+                (Page::Performance, Item::Vanilla(Opt::Clouds))
             ]
         );
         // Words of a description find it too.
@@ -2350,10 +2355,24 @@ mod tests {
     fn presets_set_vanilla_and_horizon_options() {
         let mut s = Settings::default();
         Item::Horizon(H::Preset).cycle(&mut s, false, [854, 480], &NONE);
+        assert_eq!(s.horizon.preset, Preset::Potato);
+        assert_eq!(s.render_distance, 4);
+        assert_eq!(s.clouds, "false");
+        assert!(!s.smooth_lighting);
+        assert!(!s.horizon.animated_textures);
+        assert_eq!(s.horizon.chunk_updates, 4);
+        assert_eq!(s.horizon.resolution_scale, 25);
+        assert!(!s.horizon.dynamic_resolution);
+        // Next preset: FullPerformance
+        Item::Horizon(H::Preset).cycle(&mut s, false, [854, 480], &NONE);
         assert_eq!(s.horizon.preset, Preset::FullPerformance);
         assert_eq!(s.render_distance, 6);
         assert_eq!(s.clouds, "false");
+        assert!(s.smooth_lighting);
+        assert!(s.horizon.animated_textures);
+        assert_eq!(s.horizon.chunk_updates, 0);
         assert_eq!(s.horizon.resolution_scale, 75);
+        assert!(!s.horizon.dynamic_resolution);
         assert_eq!(s.horizon.entity_culling, EntityCullingMode::Asynchronous);
         assert!(s.horizon.opaque_ice && s.horizon.cache_chests);
         // The next one puts back what only Full Performance lowers.
@@ -2391,7 +2410,49 @@ mod tests {
         assert_eq!(seen, [2, 4, 8, 1]);
         Item::Horizon(H::ScreenshotQuality).cycle(&mut s, true, [854, 480], &NONE);
         assert_eq!(s.horizon.screenshot_quality, 8);
-        assert_eq!(s.horizon.preset, Preset::FullPerformance);
+        assert_eq!(s.horizon.preset, Preset::Potato);
+    }
+
+    #[test]
+    fn performance_page_holds_effect_and_chunk_switches() {
+        let perf_items: Vec<_> = items()
+            .into_iter()
+            .filter_map(|(p, i)| (p == Page::Performance).then_some(i))
+            .collect();
+        for expected in [
+            Item::Vanilla(Opt::Clouds),
+            Item::Vanilla(Opt::Particles),
+            Item::Horizon(H::AnimatedTextures),
+            Item::Vanilla(Opt::SmoothLighting),
+            Item::Vanilla(Opt::EntityDistance),
+            Item::Horizon(H::ChunkUpdates),
+        ] {
+            assert!(perf_items.contains(&expected), "{expected:?}");
+        }
+
+        let mut s = Settings::default();
+        for item in [
+            Item::Vanilla(Opt::Clouds),
+            Item::Vanilla(Opt::Particles),
+            Item::Horizon(H::AnimatedTextures),
+            Item::Vanilla(Opt::SmoothLighting),
+        ] {
+            crate::graphics::apply_preset(Preset::Potato, &mut s);
+            let before = format!("{s:?}");
+            item.cycle(&mut s, false, FB, &NONE);
+            assert_ne!(format!("{s:?}"), before, "{item:?}");
+            assert_eq!(s.horizon.preset, Preset::Custom, "{item:?}");
+        }
+        for (item, pos) in [
+            (Item::Vanilla(Opt::EntityDistance), 1.0),
+            (Item::Horizon(H::ChunkUpdates), 0.5),
+        ] {
+            crate::graphics::apply_preset(Preset::Potato, &mut s);
+            let before = format!("{s:?}");
+            item.set_slider(&mut s, pos, &NONE);
+            assert_ne!(format!("{s:?}"), before, "{item:?}");
+            assert_eq!(s.horizon.preset, Preset::Custom, "{item:?}");
+        }
     }
 
     #[test]

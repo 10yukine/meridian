@@ -92,6 +92,8 @@ fn nits_setting(nits: u32) -> u32 {
 /// Simple-level presets. `Custom` leaves every option as the player set it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Preset {
+    /// Lowest settings, flat lighting and dynamic resolution down to 25%, for weak GPUs.
+    Potato,
     /// Every saving on, over the lowest settings (`preset::table`).
     FullPerformance,
     Performance,
@@ -102,7 +104,8 @@ pub enum Preset {
     Custom,
 }
 impl Preset {
-    pub const ALL: [Preset; 6] = [
+    pub const ALL: [Preset; 7] = [
+        Preset::Potato,
         Preset::FullPerformance,
         Preset::Performance,
         Preset::Balanced,
@@ -112,6 +115,7 @@ impl Preset {
     ];
     pub fn name(self) -> &'static str {
         match self {
+            Preset::Potato => "potato",
             Preset::FullPerformance => "full_performance",
             Preset::Performance => "performance",
             Preset::Balanced => "balanced",
@@ -122,6 +126,7 @@ impl Preset {
     }
     pub fn label(self) -> &'static str {
         match self {
+            Preset::Potato => "Potato",
             Preset::FullPerformance => "Full Performance",
             Preset::Performance => "Performance",
             Preset::Balanced => "Balanced",
@@ -2078,11 +2083,53 @@ mod tests {
         for preset in Preset::ALL {
             let mut s = crate::settings::Settings::default();
             apply_preset(preset, &mut s);
-            assert!(
-                s.horizon.animated_textures,
-                "{preset:?} turned the animated textures off"
-            );
+            if preset == Preset::Potato {
+                assert!(
+                    !s.horizon.animated_textures,
+                    "Potato preset turned animated textures on"
+                );
+            } else {
+                assert!(
+                    s.horizon.animated_textures,
+                    "{preset:?} turned the animated textures off"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn potato_preset_sets_low_end_values_and_round_trips() {
+        let mut s = crate::settings::Settings::default();
+        apply_preset(Preset::Potato, &mut s);
+        assert_eq!(s.render_distance, 4);
+        assert_eq!(s.simulation_distance, 5);
+        assert_eq!(s.clouds, "false");
+        assert_eq!(s.particles, 2);
+        assert!(!s.smooth_lighting);
+        assert!(!s.entity_shadows);
+        assert_eq!(s.biome_blend, 0);
+        assert_eq!(s.mipmap_levels, 0);
+        assert_eq!(s.entity_distance, 0.5);
+        assert!(!s.cutout_leaves);
+        assert_eq!(s.weather_radius, 3);
+        assert_eq!(s.horizon.preset, Preset::Potato);
+        assert_eq!(s.horizon.lod_distance, 0);
+        assert!(s.horizon.opaque_ice);
+        assert!(!s.horizon.animated_textures);
+        assert_eq!(s.horizon.chunk_updates, 4);
+        assert_eq!(s.horizon.resolution_scale, 25);
+        assert!(s.horizon.dynamic_resolution);
+        assert_eq!(s.horizon.target_fps, 60);
+        assert_eq!(s.horizon.gpu_culling, GpuCullingMode::Auto);
+        assert!(!s.horizon.fxaa);
+        assert_eq!(Graphics::parse(&s.horizon.serialize()).preset, Preset::Potato);
+        apply_preset(Preset::FullPerformance, &mut s);
+        assert!(s.smooth_lighting);
+        assert!(s.horizon.animated_textures);
+        assert_eq!(s.horizon.chunk_updates, 0);
+        assert_eq!(s.horizon.resolution_scale, 75);
+        assert!(!s.horizon.dynamic_resolution);
+        assert_eq!(s.render_distance, 6);
     }
 
     #[test]

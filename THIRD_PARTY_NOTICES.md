@@ -554,6 +554,8 @@ shader-pack compatibility and mobile auto-tuning fixes from Starling `v0.9.0` (M
 2026 Ludovic Marie and the Horizon contributors,
 [5432370d5736](https://github.com/starling-client/starling/tree/5432370d573642041585c69b40fb045b27133488)).
 
+`fastest_cpu_mhz_in` and RAM-and-clock device tiering in `crates/horizon-client-render/src/phone_defaults.rs` adapt `fastest_core` and system stats from Starling `v0.9.0` (MIT, Copyright (c) 2026 Ludovic Marie and the Horizon contributors, [5432370d5736](https://github.com/starling-client/starling/tree/5432370d573642041585c69b40fb045b27133488)).
+
 `packaging/android/java/io/github/u10yukine/meridian/NativeMods.java`, the native-library boot
 hook in `packaging/android/java/io/github/u10yukine/meridian/MeridianActivity.java`,
 `crates/meridian-android/src/native_mods.rs`, and `tools/meridian_native_build.py` adapt the

@@ -200,7 +200,17 @@ impl Loading {
             self.settings.horizon.api,
             shader_packs::picked_pack_shape(&self.settings).ray_tracing,
         ) {
-            Ok(r) => self.renderer = Some(r),
+            Ok(r) => {
+                if self.settings.fresh_install
+                    && self.options.as_ref().is_none_or(|o| o.benchmark.is_none() && !o.offscreen)
+                {
+                    self.settings.fresh_install = false;
+                    if horizon_client_render::phone_defaults::apply_for_gpu_if_fresh(&r.info, &mut self.settings) {
+                        self.settings.save(&Game::options_path());
+                    }
+                }
+                self.renderer = Some(r);
+            }
             Err(e) => {
                 #[cfg(target_os = "windows")]
                 if let Some(stop) = &boot_paint_stop {

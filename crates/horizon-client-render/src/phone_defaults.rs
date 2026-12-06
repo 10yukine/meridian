@@ -1,3 +1,5 @@
+// Portions adapted from Starling v0.9.0 (5432370d5736, MIT),
+// Copyright (c) 2026 Ludovic Marie and the Horizon contributors.
 //! The settings a phone starts with: Horizon's own graphics preset for its RAM class, Dynamic
 //! Resolution holding 60 fps, and shorter distances, set once on a fresh install and never over
 //! a saved choice.
@@ -53,34 +55,262 @@ pub fn is_fresh(options: bool, graphics: bool, extras: bool) -> bool {
 /// Low), a 60 fps limit, auto-jump and the inventory sort button. Everything else stays as the
 /// preset set it.
 pub fn apply(ram: RamClass, s: &mut Settings) {
-    let low = ram == RamClass::Low;
-    apply_preset(preset_for(ram), s);
-    s.render_distance = s.render_distance.min(if low { 6 } else { 8 });
-    s.simulation_distance = s.simulation_distance.min(if low { 5 } else { 6 });
-    s.max_fps = 60;
-    s.auto_jump = true;
-    s.extras.sort = true;
-    let g = &mut s.horizon;
-    g.dynamic_resolution = true;
-    g.target_fps = 60;
-    g.resolution_scale = g.resolution_scale.min(if ram == RamClass::High { 75 } else { 50 });
+    apply_preset_with_phone_caps(preset_for(ram), s);
+}
+pub fn fastest_cpu_mhz_in(root: &std::path::Path) -> Option<u32> {
+    let entries = std::fs::read_dir(root).ok()?;
+    let mut max_khz: u64 = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if let Some(digits) = name_str.strip_prefix("cpu") {
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                let freq_path = entry.path().join("cpufreq").join("cpuinfo_max_freq");
+                if let Ok(content) = std::fs::read_to_string(freq_path) {
+                    if let Ok(khz) = content.trim().parse::<u64>() {
+                        if khz > max_khz {
+                            max_khz = khz;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if max_khz > 0 {
+        Some((max_khz / 1000) as u32)
+    } else {
+        None
+    }
 }
 
-/// Applies the defaults for this phone's RAM (Mid when `/proc/meminfo` can't be read) and says
-/// so on stderr.
+pub fn this_device_fastest_cpu_mhz() -> Option<u32> {
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    {
+        fastest_cpu_mhz_in(std::path::Path::new("/sys/devices/system/cpu"))
+    }
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+pub fn this_device_ram_mib() -> Option<u64> {
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    {
+        let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+        mem_total_mib(&meminfo)
+    }
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+    {
+        horizon_system::ram_bytes().map(|b| b / (1024 * 1024))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceProfile<'a> {
+    pub ram_mib: Option<u64>,
+    pub fastest_cpu_mhz: Option<u32>,
+    pub gpu_name: Option<&'a str>,
+    pub gpu_type: Option<wgpu::DeviceType>,
+    pub mobile: bool,
+}
+
+pub fn is_weak_gpu(name: &str, device_type: wgpu::DeviceType) -> bool {
+    if device_type == wgpu::DeviceType::Cpu {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("swiftshader")
+        || lower.contains("llvmpipe")
+        || lower.contains("lavapipe")
+        || lower.contains("microsoft basic render")
+    {
+        return true;
+    }
+    if lower.starts_with("apple") {
+        return false;
+    }
+    if device_type == wgpu::DeviceType::DiscreteGpu {
+        return false;
+    }
+    if (lower.contains("mali-400")
+        || lower.contains("mali-450")
+        || lower.contains("mali-t")
+        || lower.contains("mali-g31")
+        || lower.contains("mali-g51")
+        || lower.contains("mali-g52"))
+        && !lower.contains("mali-g57")
+    {
+        return true;
+    }
+    if lower.contains("powervr") || lower.contains("rogue") || lower.contains("img ") {
+        return true;
+    }
+    if lower.contains("adreno") {
+        if let Some(idx) = lower.find("adreno") {
+            let bytes = lower.as_bytes();
+            let mut i = idx + 6;
+            while i < bytes.len() && !bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            let mut num_val = 0u32;
+            let mut digits_count = 0;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                num_val = num_val * 10 + (bytes[i] - b'0') as u32;
+                digits_count += 1;
+                i += 1;
+            }
+            if digits_count >= 3 && num_val < 618 {
+                return true;
+            }
+        }
+    }
+    if lower.contains("videocore") || lower.contains("v3d ") {
+        return true;
+    }
+    if lower.contains("intel")
+        && (lower.contains("hd graphics")
+            || lower.contains("uhd graphics 600")
+            || lower.contains("uhd graphics 605")
+            || lower.contains("uhd graphics 610")
+            || lower.contains("uhd graphics 615")
+            || lower.contains("uhd graphics 620")
+            || lower.contains("gma "))
+    {
+        return true;
+    }
+    if lower.contains("radeon")
+        && (lower.contains(" r2")
+            || lower.contains(" r3")
+            || lower.contains(" r4")
+            || lower.contains(" r5")
+            || lower.contains("vega 3")
+            || lower.contains("hd 6")
+            || lower.contains("hd 7")
+            || lower.contains("hd 8"))
+    {
+        return true;
+    }
+    false
+}
+
+pub fn pick_preset(profile: DeviceProfile<'_>) -> Option<Preset> {
+    let weak_gpu = profile
+        .gpu_name
+        .zip(profile.gpu_type)
+        .is_some_and(|(n, t)| is_weak_gpu(n, t));
+
+    if profile.mobile {
+        if profile.ram_mib.is_some_and(|m| m <= 3072) || weak_gpu {
+            return Some(Preset::Potato);
+        }
+        if profile.ram_mib.is_some_and(|m| m <= 4096)
+            && profile.fastest_cpu_mhz.is_some_and(|mhz| mhz <= 2100)
+        {
+            return Some(Preset::Potato);
+        }
+        if profile.ram_mib.is_some_and(|m| m <= 4096) {
+            return Some(Preset::FullPerformance);
+        }
+        if profile.fastest_cpu_mhz.is_some_and(|mhz| mhz <= 2100) {
+            return Some(Preset::FullPerformance);
+        }
+        if profile.ram_mib.is_some_and(|m| m > 6144)
+            && profile.fastest_cpu_mhz.is_none_or(|mhz| mhz >= 2350)
+        {
+            return Some(Preset::Balanced);
+        }
+        Some(Preset::Performance)
+    } else {
+        if profile.ram_mib.is_some_and(|m| m <= 4096) || weak_gpu {
+            return Some(Preset::Potato);
+        }
+        if profile.gpu_type == Some(wgpu::DeviceType::IntegratedGpu)
+            && !profile.gpu_name.is_some_and(|n| n.to_ascii_lowercase().starts_with("apple"))
+            && profile.ram_mib.is_some_and(|m| m <= 6144)
+        {
+            return Some(Preset::Potato);
+        }
+        None
+    }
+}
+
+pub fn apply_preset_with_phone_caps(preset: Preset, s: &mut Settings) {
+    apply_preset(preset, s);
+    if preset == Preset::Potato {
+        s.max_fps = 60;
+        s.auto_jump = true;
+        s.extras.sort = true;
+    } else {
+        let max_render = if preset == Preset::FullPerformance { 6 } else { 8 };
+        let max_sim = if preset == Preset::FullPerformance { 5 } else { 6 };
+        s.render_distance = s.render_distance.min(max_render);
+        s.simulation_distance = s.simulation_distance.min(max_sim);
+        s.max_fps = 60;
+        s.auto_jump = true;
+        s.extras.sort = true;
+        s.horizon.dynamic_resolution = true;
+        s.horizon.target_fps = 60;
+        let max_scale = if matches!(preset, Preset::FullPerformance | Preset::Performance) {
+            50
+        } else {
+            75
+        };
+        s.horizon.resolution_scale = s.horizon.resolution_scale.min(max_scale);
+    }
+}
+
 pub fn apply_for_this_device(s: &mut Settings) {
     let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    let ram = ram_class(&meminfo);
-    apply(ram, s);
+    let ram_mib = mem_total_mib(&meminfo);
+    let fastest_cpu_mhz = this_device_fastest_cpu_mhz();
+    let profile = DeviceProfile {
+        ram_mib,
+        fastest_cpu_mhz,
+        gpu_name: None,
+        gpu_type: None,
+        mobile: true,
+    };
+    let preset = pick_preset(profile).unwrap_or(Preset::Performance);
+    apply_preset_with_phone_caps(preset, s);
     eprintln!(
-        "Meridian: phone defaults for {ram:?} ({} MiB): {:?}, render {}, sim {}, dyn-res {} fps from {}%",
-        mem_total_mib(&meminfo).unwrap_or(0),
+        "Meridian: phone defaults for preset {:?} (RAM: {:?} MiB, CPU: {:?} MHz): render {}, sim {}, dyn-res {} fps from {}%",
         s.horizon.preset,
+        ram_mib,
+        fastest_cpu_mhz,
         s.render_distance,
         s.simulation_distance,
         s.horizon.target_fps,
         s.horizon.resolution_scale,
     );
+}
+
+pub fn apply_for_gpu_if_fresh(info: &wgpu::AdapterInfo, s: &mut Settings) -> bool {
+    let ram_mib = this_device_ram_mib();
+    let fastest_cpu_mhz = this_device_fastest_cpu_mhz();
+    let mobile = cfg!(any(target_os = "android", target_os = "ios"));
+    let profile = DeviceProfile {
+        ram_mib,
+        fastest_cpu_mhz,
+        gpu_name: Some(&info.name),
+        gpu_type: Some(info.device_type),
+        mobile,
+    };
+    if pick_preset(profile) == Some(Preset::Potato) && s.horizon.preset != Preset::Potato {
+        if profile.mobile {
+            apply_preset_with_phone_caps(Preset::Potato, s);
+        } else {
+            apply_preset(Preset::Potato, s);
+        }
+        let msg = format!(
+            "Meridian: refined fresh install to Potato preset for GPU '{}' ({:?}), RAM: {:?} MiB",
+            info.name, info.device_type, ram_mib
+        );
+        eprintln!("{}", msg);
+        log::info!("{}", msg);
+        return true;
+    }
+    false
 }
 
 /// This device's RAM class cached from `/proc/meminfo` (`Mid` when unreadable).
@@ -204,6 +434,171 @@ mod tests {
         assert_eq!((again.render_distance, again.simulation_distance), (8, 6));
         assert_eq!(again.max_fps, 60);
         assert!(again.auto_jump);
+    }
+
+    #[test]
+    fn pick_preset_selects_potato_on_weak_phones_and_pcs() {
+        let weak_mobile = DeviceProfile {
+            ram_mib: Some(2048),
+            fastest_cpu_mhz: Some(1800),
+            gpu_name: Some("Mali-400"),
+            gpu_type: Some(wgpu::DeviceType::IntegratedGpu),
+            mobile: true,
+        };
+        assert_eq!(pick_preset(weak_mobile), Some(Preset::Potato));
+
+        let weak_pc = DeviceProfile {
+            ram_mib: Some(8192),
+            fastest_cpu_mhz: Some(3200),
+            gpu_name: Some("llvmpipe"),
+            gpu_type: Some(wgpu::DeviceType::Cpu),
+            mobile: false,
+        };
+        assert_eq!(pick_preset(weak_pc), Some(Preset::Potato));
+
+        let strong_pc = DeviceProfile {
+            ram_mib: Some(16384),
+            fastest_cpu_mhz: Some(4000),
+            gpu_name: Some("NVIDIA RTX 3080"),
+            gpu_type: Some(wgpu::DeviceType::DiscreteGpu),
+            mobile: false,
+        };
+        assert_eq!(pick_preset(strong_pc), None);
+
+        // Additional cases requested:
+        // 1. Galaxy A32 (6 GB, 2000 MHz, Mali-G52 MC2, IntegratedGpu, mobile=true) -> Some(Preset::Potato)
+        let a32 = DeviceProfile {
+            ram_mib: Some(6144),
+            fastest_cpu_mhz: Some(2000),
+            gpu_name: Some("Mali-G52 MC2"),
+            gpu_type: Some(wgpu::DeviceType::IntegratedGpu),
+            mobile: true,
+        };
+        assert_eq!(pick_preset(a32), Some(Preset::Potato));
+
+        // 2. Galaxy A14 5G (5594 MiB, 2200 MHz, Mali-G57 MC2, IntegratedGpu, mobile=true) -> Some(Preset::Performance)
+        let a14 = DeviceProfile {
+            ram_mib: Some(5594),
+            fastest_cpu_mhz: Some(2200),
+            gpu_name: Some("Mali-G57 MC2"),
+            gpu_type: Some(wgpu::DeviceType::IntegratedGpu),
+            mobile: true,
+        };
+        assert_eq!(pick_preset(a14), Some(Preset::Performance));
+
+        // 3. 4 GB + 2000 MHz mobile -> Some(Preset::Potato)
+        let low_4gb_slow = DeviceProfile {
+            ram_mib: Some(4096),
+            fastest_cpu_mhz: Some(2000),
+            gpu_name: Some("Adreno 610"),
+            gpu_type: Some(wgpu::DeviceType::IntegratedGpu),
+            mobile: true,
+        };
+        assert_eq!(pick_preset(low_4gb_slow), Some(Preset::Potato));
+
+        // 4. 4 GB + 2400 MHz Adreno 619 mobile -> Some(Preset::FullPerformance)
+        let low_4gb_fast_adreno = DeviceProfile {
+            ram_mib: Some(4096),
+            fastest_cpu_mhz: Some(2400),
+            gpu_name: Some("Adreno 619"),
+            gpu_type: Some(wgpu::DeviceType::IntegratedGpu),
+            mobile: true,
+        };
+        assert_eq!(pick_preset(low_4gb_fast_adreno), Some(Preset::FullPerformance));
+
+        // 5. Adreno 610 mobile -> Some(Preset::Potato)
+        let adreno_610 = DeviceProfile {
+            ram_mib: Some(6144),
+            fastest_cpu_mhz: Some(2200),
+            gpu_name: Some("Adreno 610"),
+            gpu_type: Some(wgpu::DeviceType::IntegratedGpu),
+            mobile: true,
+        };
+        assert_eq!(pick_preset(adreno_610), Some(Preset::Potato));
+
+        // 6. PowerVR GE8320 mobile -> Some(Preset::Potato)
+        let powervr = DeviceProfile {
+            ram_mib: Some(4096),
+            fastest_cpu_mhz: Some(2000),
+            gpu_name: Some("PowerVR GE8320"),
+            gpu_type: Some(wgpu::DeviceType::IntegratedGpu),
+            mobile: true,
+        };
+        assert_eq!(pick_preset(powervr), Some(Preset::Potato));
+
+        // 7. 8 GB flagship (7500 MiB, 3000 MHz, Adreno 740, mobile=true) -> Some(Preset::Balanced)
+        let flagship = DeviceProfile {
+            ram_mib: Some(7500),
+            fastest_cpu_mhz: Some(3000),
+            gpu_name: Some("Adreno 740"),
+            gpu_type: Some(wgpu::DeviceType::IntegratedGpu),
+            mobile: true,
+        };
+        assert_eq!(pick_preset(flagship), Some(Preset::Balanced));
+
+        // 8. Desktop Intel HD Graphics 620 (8 GB) -> Some(Preset::Potato)
+        let intel_hd_620 = DeviceProfile {
+            ram_mib: Some(8192),
+            fastest_cpu_mhz: Some(2700),
+            gpu_name: Some("Intel(R) HD Graphics 620"),
+            gpu_type: Some(wgpu::DeviceType::IntegratedGpu),
+            mobile: false,
+        };
+        assert_eq!(pick_preset(intel_hd_620), Some(Preset::Potato));
+
+        // 9. Desktop Apple M4 (16 GB, IntegratedGpu) -> None
+        let apple_m4 = DeviceProfile {
+            ram_mib: Some(16384),
+            fastest_cpu_mhz: Some(4000),
+            gpu_name: Some("Apple M4"),
+            gpu_type: Some(wgpu::DeviceType::IntegratedGpu),
+            mobile: false,
+        };
+        assert_eq!(pick_preset(apple_m4), None);
+
+        // 10. Desktop unknown RAM + discrete GPU -> None
+        let unknown_discrete = DeviceProfile {
+            ram_mib: None,
+            fastest_cpu_mhz: None,
+            gpu_name: Some("NVIDIA RTX 4070"),
+            gpu_type: Some(wgpu::DeviceType::DiscreteGpu),
+            mobile: false,
+        };
+        assert_eq!(pick_preset(unknown_discrete), None);
+    }
+
+    #[test]
+    fn apply_preset_with_phone_caps_keeps_potato_floor_and_distances() {
+        let mut s = Settings::default();
+        apply_preset_with_phone_caps(Preset::Potato, &mut s);
+        assert_eq!(s.horizon.preset, Preset::Potato);
+        assert_eq!(s.render_distance, 4);
+        assert_eq!(s.simulation_distance, 5);
+        assert_eq!(s.horizon.resolution_scale, 25);
+        assert!(s.horizon.dynamic_resolution);
+        assert_eq!(s.max_fps, 60);
+
+        let mut s2 = Settings::default();
+        apply_preset_with_phone_caps(Preset::FullPerformance, &mut s2);
+        assert_eq!(s2.horizon.preset, Preset::FullPerformance);
+        assert!(s2.render_distance <= 6);
+        assert!(s2.simulation_distance <= 5);
+        assert!(s2.horizon.resolution_scale <= 50);
+        assert!(s2.horizon.dynamic_resolution);
+    }
+
+    #[test]
+    fn fastest_cpu_mhz_reads_highest_core_freq() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cpu0 = tmp.path().join("cpu0/cpufreq");
+        std::fs::create_dir_all(&cpu0).unwrap();
+        std::fs::write(cpu0.join("cpuinfo_max_freq"), "1800000").unwrap();
+
+        let cpu1 = tmp.path().join("cpu1/cpufreq");
+        std::fs::create_dir_all(&cpu1).unwrap();
+        std::fs::write(cpu1.join("cpuinfo_max_freq"), "2400000").unwrap();
+
+        assert_eq!(fastest_cpu_mhz_in(tmp.path()), Some(2400));
     }
 
     #[test]
