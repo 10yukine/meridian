@@ -737,11 +737,15 @@ impl Store {
             let dir = child_dir(&home, mod_list::DIR)?;
             let dest = dir.join(format!("{}.hmod", manifest.id));
             let backup = dir.join(format!("{}.hmod.import-backup", manifest.id));
+            // An import that was killed mid-way left its backup behind: put the old mod back
+            // when it is gone, or drop the stale backup when the new one made it in.
             if backup.exists() {
-                return Err(format!(
-                    "An earlier mod import backup needs recovery: {}",
-                    backup.display()
-                ));
+                if dest.exists() {
+                    fs::remove_file(&backup).map_err(|e| format!("Could not clear backup: {e}"))?;
+                } else {
+                    fs::rename(&backup, &dest)
+                        .map_err(|e| format!("Could not restore the earlier mod: {e}"))?;
+                }
             }
             let list_path = home.join(mod_list::FILE);
             let previous_list = match fs::read(&list_path) {
@@ -1296,6 +1300,40 @@ mod tests {
         ));
         fs::create_dir(&root).unwrap();
         root
+    }
+
+    #[test]
+    fn import_mod_recovers_a_leftover_backup() {
+        use std::io::Write;
+        let root = scratch();
+        let hmod = root.join("demo.hmod");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&hmod).unwrap());
+        zip.start_file("horizon-mod.toml", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(
+            b"id = \"demo_mod\"
+name = \"Demo\"
+version = \"1.0.0\"
+api = \"0.2\"
+capabilities = [\"registries\"]
+",
+        )
+        .unwrap();
+        zip.finish().unwrap();
+        let dir = root.join(mod_list::DIR);
+        fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("demo_mod.hmod");
+        let backup = dir.join("demo_mod.hmod.import-backup");
+        let store = Store::new(root.clone());
+        // Killed after the backup rename: the live mod is missing.
+        fs::write(&backup, b"old").unwrap();
+        store.import_mod(VANILLA, &hmod, "demo.hmod").unwrap();
+        assert!(dest.is_file() && !backup.exists());
+        // Killed after the new mod landed: both exist.
+        fs::write(&backup, b"old").unwrap();
+        store.import_mod(VANILLA, &hmod, "demo.hmod").unwrap();
+        assert!(dest.is_file() && !backup.exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
