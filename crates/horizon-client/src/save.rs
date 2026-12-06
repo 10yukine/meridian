@@ -1474,7 +1474,7 @@ fn encode_with_palette_cache(
     }
 }
 /// Root keys `encode_with` regenerates; everything else is kept as loaded.
-const GENERATED_KEYS: [&str; 18] = [
+const GENERATED_KEYS: [&str; 17] = [
     "DataVersion",
     "xPos",
     "zPos",
@@ -5063,18 +5063,6 @@ fn decode_lod_surfaces(
 }
 
 impl SaveDir {
-    fn biome_zoom(&self) -> horizon_core::biome::BiomeZoom {
-        *self.biome_zoom.get_or_init(|| {
-            let seed = self.root
-                .ancestors()
-                .take(4)
-                .find_map(world_gen_settings)
-                .as_ref()
-                .and_then(|s| number(s.get("seed")))
-                .unwrap_or(0);
-            horizon_core::biome::BiomeZoom::new(horizon_core::biome::obfuscate_seed(seed))
-        })
-    }
     /// `lod_surfaces`, decoded once for all far sampling threads: each saved
     /// chunk lies under far tiles of several levels, sampled on any thread.
     fn lod_surfaces_shared(
