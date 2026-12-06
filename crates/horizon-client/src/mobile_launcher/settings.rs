@@ -610,8 +610,10 @@ impl MobileLauncher {
                 content_h
             }
             SettingsTab::Files => {
-                // Five import rows and Export World.
-                let content_h = 6.0 * f_row_h + if status_shown { 24.0 } else { 0.0 };
+                // Five import rows and Export World; a release build has no Native Build row,
+                // because no player can write `native/trusted-sha256.txt` there.
+                let rows = if crate::launcher_backend::RELEASE { 5.0 } else { 6.0 };
+                let content_h = rows * f_row_h + if status_shown { 24.0 } else { 0.0 };
                 content_h
             }
             SettingsTab::Launcher => {
@@ -914,6 +916,9 @@ impl MobileLauncher {
                     ImportKind::TouchLayout,
                 ),
             ] {
+                if crate::launcher_backend::RELEASE && matches!(kind, ImportKind::NativeBundle) {
+                    continue;
+                }
                 if let Some(ry) = rows.next(f_row_h, f_row_h) {
                     name(ui, ry, f_row_h, title);
                     if self.file_busy {
