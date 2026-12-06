@@ -193,7 +193,20 @@ if (!$LibraryPath) {
         Copy-Item -LiteralPath (Join-Path $bedrockHudDir 'target/horizon-mod/meridian_bedrock_hud.hmod') -Destination $bedrockHud -Force
         $env:MERIDIAN_BUILTIN_BEDROCK_HUD = $bedrockHud
 
+        $buildEnvFile = Join-Path $cargoOutput 'android/meridian-build-env.json'
+        Remove-Item -LiteralPath $buildEnvFile -Force -ErrorAction Ignore
         cargo ndk -t arm64-v8a -P 26 build --locked -p meridian-android --profile $Profile --target-dir $cargoOutput
+        # tools/meridian_native_build.py builds native bundles with exactly this environment.
+        New-Item -ItemType Directory -Force -Path (Split-Path $buildEnvFile) | Out-Null
+        [ordered]@{
+            HORIZON_MSA_CLIENT_ID = $env:HORIZON_MSA_CLIENT_ID
+            MERIDIAN_RELEASE = [bool]$Release
+            MERIDIAN_GAME_BUILD_ID = $env:MERIDIAN_GAME_BUILD_ID
+            MERIDIAN_WASM_STD = $env:MERIDIAN_WASM_STD
+            MERIDIAN_BUILTIN_LOGICAL_ZOOM = $env:MERIDIAN_BUILTIN_LOGICAL_ZOOM
+            MERIDIAN_EXPORTERS_ZIP = $env:MERIDIAN_EXPORTERS_ZIP
+            MERIDIAN_BUILTIN_BEDROCK_HUD = $env:MERIDIAN_BUILTIN_BEDROCK_HUD
+        } | ConvertTo-Json | Set-Content -LiteralPath $buildEnvFile -Encoding utf8NoBOM
     } finally {
         $env:ANDROID_NDK_HOME = $previousNdk
         $env:HORIZON_MSA_CLIENT_ID = $previousClientId
