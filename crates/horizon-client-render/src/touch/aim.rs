@@ -60,6 +60,10 @@ pub fn projectile_crosshair(item: &str) -> bool {
             | "minecraft:wind_charge"
             | "minecraft:fishing_rod"
     )
+    // A spear stabs along the camera's view, not along a tap.
+    || item
+        .strip_prefix("minecraft:")
+        .is_some_and(|id| id.ends_with("_spear"))
 }
 
 /// The camera turn in degrees (yaw, pitch) for a drag of `delta`, normalized to
@@ -171,6 +175,10 @@ mod tests {
             assert!(!item_uses_on_tap(&id), "{id}");
             assert!(projectile_crosshair(&id), "{id}");
         }
+        for id in ["wooden_spear", "iron_spear", "netherite_spear"] {
+            assert!(projectile_crosshair(&format!("minecraft:{id}")), "{id}");
+        }
+        assert!(!projectile_crosshair("example:long_spear"));
         assert!(!projectile_crosshair("minecraft:firework_rocket"));
         assert!(!projectile_crosshair("minecraft:stone"));
     }

@@ -11,6 +11,7 @@
 //! D-pad, a button, or a look gesture on the world) and keeps it until it
 //! lifts, so moving, looking and pressing never take each other's fingers.
 pub mod aim;
+mod dpad_slide;
 mod draw;
 mod editor;
 pub mod gyro;
@@ -19,6 +20,7 @@ pub mod layout;
 mod menu;
 pub mod pojav;
 pub mod profiles;
+pub mod rotation;
 pub use aim::{
     attack_indicator, camera_delta, hotbar_slot, item_places_entity_on_tap, item_uses_on_tap,
     projectile_crosshair, screen_direction,
@@ -32,6 +34,13 @@ use std::time::{Duration, Instant};
 
 /// A world touch held this long without dragging becomes a hold (mining, eating).
 const HOLD_DELAY: Duration = Duration::from_millis(350);
+/// The same in creative ([`TouchControls::creative`]): a break there is instant, so a hold waits
+/// longer (TouchController's 7 ticks against 5, of the 350 ms).
+// ponytail: a constant (TouchController has both as settings); a setting if players want to tune it.
+const CREATIVE_HOLD_DELAY: Duration = Duration::from_millis(490);
+/// The joystick sprints when pushed past this multiple of its radius: a margin, so a thumb resting
+/// on the rim doesn't flicker sprint.
+const SPRINT_RIM: f32 = 1.1;
 /// How long the marker of a short world tap stays.
 const MARKER_TIME: Duration = Duration::from_millis(180);
 /// Two taps on the D-pad's sneak button closer than this toggle crouching.
@@ -133,6 +142,8 @@ pub struct TouchControls {
     /// a finger lands, so a change mid-hold (the last apple eaten) can't turn
     /// eating into mining.
     pub hold_uses_item: bool,
+    /// The player breaks blocks at once (creative): a hold starts later ([`CREATIVE_HOLD_DELAY`]).
+    pub creative: bool,
     /// Where this tick's world action aims (0..1 of the surface), set by
     /// [`Self::poll_state`].
     pub aim: Option<[f32; 2]>,
@@ -168,6 +179,8 @@ pub struct TouchControls {
     last_up_tap: Option<Instant>,
     /// Meridian: the finger whose double tap on the D-pad's up arrow sprints while it is held.
     dpad_sprint: Option<u64>,
+    /// Meridian: the D-pad finger's slide onto the centre ([`dpad_slide::Slide`]).
+    slide: dpad_slide::Slide,
     aspect: f32,
     /// Meridian: the HUD's size in GUI pixels (0 until known), for the inventory's hotbar cell.
     hud: [f32; 2],
@@ -567,6 +580,15 @@ impl TouchControls {
         }
     }
 
+    /// How long a world touch rests before it is a hold.
+    fn hold_delay(&self) -> Duration {
+        if self.creative {
+            CREATIVE_HOLD_DELAY
+        } else {
+            HOLD_DELAY
+        }
+    }
+
     fn world_gestures(&self) -> bool {
         !self.crosshair() || self.settings.crosshair_gestures
     }
@@ -602,9 +624,16 @@ impl TouchControls {
         }
         let aspect = self.aspect();
         let button_look = self.settings.attack_button_look;
+        let hold_delay = self.hold_delay();
+        if let Some((Role::Move(anchor), _)) = self.fingers.get(&id).copied() {
+            self.dpad_slide(anchor, point);
+        }
         let Some((role, previous)) = self.fingers.get_mut(&id) else {
             return [0.0; 2];
         };
+        // The turn is measured from here: the last event, or the landing point for the event that
+        // first crosses the slop, so the distance moved before it isn't lost.
+        let mut from = *previous;
         let turns = match role {
             Role::Look {
                 start,
@@ -613,10 +642,14 @@ impl TouchControls {
                 committed,
                 ..
             } => {
-                if !*dragged && since.elapsed() >= HOLD_DELAY {
+                if !*dragged && since.elapsed() >= hold_delay {
                     *committed = true;
                 }
+                let was_dragged = *dragged;
                 *dragged |= ((point[0] - start[0]) * aspect).hypot(point[1] - start[1]) > DRAG_SLOP;
+                if *dragged && !was_dragged {
+                    from = *start;
+                }
                 *dragged
             }
             role if button_look && Self::button_can_pan(role) => {
@@ -630,7 +663,7 @@ impl TouchControls {
             }
             _ => false,
         };
-        let delta = [point[0] - previous[0], point[1] - previous[1]];
+        let delta = [point[0] - from[0], point[1] - from[1]];
         *previous = point;
         if turns { delta } else { [0.0; 2] }
     }
@@ -644,6 +677,9 @@ impl TouchControls {
         self.landed.remove(&id);
         self.button_drag.remove(&id);
         let (role, _) = self.fingers.remove(&id)?;
+        if matches!(role, Role::Move(_)) {
+            self.slide.reset();
+        }
         self.key_events.extend(release_event(&role));
         Some(role)
     }
@@ -674,7 +710,7 @@ impl TouchControls {
         else {
             return;
         };
-        if self.world_gestures() && !dragged && since.elapsed() < HOLD_DELAY {
+        if self.world_gestures() && !dragged && since.elapsed() < self.hold_delay() {
             self.tap_aim = Some(self.aim_at(start));
             self.last_marker = Some((start, Instant::now()));
             self.pending_tap = Some(held_use);
@@ -726,6 +762,8 @@ impl TouchControls {
                         self.last_up_tap = Some(now);
                     }
                 }
+                self.slide.reset();
+                self.dpad_slide(anchor, point);
                 Role::Move(anchor)
             }
             Some(Control::Shield) => {
@@ -794,6 +832,14 @@ impl TouchControls {
                     dropped: false,
                 }
             }
+            // Meridian: one world finger at a time; a second (a palm, a stray finger) does nothing.
+            None if self
+                .fingers
+                .values()
+                .any(|(role, _)| matches!(role, Role::Look { .. })) =>
+            {
+                Role::Ignore
+            }
             None => Role::Look {
                 start: point,
                 since: Instant::now(),
@@ -830,6 +876,32 @@ impl TouchControls {
             && (anchor[1] - point[1]) / radius >= 1.0 / 3.0
     }
 
+    /// Meridian: the D-pad's cell under `point`: each axis -1, 0 or 1, as [`Self::state`] reads it.
+    fn dpad_cell(&self, anchor: [f32; 2], point: [f32; 2]) -> [f32; 2] {
+        let radius = self.placement(Control::Move).size / 2.0;
+        [
+            (point[0] - anchor[0]) * self.aspect() / radius,
+            (anchor[1] - point[1]) / radius,
+        ]
+        .map(|v| if v.abs() < 1.0 / 3.0 { 0.0 } else { v.signum() })
+    }
+
+    /// Meridian: the D-pad finger is at `point`: sliding onto the centre jumps once while the
+    /// player walks, when jump is the D-pad's centre button (`swap_jump_sneak`) and it isn't the
+    /// up button of flying or swimming.
+    fn dpad_slide(&mut self, anchor: [f32; 2], point: [f32; 2]) {
+        if self.settings.mode != Mode::Dpad {
+            return;
+        }
+        let jumps = self.settings.swap_jump_sneak
+            && self.visible(Control::Jump)
+            && !(self.vertical_movement || self.swimming);
+        if self.slide.update(self.dpad_cell(anchor, point), jumps) {
+            self.pending.set(Button::South, true);
+            self.clicked = true;
+        }
+    }
+
     /// Meridian: lets go of the keys toggle buttons press (in [`Self::key_events`]).
     pub fn release_latched(&mut self) {
         for key in self.latched_keys.drain(..) {
@@ -850,6 +922,7 @@ impl TouchControls {
         self.last_sneak_tap = None;
         self.last_up_tap = None;
         self.dpad_sprint = None;
+        self.slide.reset();
         self.sprint_latched = false;
         self.pending = PadState::default();
         self.aim = None;
@@ -898,6 +971,7 @@ impl TouchControls {
             return state;
         }
         let mut hold = None;
+        let hold_delay = self.hold_delay();
         for (role, point) in self.fingers.values_mut() {
             if let Role::Look {
                 since,
@@ -907,7 +981,7 @@ impl TouchControls {
                 ..
             } = role
             {
-                if !*dragged && since.elapsed() >= HOLD_DELAY {
+                if !*dragged && since.elapsed() >= hold_delay {
                     *committed = true;
                 }
                 if !*dragged || *committed {
@@ -962,10 +1036,11 @@ impl TouchControls {
                     ];
                     if self.settings.mode == Mode::Dpad {
                         left = left.map(|v| if v.abs() < 1.0 / 3.0 { 0.0 } else { v.signum() });
+                        left = self.slide.walking(left);
                     }
                     // Pushing forward past the joystick's rim sprints; coming
                     // back inside stops.
-                    let sprint = left[1] > 1.0;
+                    let sprint = left[1] > SPRINT_RIM;
                     let length = left[0].hypot(left[1]).max(1.0);
                     state.left = left.map(|v| v / length);
                     if left[1] > 0.0 && self.dpad_sprint == Some(*id) {

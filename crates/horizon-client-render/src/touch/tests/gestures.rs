@@ -234,9 +234,9 @@ fn eating_survives_drift_and_ends_with_its_finger() {
     t.hold_uses_item = false; // the last item eaten can't turn into mining
     assert_eq!(t.poll_state().triggers, [1.0, 0.0]);
     assert_eq!(t.aim, Some([0.66, 0.46]));
-    // A second finger turning the camera doesn't change the hold.
+    // A second world finger neither turns the camera nor changes the hold.
     t.update(2, [0.4, 0.3], true, false);
-    assert_ne!(t.update(2, [0.45, 0.3], false, false), [0.0; 2]);
+    assert_eq!(t.update(2, [0.45, 0.3], false, false), [0.0; 2]);
     assert_eq!(t.poll_state().triggers, [1.0, 0.0]);
     t.update(1, [0.66, 0.46], false, true);
     assert_eq!(t.poll_state().triggers, [0.0; 2]);
@@ -282,4 +282,62 @@ fn the_marker_follows_a_look_finger_only_in_tap_schemes() {
     t.settings.mode = Mode::Crosshair;
     t.update(1, [0.6, 0.4], true, false);
     assert_eq!(t.pointer(), None);
+}
+
+#[test]
+fn the_move_that_crosses_the_slop_loses_no_distance() {
+    let mut t = TouchControls::default();
+    t.update(1, [0.5, 0.5], true, false);
+    assert_eq!(t.update(1, [0.505, 0.5], false, false), [0.0; 2]);
+    let turn = t.update(1, [0.52, 0.5], false, false);
+    assert!(
+        (turn[0] - 0.02).abs() < 1e-6 && turn[1].abs() < 1e-6,
+        "{turn:?}"
+    );
+    // From then on each move turns by its own step.
+    let turn = t.update(1, [0.53, 0.5], false, false);
+    assert!((turn[0] - 0.01).abs() < 1e-6, "{turn:?}");
+}
+
+#[test]
+fn a_second_world_finger_does_nothing_until_the_first_lifts() {
+    let mut t = TouchControls::default();
+    t.settings.mode = Mode::Tap;
+    t.update(1, [0.6, 0.4], true, false);
+    t.update(2, [0.3, 0.4], true, false);
+    assert!(matches!(role(&t, 2), Role::Ignore));
+    assert_eq!(t.update(2, [0.4, 0.4], false, false), [0.0; 2]);
+    t.update(2, [0.4, 0.4], false, true);
+    assert_eq!(t.take_tap(), None);
+    // The first finger is as it was, and once it lifts the next one is a world finger again.
+    assert_ne!(t.update(1, [0.7, 0.4], false, false), [0.0; 2]);
+    t.update(1, [0.7, 0.4], false, true);
+    t.update(3, [0.3, 0.4], true, false);
+    assert!(matches!(role(&t, 3), Role::Look { .. }));
+}
+
+#[test]
+fn a_hold_starts_later_in_creative() {
+    for (creative, ms, holds) in [
+        (false, 300, false),
+        (true, 300, false),
+        (false, 400, true),
+        (true, 400, false),
+        (true, 500, true),
+    ] {
+        let mut t = TouchControls::default();
+        t.settings.mode = Mode::Tap;
+        t.creative = creative;
+        t.update(1, [0.6, 0.4], true, false);
+        age(&mut t, 1, ms);
+        t.poll_state();
+        assert_eq!(t.holding, holds, "creative {creative}, {ms} ms");
+        t.update(1, [0.6, 0.4], false, true);
+        // A touch that rested that long is a tap only if it is not yet a hold.
+        assert_eq!(
+            t.take_tap().is_some(),
+            !holds,
+            "creative {creative}, {ms} ms"
+        );
+    }
 }
