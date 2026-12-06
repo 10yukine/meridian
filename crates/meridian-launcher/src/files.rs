@@ -181,14 +181,6 @@ fn repack_resource_pack_zip(
         let _ = fs::remove_file(&part);
         return Err(e);
     }
-    #[cfg(windows)]
-    if dest.exists() {
-        let _ = fs::remove_file(dest);
-    }
-    #[cfg(windows)]
-    if dest.exists() {
-        let _ = fs::remove_file(dest);
-    }
     fs::rename(&part, dest).map_err(|e| {
         let _ = fs::remove_file(&part);
         format!("{}: {e}", dest.display())
@@ -214,10 +206,6 @@ pub(crate) fn copy_zip_atomically(zip_path: &Path, dest: &Path) -> Result<(), St
     if let Err(e) = copy_res {
         let _ = fs::remove_file(&part);
         return Err(format!("{}: {e}", dest.display()));
-    }
-    #[cfg(windows)]
-    if dest.exists() {
-        let _ = fs::remove_file(dest);
     }
     fs::rename(&part, dest).map_err(|e| {
         let _ = fs::remove_file(&part);

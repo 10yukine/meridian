@@ -355,10 +355,6 @@ pub fn convert_smod_to_hmod(
             crate::Content::read(&tmp_path, &package.manifest)?;
         }
 
-        #[cfg(windows)]
-        if dst_hmod.exists() {
-            let _ = std::fs::remove_file(dst_hmod);
-        }
         std::fs::rename(&tmp_path, dst_hmod)
             .map_err(|e| format!("{}: {e}", dst_hmod.display()))?;
 
