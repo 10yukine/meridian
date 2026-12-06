@@ -1311,12 +1311,7 @@ mod tests {
         zip.start_file("horizon-mod.toml", zip::write::SimpleFileOptions::default())
             .unwrap();
         zip.write_all(
-            b"id = \"demo_mod\"
-name = \"Demo\"
-version = \"1.0.0\"
-api = \"0.2\"
-capabilities = [\"registries\"]
-",
+            b"id = \"demo_mod\"\nname = \"Demo\"\nversion = \"1.0.0\"\napi = \"0.2\"\ncapabilities = [\"registries\"]\n",
         )
         .unwrap();
         zip.finish().unwrap();

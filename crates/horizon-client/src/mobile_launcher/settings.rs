@@ -612,7 +612,11 @@ impl MobileLauncher {
             SettingsTab::Files => {
                 // Five import rows and Export World; a release build has no Native Build row,
                 // because no player can write `native/trusted-sha256.txt` there.
-                let rows = if crate::launcher_backend::RELEASE { 5.0 } else { 6.0 };
+                let rows = if crate::launcher_backend::RELEASE {
+                    5.0
+                } else {
+                    6.0
+                };
                 let content_h = rows * f_row_h + if status_shown { 24.0 } else { 0.0 };
                 content_h
             }

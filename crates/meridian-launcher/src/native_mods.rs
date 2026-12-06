@@ -334,13 +334,18 @@ fn same_install(
         .iter()
         .map(|name| (*name).to_owned())
         .collect();
-    small.extend(record.mods.iter().map(|item| format!("mods/{}.hmod", item.id)));
-    small
-        .iter()
-        .all(|name| match (fs::read(staging.join(name)), fs::read(installed.join(name))) {
+    small.extend(
+        record
+            .mods
+            .iter()
+            .map(|item| format!("mods/{}.hmod", item.id)),
+    );
+    small.iter().all(
+        |name| match (fs::read(staging.join(name)), fs::read(installed.join(name))) {
             (Ok(a), Ok(b)) => a == b,
             _ => false,
-        })
+        },
+    )
 }
 
 fn profile_id(app_root: &Path, profile_home: &Path) -> Result<String, String> {
@@ -798,27 +803,17 @@ mod tests {
         fs::create_dir_all(&native).unwrap();
         let revision = "a".repeat(40);
         let mod_manifest = format!(
-            "id='fixture'
-name='Fixture'
-version='1.0.0'
-api='0.2'
-side='client'
-capabilities=['registries']
-[native]
-game='26.3'
-horizon='{revision}'
-mixins='{revision}'
-"
+            "id='fixture'\nname='Fixture'\nversion='1.0.0'\napi='0.2'\nside='client'\ncapabilities=['registries']\n[native]\ngame='26.3'\nhorizon='{revision}'\nmixins='{revision}'\n"
         );
         let package = root.join("fixture.hmod");
         write_zip(
             &package,
             &[
                 ("horizon-mod.toml", mod_manifest.as_bytes()),
-                ("Cargo.toml", b"[package]
-name='fixture'
-version='1.0.0'
-"),
+                (
+                    "Cargo.toml",
+                    b"[package]\nname='fixture'\nversion='1.0.0'\n",
+                ),
                 ("src/lib.rs", b"// native fixture"),
             ],
         );
@@ -841,16 +836,22 @@ version='1.0.0'
             let digest = sha256_hex(&fs::read(&bundle).unwrap());
             let trusted = native.join("trusted-sha256.txt");
             let mut lines = fs::read_to_string(&trusted).unwrap_or_default();
-            lines.push_str(&format!("{digest}
-"));
+            lines.push_str(&format!("{digest}\n"));
             fs::write(trusted, lines).unwrap();
             bundle
         };
         let a = make("a.mnbundle", b"library a");
         let b = make("b.mnbundle", b"library b");
         let import = |bundle: &Path| {
-            import_native_bundle_for_build(bundle, &root, &root, "1", Some("123:4"), Some(&revision))
-                .unwrap();
+            import_native_bundle_for_build(
+                bundle,
+                &root,
+                &root,
+                "1",
+                Some("123:4"),
+                Some(&revision),
+            )
+            .unwrap();
             fs::read_to_string(native.join("current")).unwrap()
         };
         let key_a = import(&a);
