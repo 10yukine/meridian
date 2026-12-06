@@ -4874,6 +4874,17 @@ impl Game<'_> {
             } else {
                 self.settings.attack_indicator
             };
+            // Meridian: the tap schemes aim at the finger and draw no crosshair in the middle; the
+            // attack gauge then goes to the hotbar.
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            let touch_crosshair_hidden = self.touch_crosshair_hidden();
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            let touch_crosshair_hidden = false;
+            let indicator = if touch_crosshair_hidden {
+                horizon_client_render::touch::attack_indicator(indicator, false)
+            } else {
+                indicator
+            };
             let delay = horizon_client::attack_strength::delay(self.main_hand_attack_speed());
             let strength = self.hand_strength.scale(0.0, self.main_hand_attack_speed());
             // The 3D crosshair (F3) takes the 2D one's place.
@@ -4882,6 +4893,7 @@ impl Game<'_> {
                 && (!spectator || self.spectator_crosshair())
                 && !self.debug_crosshair()
                 && !self.overlay_holds_view()
+                && !touch_crosshair_hidden
             {
                 let attack = (indicator == 1).then_some(strength);
                 let full = attack.is_some_and(|a| {
@@ -8380,12 +8392,19 @@ impl Game<'_> {
         // screen does not hide it: vanilla checks the HUD and the game mode, not the screen.
         let adventure = self.mode == horizon_client::command::args::GameMode::Adventure;
         let can_build = self.may_build() || adventure;
-        let outline = if block_outline_drawn(
-            self.ui.hide_gui,
-            self.entity_targeted(),
-            can_build,
-            self.shows_panorama(),
-        ) {
+        // Meridian: the tap schemes outline the block under the finger only while it is down.
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let touch_outline_hidden = self.touch_outline_hidden();
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let touch_outline_hidden = false;
+        let outline = if !touch_outline_hidden
+            && block_outline_drawn(
+                self.ui.hide_gui,
+                self.entity_targeted(),
+                can_build,
+                self.shows_panorama(),
+            )
+        {
             self.pick()
                 .filter(|h| {
                     self.may_build()

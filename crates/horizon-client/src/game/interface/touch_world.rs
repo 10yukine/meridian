@@ -95,6 +95,24 @@ impl Game<'_> {
         touch::screen_direction(forward, up, point, aspect, fov)
     }
 
+    /// Whether the middle crosshair is left out: in the tap schemes the player aims at the finger
+    /// (Bedrock draws no crosshair then), except while a projectile or a spear is held, which fly
+    /// along the view. Read from the item held now: `touch.projectile_crosshair` only follows the
+    /// item when a finger lands.
+    pub(super) fn touch_crosshair_hidden(&self) -> bool {
+        self.touch_shown()
+            && !self.pad.touch.crosshair()
+            && !self
+                .held()
+                .is_some_and(|stack| touch::projectile_crosshair(&stack.item))
+    }
+
+    /// Whether the block outline is left out: with no crosshair it follows the finger, so it shows
+    /// only while one acts on the world, not at the middle of the screen.
+    pub(super) fn touch_outline_hidden(&self) -> bool {
+        self.touch_crosshair_hidden() && self.touch_point().is_none()
+    }
+
     /// The yaw and pitch a server's use of the held item aims along (`UseItem`): the finger's ray
     /// in the tap schemes, so a bucket, a boat or a spawn egg acts where the player tapped, not at
     /// the middle of the screen. `None` is the camera's own (the crosshair schemes, no finger).
