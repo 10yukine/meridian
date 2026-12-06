@@ -2878,6 +2878,37 @@ fn dripstone_fills_cauldrons() {
     assert_eq!(w.name(BlockPos::new(0, 5, 0)), "water_cauldron[level=1]");
 }
 
+/// `PointedDripstoneBlock.FluidInfo.canFillCauldron()` (26.4): only a fluid
+/// source (or mud) fills cauldrons below a stalactite, never flowing or falling fluid.
+#[test]
+fn dripstone_only_fills_cauldrons_from_fluid_sources() {
+    let mut w = world!();
+    let block = w.id("dripstone_block", &[]);
+    let tip = w.id(
+        "pointed_dripstone",
+        &[("vertical_direction", "down"), ("thickness", "tip")],
+    );
+    let cauldron = w.id("cauldron", &[]);
+    for (level, expect) in [
+        ("1", "cauldron"),
+        ("8", "cauldron"),
+        ("0", "water_cauldron[level=1]"),
+    ] {
+        w.put(BlockPos::new(0, 11, 0), w.id("water", &[("level", level)]));
+        w.put(BlockPos::new(0, 10, 0), block);
+        w.put(BlockPos::new(0, 9, 0), tip);
+        w.put(BlockPos::new(0, 5, 0), cauldron);
+        for _ in 0..100 {
+            w.b()
+                .random_tick(&mut w.level, &mut w.ticks, BlockPos::new(0, 9, 0));
+        }
+        for _ in 0..80 {
+            w.tick();
+        }
+        assert_eq!(w.name(BlockPos::new(0, 5, 0)), expect, "water level {level}");
+    }
+}
+
 /// `PointedDripstoneBlock.canGrow`: the fluid two blocks above the tip must be
 /// water AND a source (`FluidState.is(Fluids.WATER)` and `isSource`), so
 /// flowing and falling water, which are other fluids of the family, grow nothing.

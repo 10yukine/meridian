@@ -238,12 +238,12 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         }
     }
     /// `PointedDripstoneBlock.getFluidAboveStalactite`: (position above the
-    /// root, fluid, state there).
+    /// root, fluid, `canFillCauldron` / `source`, state there).
     fn dripstone_fluid_above(
         &self,
         state: BlockStateId,
         pos: BlockPos,
-    ) -> Option<(BlockPos, FluidKind, BlockStateId)> {
+    ) -> Option<(BlockPos, FluidKind, bool, BlockStateId)> {
         let b = self.b;
         if !self.speleothem_with(state, Direction::Down) {
             return None;
@@ -262,14 +262,15 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         )?;
         let above_pos = above(root);
         let above_state = self.state(above_pos);
-        let fluid = if b.is_block(above_state, b.named.mud)
+        let (fluid, source) = if b.is_block(above_state, b.named.mud)
             && !self.level.dimension_type().water_evaporates
         {
-            FluidKind::Water
+            (FluidKind::Water, true)
         } else {
-            b.fluid(above_state).kind()
+            let fluid_state = b.fluid(above_state);
+            (fluid_state.kind(), fluid_state.is_source())
         };
-        Some((above_pos, fluid, above_state))
+        Some((above_pos, fluid, source, above_state))
     }
     fn dripstone_transfer_fluid(&mut self, state: BlockStateId, pos: BlockPos, value: f32) {
         let b = self.b;
@@ -281,9 +282,14 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         {
             return;
         }
-        let Some((source_pos, fluid, source_state)) = self.dripstone_fluid_above(state, pos) else {
+        let Some((source_pos, fluid, source, source_state)) =
+            self.dripstone_fluid_above(state, pos)
+        else {
             return;
         };
+        if !source {
+            return;
+        }
         let probability = match fluid {
             FluidKind::Water => 0.175_781_25,
             FluidKind::Lava => 0.058_593_75,
@@ -346,7 +352,8 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let tip_state = self.state(tip);
         let fluid = self
             .dripstone_fluid_above(tip_state, tip)
-            .map(|(_, f, _)| f)
+            .filter(|(_, _, source, _)| *source)
+            .map(|(_, f, _, _)| f)
             .filter(|f| matches!(*f, FluidKind::Water | FluidKind::Lava))
             .unwrap_or(FluidKind::Empty);
         if fluid == FluidKind::Empty || !self.cauldron_can_receive(state, fluid) {

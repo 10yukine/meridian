@@ -1858,6 +1858,21 @@ fn leaves_ambient_sound(
         }
     }
 }
+/// `PointedDripstoneBlock.FluidInfo.canFillCauldron()` (26.4): true for mud
+/// (unless water evaporates) or a fluid source block.
+fn dripstone_can_fill_cauldron(
+    is_mud: bool,
+    ultrawarm: bool,
+    fluid: Fluid,
+    fluid_level: u8,
+    fluid_falling: bool,
+) -> bool {
+    if is_mud && !ultrawarm {
+        true
+    } else {
+        fluid != Fluid::None && fluid_level == 8 && !fluid_falling
+    }
+}
 /// `PointedDripstoneBlock.animateTick`: a free-hanging stalactite tip drips the
 /// fluid above the root of its stalactite.
 fn dripstone_drip(
@@ -1894,16 +1909,23 @@ fn dripstone_drip(
         return;
     };
     let above = ctx.facts.get(ctx.state([root[0], root[1] + 1, root[2]]));
+    let is_mud = &*above.name == "minecraft:mud";
     // Mud above the root counts as a water source unless water evaporates here.
-    let fluid = if &*above.name == "minecraft:mud" && !ctx.ultrawarm {
+    let fluid = if is_mud && !ctx.ultrawarm {
         Fluid::Water
     } else {
         above.fluid
     };
-    // canFillCauldron is `fluid == Fluids.LAVA || fluid == Fluids.WATER`: the
-    // fluid above the root by its type, not by whether it is still a source, so
-    // a flowing fluid drips under the same 2% roll a source does.
-    if roll >= 0.02 && fluid == Fluid::None {
+    // 26.4 `FluidInfo.canFillCauldron()` returns `this.source`: only overworld
+    // mud or source fluid qualifies for the 12% drip roll; flowing fluid uses 2%.
+    let can_fill_cauldron = dripstone_can_fill_cauldron(
+        is_mud,
+        ctx.ultrawarm,
+        fluid,
+        above.fluid_level,
+        above.fluid_falling,
+    );
+    if roll >= 0.02 && !can_fill_cauldron {
         return;
     }
     // getDripParticle: no fluid drips what the dimension's default says.
@@ -2370,6 +2392,16 @@ mod tests {
         let c = redstone_color(15);
         assert!((c[0] - 1.0).abs() < 1e-6);
         assert!((c[1] - (51.0 / 255.0)).abs() < 0.01);
+    }
+    #[test]
+    fn dripstone_source_roll_requires_source_fluid_or_overworld_mud() {
+        assert!(dripstone_can_fill_cauldron(true, false, Fluid::Water, 0, false));
+        assert!(!dripstone_can_fill_cauldron(true, true, Fluid::None, 0, false));
+        assert!(dripstone_can_fill_cauldron(false, false, Fluid::Water, 8, false));
+        assert!(dripstone_can_fill_cauldron(false, false, Fluid::Lava, 8, false));
+        assert!(!dripstone_can_fill_cauldron(false, false, Fluid::Water, 7, false));
+        assert!(!dripstone_can_fill_cauldron(false, false, Fluid::Water, 8, true));
+        assert!(!dripstone_can_fill_cauldron(false, false, Fluid::None, 0, false));
     }
 }
 
