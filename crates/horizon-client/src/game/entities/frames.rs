@@ -112,6 +112,16 @@ pub(super) fn hanging_drop_position(center: [f64; 3], step: [i32; 3]) -> [f64; 3
         center[2] + f64::from(step[2]) * 0.15,
     ]
 }
+/// `ItemFrame.dropItem` (26.4): ceiling-mounted (`Direction.DOWN`) frames
+/// drop 0.25 blocks lower (`yItemOffset = -0.25F`) on top of
+/// `HangingEntity.spawnAtLocation`.
+fn frame_drop_position(center: [f64; 3], step: [i32; 3]) -> [f64; 3] {
+    let mut at = hanging_drop_position(center, step);
+    if step[1] < 0 {
+        at[1] -= 0.25;
+    }
+    at
+}
 /// A frame's item, waiting for its model: the frames' borrow of `self` ends
 /// before `resolve_item` reads the pack.
 struct FramedItem {
@@ -576,7 +586,7 @@ impl Game<'_> {
             return;
         }
         let c = center(f);
-        let at = hanging_drop_position(c, f.step());
+        let at = frame_drop_position(c, f.step());
         let mut drops = Vec::new();
         if with_frame {
             // `ItemFrame.getFrameItemStackWithData` (glow frames share it).
@@ -1159,6 +1169,20 @@ mod game_event_tests {
         game.tick_item_frames();
         assert!(game.item_frames.is_empty(), "nothing holds the frame");
         assert_eq!(posted(), [("minecraft:block_change", center, None)]);
+    }
+}
+
+#[cfg(test)]
+mod drop_position_tests {
+    use super::{frame_drop_position, hanging_drop_position};
+
+    #[test]
+    fn ceiling_item_frame_drops_quarter_block_lower_without_changing_hanging_base() {
+        let center = [0.5, 64.96875, 0.5];
+        assert_eq!(hanging_drop_position(center, [0, -1, 0]), center);
+        assert_eq!(frame_drop_position(center, [0, -1, 0]), [0.5, 64.71875, 0.5]);
+        assert_eq!(frame_drop_position(center, [0, 1, 0]), center);
+        assert_eq!(frame_drop_position(center, [1, 0, 0]), [0.65, 64.96875, 0.5]);
     }
 }
 
