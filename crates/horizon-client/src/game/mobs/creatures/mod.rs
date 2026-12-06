@@ -6582,14 +6582,7 @@ impl Game<'_> {
             .items()
             .get(&item)
             .is_some_and(|i| i.max_damage > 0);
-        // Wolf.mobInteract: the owner's #wolf_collar_dyes item only ever dyes the
-        // collar; one of the colour the collar already has does nothing.
-        let wolf_collar_dye = self
-            .res
-            .items()
-            .item_tags
-            .get("minecraft:wolf_collar_dyes")
-            .is_some_and(|t| t.contains(&*item));
+        // Wild and tame mobs follow their `mobInteract` rules.
         let parrot_poisonous = self
             .res
             .items()
@@ -6807,15 +6800,13 @@ impl Game<'_> {
                     m.extra.color = c as u8;
                 }
                 consume = true;
+                sound = Some(("item.dye.use", 1.0, 1.0));
             }
             // Wolf.mobInteract: Animal.mobInteract first breeds an adult or
             // grows a baby with the food; only when it did not does the owner
-            // make the pet sit or stand.
+            // make the pet sit or stand (same-color dye also falls through).
             Species::Wolf
-                if m.extra.tame
-                    && m.extra.owner == Some(acting)
-                    && !wolf_collar_dye
-                    && !(is_food && takes_food(m)) =>
+                if m.extra.tame && m.extra.owner == Some(acting) && !(is_food && takes_food(m)) =>
             {
                 m.extra.sitting = !m.extra.sitting;
                 m.ai.jumping = false;
@@ -6882,6 +6873,7 @@ impl Game<'_> {
                 }
                 m.persistent = true;
                 consume = true;
+                sound = Some(("item.dye.use", 1.0, 1.0));
             }
             Species::Cat
                 if m.extra.tame

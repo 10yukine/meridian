@@ -1,6 +1,7 @@
-//! `Wolf.mobInteract` for the owner of a tame wolf (#12939): an item of
-//! `#wolf_collar_dyes` only ever dyes the collar, so one of the colour the collar
-//! already has does nothing, while another item still makes it sit or stand.
+//! `Wolf.mobInteract` for the owner of a tame wolf (26.4): another collar
+//! color dyes the collar and consumes the dye without toggling sit, while a
+//! dye matching the current collar color or any other non-food item falls
+//! through to toggle sitting.
 use super::*;
 use horizon_client::chunk::Chunk;
 use horizon_client::mobs::Mob;
@@ -80,7 +81,7 @@ fn use_on_wolf(game: &mut Game<'_>, item: &str) -> (bool, u8, u32) {
 
 #[test]
 #[ignore = "daily"]
-fn the_collars_own_dye_leaves_a_wolf_as_it_was() {
+fn wolf_collar_dye_uses_different_color_and_falls_through_same_color() {
     let mut resources = None;
     let mut game = game(&mut resources);
     let red = game.mobs[0].extra.color;
@@ -89,18 +90,18 @@ fn the_collars_own_dye_leaves_a_wolf_as_it_was() {
         "red",
         "a tamed wolf's collar starts red"
     );
-    // The colour it already has: nothing happens, and the dye stays.
-    assert_eq!(use_on_wolf(&mut game, "minecraft:red_dye"), (false, red, 1));
-    // Another colour dyes the collar and is used up; the wolf keeps standing.
+    // The colour it already has: falls through to sitting and keeps the dye.
+    assert_eq!(use_on_wolf(&mut game, "minecraft:red_dye"), (true, red, 1));
+    // Another colour dyes the collar and is used up; the wolf keeps sitting.
     let (sitting, color, left) = use_on_wolf(&mut game, "minecraft:blue_dye");
-    assert!(!sitting);
+    assert!(sitting);
     assert_eq!(
         horizon_client::mobs::render::DYE_NAMES[usize::from(color)],
         "blue"
     );
     assert_eq!(left, 0);
+    // Same collar colour again falls through and makes a sitting wolf stand.
+    assert_eq!(use_on_wolf(&mut game, "minecraft:blue_dye"), (false, color, 1));
     // Any other item still makes the owner's wolf sit.
     assert!(use_on_wolf(&mut game, "minecraft:stick").0);
-    // And the collar's own dye leaves a sitting wolf sitting.
-    assert!(use_on_wolf(&mut game, "minecraft:blue_dye").0);
 }
