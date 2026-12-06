@@ -78,11 +78,12 @@ impl Game<'_> {
         }
         let sneaking = self.keys.held(Action::Sneak);
         match m.species() {
-            // Villager.mobInteract: trading, or a baby's head shake. A sleeping
-            // villager falls back to super.mobInteract, which passes.
-            Species::Villager => item != "minecraft:villager_spawn_egg" && !villager::sleeping(m),
-            // WanderingTrader.mobInteract: trading.
-            Species::WanderingTrader => item != "minecraft:villager_spawn_egg",
+            // Villager.mobInteract (26.4): trading, or a baby's head shake. A
+            // sleeping villager falls back to super.mobInteract, which passes.
+            Species::Villager => !villager::sleeping(m),
+            // WanderingTrader.mobInteract (26.4): trading (no longer skips
+            // villager_spawn_egg).
+            Species::WanderingTrader => true,
             // AbstractHorse, Camel: ridden (or their inventory opened); a baby only eats.
             s if equine::is_equine(s)
                 || llama::is_llama(s)

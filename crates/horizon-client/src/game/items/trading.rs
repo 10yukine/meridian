@@ -202,6 +202,23 @@ pub(super) fn write_random_sequences(world_root: &std::path::Path, data: &mut Ra
     }
 }
 
+/// `Villager.mobInteract` / `WanderingTrader.mobInteract`: whether the trader
+/// starts an interaction (`false` when dead, already trading/station-open, or a
+/// sleeping villager).
+fn trader_accepts_interact(
+    species: Species,
+    alive: bool,
+    station_open: bool,
+    trading: bool,
+    sleeping: bool,
+) -> bool {
+    matches!(species, Species::Villager | Species::WanderingTrader)
+        && alive
+        && !station_open
+        && !trading
+        && !(species == Species::Villager && sleeping)
+}
+
 impl Game<'_> {
     /// `RandomSequences` as `random_sequences.dat` (not on a server's guest).
     pub(super) fn save_random_sequences(&mut self) {
@@ -294,22 +311,22 @@ impl Game<'_> {
             trade.unset = false;
         }
     }
-    /// `Villager.mobInteract` / `WanderingTrader.mobInteract`: shake the
+    /// `Villager.mobInteract` / `WanderingTrader.mobInteract` (26.4): shake the
     /// head without offers, else open the trading screen.
     pub(super) fn interact_trader(
         &mut self,
         index: usize,
-        item: &str,
+        _item: &str,
     ) -> horizon_client::Result<bool> {
         let m = &self.mobs[index];
         let species = m.species();
-        if !matches!(species, Species::Villager | Species::WanderingTrader)
-            || !m.alive()
-            || item == "minecraft:villager_spawn_egg"
-            || self.station.is_some()
-            || m.extra.flag2
-            || (species == Species::Villager && villager::sleeping(m))
-        {
+        if !trader_accepts_interact(
+            species,
+            m.alive(),
+            self.station.is_some(),
+            m.extra.flag2,
+            villager::sleeping(m),
+        ) {
             return Ok(false);
         }
         if m.is_baby() {
@@ -1136,5 +1153,51 @@ mod tests {
         assert_eq!(at(45.0, 45.0, false), Some(Cursor::PointingHand));
         // 7 offers: the disabled scroller takes no cursor.
         assert!(scroller_rect(7, 0).is_none());
+    }
+
+    #[test]
+    fn trader_interaction_gate_matches_26_4_villager_and_wandering_trader() {
+        assert!(trader_accepts_interact(
+            Species::WanderingTrader,
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(trader_accepts_interact(
+            Species::Villager,
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(!trader_accepts_interact(
+            Species::Villager,
+            true,
+            false,
+            false,
+            true
+        ));
+        assert!(!trader_accepts_interact(
+            Species::WanderingTrader,
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(!trader_accepts_interact(
+            Species::WanderingTrader,
+            true,
+            true,
+            false,
+            false
+        ));
+        assert!(!trader_accepts_interact(
+            Species::WanderingTrader,
+            true,
+            false,
+            true,
+            false
+        ));
     }
 }
