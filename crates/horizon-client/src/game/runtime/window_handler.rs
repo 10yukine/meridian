@@ -535,6 +535,12 @@ impl ApplicationHandler for Game<'_> {
         drop(window_step);
         match self.new_renderer(window.clone()) {
             Ok(r) => {
+                if self.settings.fresh_install && self.options.benchmark.is_none() && !self.options.offscreen {
+                    self.settings.fresh_install = false;
+                    if horizon_client_render::phone_defaults::apply_for_gpu_if_fresh(&r.info, &mut self.settings) {
+                        self.settings.save(&Game::options_path());
+                    }
+                }
                 self.renderer = Some(r);
                 self.world_renderer_ready = true;
             }

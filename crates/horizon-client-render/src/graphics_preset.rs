@@ -4,7 +4,8 @@
 //! Performance adds the ones that change it. What no table names keeps the player's
 //! choice: the display preferences (`graphics_ui`'s `touched`), Far Detail and Leaf
 //! Culling, which follow the machine and the look the player picked, and Translucent
-//! Batching, on unless the player turned it off.
+//! Batching, on unless the player turned it off. Potato provides the lowest settings
+//! below Full Performance.
 use super::{EntityCullingMode, GpuCullingMode, ParticleCullingMode, Preset, Upscaling};
 use crate::settings::Settings;
 
@@ -20,6 +21,7 @@ struct Table {
     clouds: &'static str,
     /// 0 all, 1 decreased, 2 minimal.
     particles: u8,
+    smooth_lighting: bool,
     entity_shadows: bool,
     biome_blend: i32,
     mipmap_levels: i32,
@@ -29,18 +31,22 @@ struct Table {
     /// Far terrain's range in chunks; 0 is off.
     lod_distance: u32,
     opaque_ice: bool,
+    animated_textures: bool,
+    chunk_updates: u32,
     resolution_scale: u32,
+    dynamic_resolution: bool,
     fxaa: bool,
     dither_cutout_mips: bool,
 }
 
 fn table(preset: Preset) -> Option<Table> {
     Some(match preset {
-        Preset::FullPerformance => Table {
-            render_distance: 6,
+        Preset::Potato => Table {
+            render_distance: 4,
             simulation_distance: 5,
             clouds: "false",
             particles: 2,
+            smooth_lighting: false,
             entity_shadows: false,
             biome_blend: 0,
             mipmap_levels: 0,
@@ -49,7 +55,31 @@ fn table(preset: Preset) -> Option<Table> {
             weather_radius: 3,
             lod_distance: 0,
             opaque_ice: true,
+            animated_textures: false,
+            chunk_updates: 4,
+            resolution_scale: 25,
+            dynamic_resolution: true,
+            fxaa: false,
+            dither_cutout_mips: false,
+        },
+        Preset::FullPerformance => Table {
+            render_distance: 6,
+            simulation_distance: 5,
+            clouds: "false",
+            particles: 2,
+            smooth_lighting: true,
+            entity_shadows: false,
+            biome_blend: 0,
+            mipmap_levels: 0,
+            entity_distance: 0.5,
+            cutout_leaves: false,
+            weather_radius: 3,
+            lod_distance: 0,
+            opaque_ice: true,
+            animated_textures: true,
+            chunk_updates: 0,
             resolution_scale: 75,
+            dynamic_resolution: false,
             fxaa: false,
             dither_cutout_mips: false,
         },
@@ -58,6 +88,7 @@ fn table(preset: Preset) -> Option<Table> {
             simulation_distance: 6,
             clouds: "false",
             particles: 2,
+            smooth_lighting: true,
             entity_shadows: false,
             biome_blend: 0,
             mipmap_levels: 0,
@@ -66,7 +97,10 @@ fn table(preset: Preset) -> Option<Table> {
             weather_radius: 3,
             lod_distance: 0,
             opaque_ice: false,
+            animated_textures: true,
+            chunk_updates: 0,
             resolution_scale: 100,
+            dynamic_resolution: false,
             fxaa: false,
             dither_cutout_mips: false,
         },
@@ -75,6 +109,7 @@ fn table(preset: Preset) -> Option<Table> {
             simulation_distance: 8,
             clouds: "fast",
             particles: 1,
+            smooth_lighting: true,
             entity_shadows: true,
             biome_blend: 1,
             mipmap_levels: 2,
@@ -83,7 +118,10 @@ fn table(preset: Preset) -> Option<Table> {
             weather_radius: 5,
             lod_distance: 0,
             opaque_ice: false,
+            animated_textures: true,
+            chunk_updates: 0,
             resolution_scale: 100,
+            dynamic_resolution: false,
             fxaa: false,
             dither_cutout_mips: false,
         },
@@ -92,6 +130,7 @@ fn table(preset: Preset) -> Option<Table> {
             simulation_distance: 12,
             clouds: "true",
             particles: 0,
+            smooth_lighting: true,
             entity_shadows: true,
             biome_blend: 2,
             mipmap_levels: 4,
@@ -100,7 +139,10 @@ fn table(preset: Preset) -> Option<Table> {
             weather_radius: 10,
             lod_distance: 64,
             opaque_ice: false,
+            animated_textures: true,
+            chunk_updates: 0,
             resolution_scale: 100,
+            dynamic_resolution: false,
             fxaa: true,
             dither_cutout_mips: false,
         },
@@ -109,6 +151,7 @@ fn table(preset: Preset) -> Option<Table> {
             simulation_distance: 12,
             clouds: "true",
             particles: 0,
+            smooth_lighting: true,
             entity_shadows: true,
             biome_blend: 3,
             mipmap_levels: 4,
@@ -117,7 +160,10 @@ fn table(preset: Preset) -> Option<Table> {
             weather_radius: 10,
             lod_distance: 128,
             opaque_ice: false,
+            animated_textures: true,
+            chunk_updates: 0,
             resolution_scale: 100,
+            dynamic_resolution: false,
             fxaa: true,
             dither_cutout_mips: true,
         },
@@ -132,6 +178,7 @@ pub fn apply_preset(preset: Preset, s: &mut Settings) {
     s.simulation_distance = t.simulation_distance;
     s.clouds = t.clouds.into();
     s.particles = t.particles;
+    s.smooth_lighting = t.smooth_lighting;
     s.entity_shadows = t.entity_shadows;
     s.biome_blend = t.biome_blend;
     s.mipmap_levels = t.mipmap_levels;
@@ -154,15 +201,18 @@ pub fn apply_preset(preset: Preset, s: &mut Settings) {
     g.cache_chests = true;
     g.cache_banners = true;
     g.cache_copper_golem_statues = true;
-    g.chunk_updates = 0;
+    g.chunk_updates = t.chunk_updates;
     g.upload_budget_kib = 0;
     g.sky = true;
     g.fog = true;
     g.weather = true;
-    g.animated_textures = true;
+    g.animated_textures = t.animated_textures;
     g.dither_cutout_mips = t.dither_cutout_mips;
     g.resolution_scale = t.resolution_scale;
-    g.dynamic_resolution = false;
+    g.dynamic_resolution = t.dynamic_resolution;
+    if t.dynamic_resolution {
+        g.target_fps = 60;
+    }
     g.fxaa = t.fxaa;
     g.taa = false;
     g.msaa4x = false;

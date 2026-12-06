@@ -226,6 +226,8 @@ pub struct Settings {
     pub bedrock_hud_paper_doll: bool,
     /// Mirrors `meridian_bedrock_hud`'s `chat_layout` setting while Options is open.
     pub bedrock_hud_chat_layout: bool,
+    /// True on a fresh install before GPU capabilities are checked on first resume.
+    pub fresh_install: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -315,6 +317,7 @@ impl Default for Settings {
             bedrock_hud_coordinates: true,
             bedrock_hud_paper_doll: false,
             bedrock_hud_chat_layout: true,
+            fresh_install: false,
         }
     }
 }
@@ -366,14 +369,15 @@ impl Settings {
     pub fn load(path: &Path) -> Self {
         // A phone's first run: none of the settings files exists yet, so it gets the phone
         // defaults (`phone_defaults`); a saved choice is never replaced.
-        #[cfg(any(target_os = "android", target_os = "ios"))]
-        let first_phone_run = path.parent().is_some_and(|dir| {
+        let first_run = path.parent().is_some_and(|dir| {
             crate::phone_defaults::is_fresh(
                 path.exists(),
                 dir.join(crate::graphics::FILE).exists(),
                 dir.join(crate::extras::FILE).exists(),
             )
         });
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let first_phone_run = first_run;
         let mut horizon = path
             .parent()
             .map(crate::graphics::Graphics::load)
@@ -449,6 +453,7 @@ impl Settings {
         // Options.load: the backend asked for at startup, what a restart is measured from.
         Self {
             startup_api: settings.horizon.api,
+            fresh_install: first_run,
             ..settings
         }
     }

@@ -11496,6 +11496,9 @@ pub(crate) fn run_with(
     )?;
     if let Some(mut game) = game {
         // Minecraft.onGameLoadFinished: a start that made it this far is clean.
+        if early_settings.fresh_install {
+            game.settings.fresh_install = true;
+        }
         if game.options.execution_role.is_client() {
             game.settings.file.set(
                 "startedCleanly",
