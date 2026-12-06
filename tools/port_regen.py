@@ -83,10 +83,16 @@ def pin(root, version_json):
 def link(target, link_path):
     link_path.parent.mkdir(parents=True, exist_ok=True)
     if link_path.is_symlink() or link_path.exists():
-        if link_path.is_symlink() and Path(os.readlink(link_path)) == target:
+        if (link_path.is_symlink() and Path(os.readlink(link_path)) == target) or not target.exists()                 or getattr(link_path, "is_junction", lambda: False)():
             return
         raise SystemExit(f"{link_path} exists and is not a link to {target}; remove it")
-    link_path.symlink_to(target)
+    if not target.exists():  # no shared copy on this machine: the step that needs it (lab.py prepare) fills the directory
+        link_path.mkdir()
+        return
+    try:
+        link_path.symlink_to(target)
+    except OSError:  # Windows without the symlink privilege: a junction needs none
+        subprocess.run(["cmd", "/c", "mklink", "/J", link_path, target], check=True, capture_output=True)
 
 
 def launcher_tree(store, manifest):
@@ -242,11 +248,13 @@ def gen_vanilla_order(root, version, store, build):
                              build / "parse")
     run(["java", "-Xmx1G", "-cp", os.pathsep.join(map(str, [classes, *server])),
          "dev.horizonlab.parity.VanillaCommandParseOracle", "tree", build], build)
-    env = dict(os.environ, CARGO_TARGET_DIR=str(root / ".local" / "port-target"))
+    # CARGO_TARGET_DIR (the shared target dir) wins over a private one in the candidate.
+    target = Path(os.environ.get("CARGO_TARGET_DIR") or root / ".local" / "port-target")
+    env = dict(os.environ, CARGO_TARGET_DIR=str(target))
     jobs = os.environ.get("FLEET_LOAD_JOBS")
     run(["cargo", "build", "-p", 'horizon-client-lib', "--example", "client_probe",
          *(["-j", jobs] if jobs else [])], root, env=env)
-    fixture = root / ".local/port-target/debug/examples/client_probe"
+    fixture = target / "debug/examples/client_probe"
     run([fixture, "command_parse_fixture", "tree", build / "rust_tree.json"], root)
     return [python(), "tools/generate_command_order.py", build / "tree.json", build / "rust_tree.json"]
 

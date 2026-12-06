@@ -71,12 +71,14 @@ def prepare_resources(root, version, store):
     own_reports(root)
     log = root / ".local" / "port-regen" / "horizon-prepare.log"
     log.parent.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ, CARGO_TARGET_DIR=str(root / ".local" / "port-target"))
+    # CARGO_TARGET_DIR (the shared target dir) wins over a private one in the candidate.
+    target = Path(os.environ.get("CARGO_TARGET_DIR") or root / ".local" / "port-target")
+    env = dict(os.environ, CARGO_TARGET_DIR=str(target))
     jobs = os.environ.get("FLEET_LOAD_JOBS")
     try:
         port_regen.run(["cargo", "build", "--release", "-p", "horizon-prepare", *(["-j", jobs] if jobs else [])],
                        root, env=env)
-        binary = root / ".local/port-target/release/horizon-prepare"
+        binary = target / "release/horizon-prepare"
         port_regen.run([binary, "--root", root], root, log=log)
         found = json.loads((store / "prepared.json").read_text())["paths"]
         manifest = json.loads(Path(found["version_json"]).read_text())
