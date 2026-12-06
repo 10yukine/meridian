@@ -3069,19 +3069,19 @@ impl BlockEntityRenderer {
                         Mat4::from_rotation_y((180.0 - y_rot).to_radians()),
                         Vec3::splat(0.5),
                     );
-                // DecoratedPotRenderer.submit: the wobble tilts around the base centre.
+                // DecoratedPotRenderer.submit (26.4): the wobble tilts around the base centre.
                 let pivot = Vec3::new(0.5, 0.0, 0.5);
                 if let Some((positive, progress)) = a.wobble
                     && (0.0..=1.0).contains(&progress)
                 {
                     if positive {
                         let delta = progress * (PI * 2.0);
-                        let tilt_x = -1.5 * (delta.mcos() + 0.5) * (delta / 2.0).msin();
+                        let tilt_x = 1.5 * (delta.mcos() + 0.5) * (delta / 2.0).msin();
                         m *= around(Mat4::from_rotation_x(tilt_x * 0.015_625), pivot);
                         let tilt_z = delta.msin();
                         m *= around(Mat4::from_rotation_z(tilt_z * 0.015_625), pivot);
                     } else {
-                        let turn = (-progress * 3.0 * PI).msin() * 0.125;
+                        let turn = (progress * 3.0 * PI).msin() * 0.125;
                         let decay = 1.0 - progress;
                         m *= around(Mat4::from_rotation_y(turn * decay), pivot);
                     }

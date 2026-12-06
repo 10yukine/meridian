@@ -1038,13 +1038,39 @@ impl BlockEntityAnims {
             anim.skull = (s.animating, s.tick_count);
         }
         if let Some(w) = self.pots.get(&pos)
-            && w.style.is_some()
+            && let Some(style) = w.style
         {
-            // extractRenderState never copies lastWobbleStyle into the render
-            // state, so DecoratedPotRenderer.submit always takes the
-            // non-POSITIVE branch (with the style's own duration).
-            anim.wobble = Some((false, w.progress(game_time, partial)));
+            // DecoratedPotRenderer.extractRenderState (26.4) copies
+            // lastWobbleStyle into the render state.
+            anim.wobble = Some((style == WobbleStyle::Positive, w.progress(game_time, partial)));
         }
         anim
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_anim_copies_decorated_pot_wobble_style() {
+        let pos = [1, 64, 2];
+        let mut anims = BlockEntityAnims::default();
+
+        let mut pos_wobble = PotWobble::default();
+        assert!(pos_wobble.trigger_event(1, 0, 100));
+        anims.pots.insert(pos, pos_wobble);
+        assert_eq!(
+            anims.block_anim(pos, 103, 0.5, [None, None, None, None]).wobble,
+            Some((true, 0.5))
+        );
+
+        let mut neg_wobble = PotWobble::default();
+        assert!(neg_wobble.trigger_event(1, 1, 100));
+        anims.pots.insert(pos, neg_wobble);
+        assert_eq!(
+            anims.block_anim(pos, 105, 0.0, [None, None, None, None]).wobble,
+            Some((false, 0.5))
+        );
     }
 }

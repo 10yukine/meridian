@@ -1286,10 +1286,17 @@ fn decorated_pot_cache_tracks_sherds_and_bypasses_wobble_animation() {
     }
     assert_eq!(renderer.static_geometry.lock().unwrap().len, 1);
 
-    animation.borrow_mut().wobble = Some((true, 0.5));
-    let wobbling = render_cached();
-    assert_same_vertices(&wobbling, &render_direct(&renderer, &scene, &blocks));
-    assert_vertices_move(&patterned, &wobbling);
+    animation.borrow_mut().wobble = Some((true, 0.25));
+    let pos_wobbling = render_cached();
+    assert_same_vertices(&pos_wobbling, &render_direct(&renderer, &scene, &blocks));
+    assert_vertices_move(&patterned, &pos_wobbling);
+    assert_eq!(renderer.static_geometry.lock().unwrap().len, 0);
+
+    animation.borrow_mut().wobble = Some((false, 0.25));
+    let neg_wobbling = render_cached();
+    assert_same_vertices(&neg_wobbling, &render_direct(&renderer, &scene, &blocks));
+    assert_vertices_move(&patterned, &neg_wobbling);
+    assert_vertices_differ(&pos_wobbling, &neg_wobbling);
     assert_eq!(renderer.static_geometry.lock().unwrap().len, 0);
 }
 
