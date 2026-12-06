@@ -658,12 +658,12 @@ impl Game<'_> {
                     m.extra.charged = true;
                     powered.push(m.id);
                 }
-                // CopperGolem.thunderHit (after Entity.thunderHit's fire and
-                // damage): once per bolt, an oxidized golem goes back one step
-                // and its weathering timer (or wax, -2) is reset to -1.
+                // CopperGolem.thunderHit (26.4, after Entity.thunderHit's fire
+                // and damage): once per bolt, an unwaxed oxidized golem goes
+                // back one step and its weathering timer resets to -1.
                 Species::CopperGolem if !b.converted.contains(&m.id) => {
                     b.converted.push(m.id);
-                    if m.extra.variant > 0 {
+                    if horizon_client::mobs::copper_golem::can_lightning_deoxidize(m) {
                         m.extra.vector[0] = -1.0;
                         m.extra.variant =
                             horizon_client::mobs::copper_golem::weather_previous(m.extra.variant);

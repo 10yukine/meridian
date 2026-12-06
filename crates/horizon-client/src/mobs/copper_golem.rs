@@ -203,6 +203,15 @@ pub fn weather_next(v: u8) -> u8 {
 pub fn weather_previous(v: u8) -> u8 {
     v.saturating_sub(1)
 }
+/// `CopperGolem.isWaxed` (26.4): `nextWeatheringTick == -2L`.
+pub fn is_waxed(m: &Mob) -> bool {
+    m.extra.vector[0] as i64 == -2
+}
+/// `CopperGolem.thunderHit` (26.4): only an unwaxed, oxidized golem goes
+/// back one oxidation step.
+pub fn can_lightning_deoxidize(m: &Mob) -> bool {
+    m.extra.variant > 0 && !is_waxed(m)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,5 +221,25 @@ mod tests {
         assert_eq!(weather_previous(0), 0);
         assert_eq!(weather_next(1), 2);
         assert_eq!(weather_previous(2), 1);
+    }
+
+    #[test]
+    fn lightning_only_deoxidizes_unwaxed_oxidized_golems() {
+        let mut golem = Mob::new(
+            1,
+            crate::mobs::sensor_scan_tests::kind(),
+            horizon_core::geometry::Vec3::ZERO,
+            0.0,
+        );
+        register(&mut golem);
+        assert!(!is_waxed(&golem));
+        assert!(!can_lightning_deoxidize(&golem));
+
+        golem.extra.variant = 2;
+        assert!(can_lightning_deoxidize(&golem));
+
+        golem.extra.vector[0] = -2.0;
+        assert!(is_waxed(&golem));
+        assert!(!can_lightning_deoxidize(&golem));
     }
 }

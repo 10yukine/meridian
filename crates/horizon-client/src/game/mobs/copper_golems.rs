@@ -414,7 +414,7 @@ impl Game<'_> {
         }
         let name = item;
         let is_axe = name.ends_with("_axe");
-        let waxed = self.mobs[index].extra.vector[0] as i64 == -2;
+        let waxed = horizon_client::mobs::copper_golem::is_waxed(&self.mobs[index]);
         if name == "minecraft:shears" && self.golem_shearable(index) {
             // CopperGolem.shear: the sound, the antenna slot emptied (an
             // unequip) and the flower dropped 1.5 up.
