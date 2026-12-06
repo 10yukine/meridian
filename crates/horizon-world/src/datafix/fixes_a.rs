@@ -930,8 +930,8 @@ pub(super) fn component_fix(cx: &mut Cx, id: &str, new_id: &str, f: impl Fn(Tag)
                 set(c, &format!("!{n_new}"), v);
             }
         }
-        if let Some(Tag::Compound(comp)) = c.get_mut("minecraft:tooltip_display")
-            && let Some(Tag::List(hidden)) = comp.get_mut("hidden_components")
+        if let Some(tooltip) = c.get_mut("minecraft:tooltip_display")
+            && let Some(Tag::List(hidden)) = tooltip.get_mut("hidden_components")
         {
             for item in hidden {
                 if let Some(s) = as_str(Some(item))
