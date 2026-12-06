@@ -9,8 +9,8 @@ use horizon_core::{
     random::{LevelRandom, RandomSource},
 };
 
-/// `Parrot.MOB_SOUND_MAP` (the happy ghast's is `SoundEvents.EMPTY`: "").
-const IMITATIONS: [(Species, &str); 41] = [
+/// `Parrot.MOB_SOUND_MAP` (26.4 drops `HAPPY_GHAST` and adds `FROSTBITE`).
+const IMITATIONS: [(Species, &str); 40] = [
     (Species::Blaze, "entity.parrot.imitate.blaze"),
     (Species::Bogged, "entity.parrot.imitate.bogged"),
     (Species::Breeze, "entity.parrot.imitate.breeze"),
@@ -26,7 +26,6 @@ const IMITATIONS: [(Species, &str); 41] = [
     (Species::Endermite, "entity.parrot.imitate.endermite"),
     (Species::Evoker, "entity.parrot.imitate.evoker"),
     (Species::Ghast, "entity.parrot.imitate.ghast"),
-    (Species::HappyGhast, ""),
     (Species::Guardian, "entity.parrot.imitate.guardian"),
     (Species::Hoglin, "entity.parrot.imitate.hoglin"),
     (Species::Husk, "entity.parrot.imitate.husk"),
@@ -116,15 +115,12 @@ fn imitate_nearby_mobs(
     let mobs: Vec<_> = w
         .others
         .iter()
-        .filter(|s| s.alive && imitable(&s.kind.id) && s.bounds.intersects(area))
+        .filter(|s| s.alive && !s.silent && imitable(&s.kind.id) && s.bounds.intersects(area))
         .collect();
     if mobs.is_empty() {
         return;
     }
     let mob = mobs[random.next_int_bound(mobs.len() as i32).unwrap_or(0) as usize];
-    if mob.silent {
-        return;
-    }
     if let Some(sound) = maps
         .parrot_imitation(&mob.kind.id)
         .filter(|s| !s.is_empty())
@@ -136,11 +132,9 @@ fn imitate_nearby_mobs(
 
 /// The sound a parrot on a player's shoulder makes (`ServerPlayer.
 /// playShoulderEntityAmbientSound` after its one-in-200 draw): the voice of a
-/// random imitable mob in `nearby` (`Parrot.imitateNearbyMobs`, half the time,
-/// those with a `silent` flag excluded after being picked), else its own
-/// ambient sound or a rare imitation (`Parrot.getAmbient`). `random` is drawn
-/// from in vanilla's order. Returns the sound, its volume and its pitch; the
-/// happy ghast's imitation is silent (`""`).
+/// random non-silent imitable mob in `nearby` (`Parrot.imitateNearbyMobs`,
+/// half the time), else its own ambient sound or a rare imitation
+/// (`Parrot.getAmbient`). `random` is drawn from in vanilla's order.
 pub fn shoulder_sound(
     maps: &crate::neoforge_mob_maps::NeoForgeMobMaps,
     random: &mut impl RandomSource,
@@ -152,15 +146,13 @@ pub fn shoulder_sound(
     if player_alive && !player_silent && random.next_int_bound(2).unwrap_or(1) == 0 {
         let candidates: Vec<_> = nearby
             .iter()
-            .filter(|(s, _)| maps.parrot_imitation(s).is_some())
+            .filter(|(s, silent)| !*silent && maps.parrot_imitation(s).is_some())
             .collect();
         if !candidates.is_empty() {
-            let (species, silent) =
+            let (species, _) =
                 *candidates[random.next_int_bound(candidates.len() as i32).unwrap_or(0) as usize];
-            if !silent {
-                let sound = maps.parrot_imitation(species).filter(|s| !s.is_empty())?;
-                return Some((sound, 0.7, pitch(random)));
-            }
+            let sound = maps.parrot_imitation(species).filter(|s| !s.is_empty())?;
+            return Some((sound, 0.7, pitch(random)));
         }
     }
     let sound = if !peaceful && random.next_int_bound(1000).unwrap_or(1) == 0 {
@@ -476,13 +468,43 @@ mod tests {
         let (sound, volume, _) =
             shoulder_sound(maps, &mut random, true, true, true, &nearby).unwrap();
         assert_eq!((sound, volume), ("entity.parrot.ambient", 1.0));
-        // The happy ghast's imitation is silent.
+        // Happy ghasts are no longer in `Parrot.MOB_SOUND_MAP` in 26.4.
+        assert_eq!(imitation(Species::HappyGhast), None);
         let ghast = [("minecraft:happy_ghast", false)];
-        let silent = (0..64_i64).filter(|&n| {
+        for n in 0..32_i64 {
             let seed = n.wrapping_mul(0x9E37_79B9_7F4A_7C15_u64 as i64);
             let mut r = LegacyRandom::new(seed);
-            shoulder_sound(maps, &mut r, true, false, true, &ghast).is_none()
-        });
-        assert!(silent.count() > 0);
+            let (sound, volume, _) = shoulder_sound(maps, &mut r, true, false, true, &ghast).unwrap();
+            assert_eq!((sound, volume), ("entity.parrot.ambient", 1.0));
+        }
+    }
+
+    #[test]
+    fn silent_mobs_are_excluded_before_imitation_selection() {
+        let maps = crate::neoforge_mob_maps::NeoForgeMobMaps::vanilla();
+        let mixed = [("minecraft:zombie", true), ("minecraft:skeleton", false)];
+        let mut saw_imitation = false;
+        for n in 0..32_i64 {
+            let seed = n.wrapping_mul(0x9E37_79B9_7F4A_7C15_u64 as i64);
+            let mut probe = LegacyRandom::new(seed);
+            let flip = probe.next_int_bound(2).unwrap();
+            let mut r = LegacyRandom::new(seed);
+            let (sound, volume, _) = shoulder_sound(maps, &mut r, true, false, true, &mixed).unwrap();
+            if flip == 0 {
+                assert_eq!((sound, volume), ("entity.parrot.imitate.skeleton", 0.7));
+                saw_imitation = true;
+            } else {
+                assert_eq!((sound, volume), ("entity.parrot.ambient", 1.0));
+            }
+        }
+        assert!(saw_imitation);
+
+        let only_silent = [("minecraft:zombie", true)];
+        for n in 0..16_i64 {
+            let mut r = LegacyRandom::new(n);
+            let (sound, volume, _) =
+                shoulder_sound(maps, &mut r, true, false, true, &only_silent).unwrap();
+            assert_eq!((sound, volume), ("entity.parrot.ambient", 1.0));
+        }
     }
 }
