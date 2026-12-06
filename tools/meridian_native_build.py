@@ -1510,7 +1510,7 @@ def _build_native(
         needs_apply = _stage_mixins_inputs(normalized_mods, mixins_in, commit)
         if needs_apply:
             mixins_tool = ensure_horizon_mixins(clean_src, cache_dir, target_dir)
-            stage_tool = _ensure_horizon_stage(clean_src, target_dir)
+            stage_tool = _ensure_horizon_stage(root, target_dir)
             _apply_mixins(stage_tool, mixins_tool, clean_src, mixins_in, applied_src)
         else:
             applied_src = clean_src
