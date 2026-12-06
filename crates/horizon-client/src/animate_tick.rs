@@ -1944,8 +1944,27 @@ fn dripstone_drip(
     ];
     add(engine, ty, p, [0.0; 3]);
 }
+/// `AmbientDesertBlockSoundsPlayer.shouldPlayAmbientSandSound` (26.4): sand in the
+/// surface column eight blocks away on at least three of the four horizontal sides
+/// (`atLeastMatched(3)`).
+fn should_play_ambient_sand_sides(mut matches_side: impl FnMut([i32; 2]) -> bool) -> bool {
+    let (mut found, mut checked) = (0, 0);
+    for d in [[0, -8], [8, 0], [0, 8], [-8, 0]] {
+        if matches_side(d) {
+            found += 1;
+            if found >= 3 {
+                return true;
+            }
+        }
+        checked += 1;
+        if 4 - checked + found < 3 {
+            return false;
+        }
+    }
+    false
+}
 /// `AmbientDesertBlockSoundsPlayer.shouldPlayAmbientSandSound`: sand in the
-/// surface column eight blocks away on all four sides.
+/// surface column eight blocks away on at least three of the four sides.
 fn sand_sound_nearby(tables: &AnimateTables, ctx: &AnimateContext, pos: [i32; 3]) -> bool {
     let is_sand = |p: [i32; 3]| {
         tables
@@ -1954,12 +1973,11 @@ fn sand_sound_nearby(tables: &AnimateTables, ctx: &AnimateContext, pos: [i32; 3]
             .copied()
             .unwrap_or(false)
     };
-    let (mut found, mut checked) = (0, 0);
-    for d in [[0, -8], [8, 0], [0, 8], [-8, 0]] {
+    should_play_ambient_sand_sides(|d| {
         let (x, z) = (pos[0] + d[0], pos[2] + d[1]);
         // columnContainsTriggeringBlock.
         let surface = ctx.world.world_surface(x, z, |s| ctx.facts.is_air(s)) - 1;
-        let matches = if (surface - pos[1]).abs() > 5 {
+        if (surface - pos[1]).abs() > 5 {
             let mut y = pos[1] + 6;
             let mut above_air = ctx.is_air([x, y, z]);
             y -= 1;
@@ -1975,19 +1993,8 @@ fn sand_sound_nearby(tables: &AnimateTables, ctx: &AnimateContext, pos: [i32; 3]
             hit
         } else {
             ctx.is_air([x, surface + 1, z]) && is_sand([x, surface, z])
-        };
-        if matches {
-            found += 1;
-            if found > 3 {
-                return true;
-            }
         }
-        checked += 1;
-        if 4 - checked + found < 3 {
-            return false;
-        }
-    }
-    false
+    })
 }
 /// `AbstractCandleBlock.addParticlesAndSound`.
 fn candle(engine: &mut ParticleEngine, p: [f64; 3]) {
@@ -2402,6 +2409,19 @@ mod tests {
         assert!(!dripstone_can_fill_cauldron(false, false, Fluid::Water, 7, false));
         assert!(!dripstone_can_fill_cauldron(false, false, Fluid::Water, 8, true));
         assert!(!dripstone_can_fill_cauldron(false, false, Fluid::None, 0, false));
+    }
+    #[test]
+    fn ambient_sand_sound_requires_three_of_four_sides() {
+        let sides = [[0, -8], [8, 0], [0, 8], [-8, 0]];
+        assert!(!should_play_ambient_sand_sides(|_| false));
+        assert!(!should_play_ambient_sand_sides(|d| d == sides[0] || d == sides[1]));
+        for skip in sides {
+            assert!(
+                should_play_ambient_sand_sides(|d| d != skip),
+                "3 of 4 sides skipping {skip:?}"
+            );
+        }
+        assert!(should_play_ambient_sand_sides(|_| true));
     }
 }
 
