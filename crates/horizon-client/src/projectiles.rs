@@ -1801,25 +1801,9 @@ impl Projectile {
         }
         // `AbstractHurtingProjectile.tick` turns the projectile
         // (`rotateTowardsMovement(0.2F)`) before it handles a hit, so a hit
-        // that leaves it alive (a breeze's deflection, a dragon fireball's own
-        // dragon) still has the turn.
+        // that leaves it alive (a breeze's deflection) still has the turn.
         if impact && self.turns_like_hurting_projectile() && (best.is_some() || block.is_some()) {
             self.rotate_towards_movement(0.2);
-        }
-        // DragonFireball.onHit does nothing for its own owner (`ownedBy`): the
-        // selected hit is not replaced by what lies behind it, nothing happens,
-        // and the fireball keeps its motion. AbstractHurtingProjectile.tick
-        // still moves it to the hit's location, as for any hit that is not a
-        // MISS, so it stops there this tick.
-        if impact
-            && self.kind == ProjectileKind::DragonFireball
-            && let Some((who, at, _)) = best
-            && self.owner == Some(who)
-        {
-            self.position = at;
-            self.touching_water = w.in_water(self.bounds());
-            let alive = self.position.y >= w.below_world_y() && self.age < 1200;
-            return (alive, Hit::None);
         }
         // LlamaSpit never discards on an entity: `onHitEntity` only hurts, so
         // the spit flies on through what it hit (its block hit discards).
@@ -2403,10 +2387,9 @@ mod tests {
             }
         }
     }
-    // Controls added for the DragonFireball owner-hit adapter
-    // (`DragonFireball.onHit` ignores its own owner, `ownedBy`): a fireball
-    // that has left its owner and flies through the owner's box, with another
-    // mob and a wall at x = 1 behind it.
+    // A DragonFireball that has left its owner (`left_owner == true`) and
+    // flies through its owner's box hits the owner and discards (`onHit`),
+    // rather than ignoring its own owner (26.4 removed the `ownedBy` skip).
     fn dragon_fireball_through(owner: Who) -> (Projectile, (bool, Hit)) {
         let mut p = Projectile::new(
             ProjectileKind::DragonFireball,
@@ -2422,20 +2405,19 @@ mod tests {
     }
 
     #[test]
-    fn control_a_dragon_fireball_stops_at_its_owner_and_flies_on() {
+    fn control_a_dragon_fireball_hits_its_owner_after_leaving_it() {
         let (p, (keep, hit)) = dragon_fireball_through(Who::Mob(7));
-        assert!(keep, "no discard");
-        assert_eq!(hit, Hit::None, "no impact");
-        // AbstractHurtingProjectile.tick: the position is the owner hit's
-        // location (the owner's box, at x = 0.4, less the margin), not the free
-        // step of (0.5 + 0.1) × 0.95F; the motion is kept for the next tick.
+        assert!(!keep, "discards on owner hit after leaving owner");
+        assert!(
+            matches!(hit, Hit::Entity { who: Who::Mob(7), .. }),
+            "{hit:?}"
+        );
         assert!(
             p.position.x > 0.0 && p.position.x <= 0.4,
             "{:?}",
             p.position
         );
         assert_eq!((p.position.y, p.position.z), (100.5, 0.5));
-        assert!(p.velocity.x > 0.5, "{:?}", p.velocity);
     }
 
     #[test]

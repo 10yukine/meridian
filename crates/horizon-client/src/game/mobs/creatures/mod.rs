@@ -6227,7 +6227,7 @@ impl Game<'_> {
                     }
                 }
             },
-            // DragonFireball.onHit (its own owner's hit never gets here): the
+            // DragonFireball.onHit: the
             // dragon's breath where it burst.
             (ProjectileKind::DragonFireball, _) => self.dragon_fireball_on_hit(at),
             (ProjectileKind::WitherSkull { .. }, hit) => {
