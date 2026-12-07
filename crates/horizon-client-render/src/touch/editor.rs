@@ -101,6 +101,8 @@ enum Row {
     Sensitivity,
     /// The D-pad's taps and holds act on the crosshair (MCPE's split controls).
     SplitControls,
+    /// The tap schemes' touch ring, in GUI pixels.
+    RingSize,
     FloatingJoystick,
     AutoSprint,
     SprintToggle,
@@ -116,9 +118,10 @@ enum Row {
 }
 
 impl Row {
-    const ALL: [Row; 14] = [
+    const ALL: [Row; 15] = [
         Row::Sensitivity,
         Row::SplitControls,
+        Row::RingSize,
         Row::FloatingJoystick,
         Row::AutoSprint,
         Row::SprintToggle,
@@ -140,6 +143,7 @@ impl Row {
             .filter(|row| match row {
                 Row::FloatingJoystick | Row::AutoSprint => s.mode != Mode::Dpad,
                 Row::AttackDragLook => s.mode == Mode::Crosshair,
+                Row::RingSize => s.mode != Mode::Crosshair,
                 Row::SplitControls | Row::SwapJumpSneak => s.mode == Mode::Dpad,
                 _ => true,
             })
@@ -150,6 +154,7 @@ impl Row {
         match self {
             Row::Sensitivity => "Look sensitivity",
             Row::SplitControls => "Split controls",
+            Row::RingSize => "Ring size",
             Row::FloatingJoystick => "Floating joystick",
             Row::AutoSprint => "Auto-sprint",
             Row::SprintToggle => "Sprint toggles",
@@ -168,7 +173,7 @@ impl Row {
     /// A switch's state; none for a value.
     fn switch(self, s: &Settings) -> Option<bool> {
         match self {
-            Row::Sensitivity | Row::ButtonScale | Row::GyroSpeed => None,
+            Row::Sensitivity | Row::RingSize | Row::ButtonScale | Row::GyroSpeed => None,
             Row::SplitControls => Some(s.split_controls),
             Row::FloatingJoystick => Some(s.dynamic_joystick),
             Row::AutoSprint => Some(s.sprint_with_joystick),
@@ -185,7 +190,7 @@ impl Row {
 
     fn flip(self, s: &mut Settings) {
         let flag = match self {
-            Row::Sensitivity | Row::ButtonScale | Row::GyroSpeed => return,
+            Row::Sensitivity | Row::RingSize | Row::ButtonScale | Row::GyroSpeed => return,
             Row::SplitControls => {
                 // A tap or hold anywhere acts on the crosshair, with no attack and use buttons.
                 s.split_controls = !s.split_controls;
@@ -210,6 +215,7 @@ impl Row {
     fn number(self, s: &Settings) -> Option<f32> {
         match self {
             Row::Sensitivity => Some(s.sensitivity),
+            Row::RingSize => Some(s.circle_size),
             Row::ButtonScale => Some(s.button_scale),
             Row::GyroSpeed => Some(s.gyro_sensitivity),
             _ => None,
@@ -219,6 +225,7 @@ impl Row {
     fn set_number(self, s: &mut Settings, v: f32) {
         match self {
             Row::Sensitivity => s.sensitivity = v,
+            Row::RingSize => s.circle_size = v,
             Row::ButtonScale => s.button_scale = v,
             Row::GyroSpeed => s.gyro_sensitivity = v,
             _ => {}
@@ -228,6 +235,7 @@ impl Row {
     /// A value row's step and range, as `Settings::sanitize` keeps it.
     fn range(self) -> (f32, [f32; 2]) {
         match self {
+            Row::RingSize => (8.0, [16.0, 96.0]),
             Row::ButtonScale => (0.1, [0.5, 2.0]),
             _ => (0.1, [0.1, 3.0]),
         }
@@ -256,6 +264,8 @@ impl Row {
         match (self.switch(s), self.number(s)) {
             (Some(true), _) => "On".into(),
             (Some(false), _) => "Off".into(),
+            // The ring shows as a percent of its 48 px default.
+            (None, Some(v)) if self == Row::RingSize => format!("{:.0}%", v / 48.0 * 100.0),
             (None, Some(v)) => format!("{:.0}%", v * 100.0),
             (None, None) => String::new(),
         }
@@ -1596,6 +1606,29 @@ mod tests {
         assert_eq!(Row::Vibration.text(&s), "On");
         assert_eq!(Row::Gyro.text(&s), "Off");
         assert_eq!(Row::GyroSpeed.text(&s), "100%");
+        assert_eq!(Row::RingSize.text(&s), "100%");
+        s.mode = Mode::Crosshair;
+        assert!(!Row::shown(&s).contains(&Row::RingSize));
+    }
+
+    #[test]
+    fn ring_size_steps_by_eight_and_stops_at_the_limits() {
+        let mut s = Settings::default();
+        Row::RingSize.step(&mut s, true);
+        assert_eq!(s.circle_size, 56.0);
+        Row::RingSize.step(&mut s, false);
+        Row::RingSize.step(&mut s, false);
+        assert_eq!(s.circle_size, 40.0);
+        for _ in 0..20 {
+            Row::RingSize.step(&mut s, true);
+        }
+        assert_eq!(s.circle_size, 96.0);
+        assert!(!Row::RingSize.can_step(&s, true));
+        for _ in 0..20 {
+            Row::RingSize.step(&mut s, false);
+        }
+        assert_eq!(s.circle_size, 16.0);
+        assert!(!Row::RingSize.can_step(&s, false));
     }
 
     /// Meridian: the hub's Control scheme offers Bedrock's three; only aim crosshair, and the
