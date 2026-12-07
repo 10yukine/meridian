@@ -370,12 +370,22 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// Reads `path`; a missing or unreadable file gives the defaults.
+    /// What a new player starts with (Meridian): the defaults in Joystick & tap to interact, like
+    /// Bedrock. The built-in Default profile is this too.
+    pub fn fresh() -> Self {
+        Self {
+            mode: Mode::Tap,
+            ..Self::default()
+        }
+    }
+
+    /// Reads `path`; a missing or unreadable file gives [`Settings::fresh`]. A saved layout keeps
+    /// its scheme.
     pub fn load(path: &Path) -> Self {
         let mut settings: Self = std::fs::read(path)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+            .unwrap_or_else(Self::fresh);
         // A layout made before Bedrock's (Meridian) takes it: the placements, which buttons show
         // and the inventory on the hotbar. The player's other choices stay.
         // ponytail: a layout the player arranged before version 2 is replaced too; keep moved
@@ -640,10 +650,14 @@ mod tests {
 
     #[test]
     fn missing_bad_or_partial_files_fall_back_to_defaults() {
-        assert_eq!(Settings::load(&temp_file("absent")), Settings::default());
+        // A new player starts in Joystick & tap to interact.
+        let fresh = Settings::fresh();
+        assert_eq!(fresh.mode, Mode::Tap);
+        assert!(!fresh.crosshair());
+        assert_eq!(Settings::load(&temp_file("absent")), fresh);
         let file = temp_file("bad");
         std::fs::write(&file, b"{ not json").unwrap();
-        assert_eq!(Settings::load(&file), Settings::default());
+        assert_eq!(Settings::load(&file), fresh);
         std::fs::write(&file, br#"{"mode":"dpad","left_handed":true}"#).unwrap();
         let read = Settings::load(&file);
         std::fs::remove_file(&file).unwrap();

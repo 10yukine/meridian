@@ -95,7 +95,7 @@ pub fn list_profiles(dir: &Path) -> Vec<LayoutProfile> {
         name: "Default".into(),
         builtin: true,
         path: None,
-        settings: Settings::default(),
+        settings: Settings::fresh(),
     }];
     let mut paths: Vec<_> = std::fs::read_dir(dir.join("touch-layouts"))
         .into_iter()
