@@ -158,11 +158,15 @@ pub(super) fn apply(
             }
             // Pig.DATA_BOOST_TIME and Strider.DATA_BOOST_TIME (the first entry
             // after AgeableMob's two; the variant and DATA_SUFFOCATING are 19).
-            // ItemBasedSteering.onSynced: boosting starts, boostTime is 0, and
-            // the total is this int (140 to 980 from boost()).
+            // ItemBasedSteering.onSynced: when total > 0, boosting starts with
+            // boostTime = 0 and boostTimeTotal = total; otherwise boosting stops.
             (Species::Pig | Species::Strider, 18, Value::Int(total)) => {
-                m.extra.counter = 0;
-                m.extra.counter2 = *total;
+                if *total > 0 {
+                    m.extra.counter = 0;
+                    m.extra.counter2 = *total;
+                } else {
+                    m.extra.counter2 = 0;
+                }
             }
             // Piglin.DATA_IS_DANCING: the dance pose.
             (Species::Piglin, 19, Value::Bool(dancing)) => m.extra.scratch[0] = i32::from(*dancing),
@@ -1594,7 +1598,7 @@ mod tests {
         )
         .loop_context(LoopSide::Client, []);
 
-        // ItemBasedSteering: nextInt(841) + 140, and 1.15 in boostFactor.
+        // ItemBasedSteering: nextIntBetweenInclusive(140, 700), and 1.15 in boostFactor.
         const TOTAL: i32 = 140;
         const FACTOR: f32 = 1.15;
         for (kind, steer) in [
@@ -1627,6 +1631,12 @@ mod tests {
                 "{kind}: {} != {expected}",
                 m.ai.speed
             );
+            apply(&mut m, &[(18, s::INT, Value::Int(0))]);
+            assert_eq!(
+                m.extra.counter, 1,
+                "{kind}: 0 stops boosting without resetting boostTime"
+            );
+            assert_eq!(m.extra.counter2, 0, "{kind}: 0 clears boost total");
         }
     }
 }

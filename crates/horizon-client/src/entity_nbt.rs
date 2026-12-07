@@ -916,6 +916,21 @@ pub fn mob_to_nbt(
     if species == crate::mobs::Species::Chicken {
         map.insert("EggLayTime".into(), Tag::Int(m.extra.egg_time));
     }
+    if matches!(
+        species,
+        crate::mobs::Species::Pig | crate::mobs::Species::Strider
+    ) {
+        // ItemBasedSteering.save (26.4): Pig and Strider persist boost state
+        // under `item_based_steering`.
+        map.insert(
+            "item_based_steering".into(),
+            Tag::compound([
+                ("boosting", Tag::Byte(i8::from(m.extra.counter2 > 0))),
+                ("boost_time", Tag::Int(m.extra.counter)),
+                ("boost_time_total", Tag::Int(m.extra.counter2.max(0))),
+            ]),
+        );
+    }
     let sounds = crate::mobs::finalize::sound_variants(species);
     if !sounds.is_empty() {
         let sound = m.extra.sound_variant.and_then(|i| sounds.get(i as usize));
@@ -2180,6 +2195,20 @@ fn mob_from_nbt_at(
         // The old `Saddle` flag, when `equipment` held none.
         if flag(tag, "Saddle") && m.saddle_item().is_none() {
             m.set_saddle(Some(crate::items::ItemStack::new("minecraft:saddle", 1)));
+        }
+        // ItemBasedSteering.load (26.4): Pig and Strider restore boost state
+        // from `item_based_steering`.
+        if let Some(steering) = tag.get("item_based_steering") {
+            let boosting = flag(steering, "boosting");
+            m.extra.counter = steering.get("boost_time").and_then(int_value).unwrap_or(0);
+            m.extra.counter2 = if boosting {
+                steering
+                    .get("boost_time_total")
+                    .and_then(int_value)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
         }
     }
     if crate::mobs::equine::is_equine(m.species()) {
@@ -11327,6 +11356,80 @@ mod loaded_rotation_tests {
         assert_eq!(
             loaded_rotation(&Tag::compound(Vec::<(&str, Tag)>::new())),
             [0.0, 0.0]
+        );
+    }
+}
+
+#[cfg(test)]
+mod item_based_steering_tests {
+    use super::*;
+    use crate::mobs::Species;
+
+    fn mob(species: Species, id: &str) -> Mob {
+        let mut kind = crate::mobs::sensor_scan_tests::kind();
+        let ty = Arc::make_mut(&mut kind);
+        ty.species = species;
+        ty.id = id.into();
+        Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0)
+    }
+
+    #[test]
+    fn pig_and_strider_round_trip_item_based_steering_nbt() {
+        for (species, id) in [
+            (Species::Pig, "minecraft:pig"),
+            (Species::Strider, "minecraft:strider"),
+        ] {
+            let mut active = mob(species, id);
+            active.extra.counter = 19;
+            active.extra.counter2 = 320;
+            let saved = mob_to_nbt(&active, [0; 4], None, None, |_| None);
+            let steering = saved.get("item_based_steering").expect(id);
+            assert_eq!(steering.get("boosting"), Some(&Tag::Byte(1)), "{id}");
+            assert_eq!(steering.get("boost_time"), Some(&Tag::Int(19)), "{id}");
+            assert_eq!(
+                steering.get("boost_time_total"),
+                Some(&Tag::Int(320)),
+                "{id}"
+            );
+
+            let types = [(active.kind.id.clone(), active.kind.clone())].into();
+            let loaded = mob_from_nbt(&saved, &types, 2, None).unwrap();
+            assert_eq!((loaded.extra.counter, loaded.extra.counter2), (19, 320), "{id}");
+
+            let inactive_tag = Tag::compound([
+                ("id", string(id)),
+                ("Pos", doubles(&[0.5, 64.0, 0.5])),
+                (
+                    "item_based_steering",
+                    Tag::compound([
+                        ("boosting", Tag::Byte(0)),
+                        ("boost_time", Tag::Int(42)),
+                        ("boost_time_total", Tag::Int(320)),
+                    ]),
+                ),
+            ]);
+            let inactive = mob_from_nbt(&inactive_tag, &types, 3, None).unwrap();
+            assert_eq!(
+                (inactive.extra.counter, inactive.extra.counter2),
+                (42, 0),
+                "{id}: !boosting zeroes boost_time_total on load"
+            );
+            let resaved = mob_to_nbt(&inactive, [0; 4], None, None, |_| None);
+            let resteering = resaved.get("item_based_steering").expect(id);
+            assert_eq!(resteering.get("boosting"), Some(&Tag::Byte(0)), "{id}");
+            assert_eq!(resteering.get("boost_time"), Some(&Tag::Int(42)), "{id}");
+            assert_eq!(
+                resteering.get("boost_time_total"),
+                Some(&Tag::Int(0)),
+                "{id}"
+            );
+        }
+
+        let cow = mob(Species::Cow, "minecraft:cow");
+        assert!(
+            mob_to_nbt(&cow, [0; 4], None, None, |_| None)
+                .get("item_based_steering")
+                .is_none()
         );
     }
 }

@@ -421,12 +421,12 @@ pub fn moved_by_rider(s: Species) -> bool {
 pub fn moved_by_client(m: &Mob) -> bool {
     moved_by_rider(m.species()) && m.rider.is_some_and(|r| r.client) && controlled(m)
 }
-/// `ItemBasedSteering.boost`: 140 to 980 ticks of extra speed.
+/// `ItemBasedSteering.boost`: 140 to 700 ticks of extra speed (`nextIntBetweenInclusive(140, 700)`).
 pub fn boost(m: &mut Mob) -> bool {
     if m.extra.counter2 > 0 {
         return false;
     }
-    m.extra.counter2 = m.random.next_int_bound(841).unwrap_or(0) + 140;
+    m.extra.counter2 = m.random.next_int_bound(561).unwrap_or(0) + 140;
     m.extra.counter = 0;
     true
 }
@@ -1888,6 +1888,26 @@ mod goal_timing_tests {
                 at_25,
                 "seed {seed}: the roll is nextInt(25)"
             );
+        }
+    }
+
+    #[test]
+    fn item_based_steering_boost_uses_26_4_140_to_700_range() {
+        for seed in 0..256_u64 {
+            let mut m = Mob::new(1, kind(), Vec3::ZERO, 0.0);
+            m.random = EntityRandom::own(LegacyRandom::new(seed));
+            assert!(boost(&mut m));
+            assert_eq!(m.extra.counter, 0);
+            assert!(
+                (140..=700).contains(&m.extra.counter2),
+                "seed {seed}: {}",
+                m.extra.counter2
+            );
+            assert_eq!(
+                m.extra.counter2,
+                LegacyRandom::new(seed).next_int_bound(561).unwrap() + 140
+            );
+            assert!(!boost(&mut m), "active boost refuses re-trigger");
         }
     }
 }
