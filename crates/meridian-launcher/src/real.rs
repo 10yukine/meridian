@@ -69,8 +69,8 @@ struct Identity {
 }
 
 impl Identity {
-    /// A saved Microsoft account whose startup refresh failed (offline at launch) and that no one
-    /// has retried: Play and the capes page restart it instead of staying dead until a relaunch.
+    /// A saved Microsoft or Ely.by account whose startup restore failed (offline at launch) and that
+    /// no one has retried: Play and the capes page restart it instead of staying dead until a relaunch.
     fn needs_restore_retry(&self) -> bool {
         self.session.is_none()
             && matches!(self.sign_in, SignIn::Failed(_))
@@ -78,7 +78,9 @@ impl Identity {
                 .shelf
                 .active
                 .and_then(|i| self.shelf.entries.get(i))
-                .is_some_and(|entry| matches!(entry, Remembered::Microsoft { .. }))
+                .is_some_and(|entry| {
+                    matches!(entry, Remembered::Microsoft { .. } | Remembered::Ely(_))
+                })
     }
 
     fn commit(&mut self, shelf: Shelf, path: Option<&Path>) -> Result<(), String> {
@@ -1821,7 +1823,7 @@ mod account_tests {
     }
 
     #[test]
-    fn only_a_failed_microsoft_restore_without_a_session_is_retried() {
+    fn only_a_failed_online_restore_without_a_session_is_retried() {
         let microsoft = Remembered::Microsoft {
             refresh_token: "fixture".into(),
             profile: None,
@@ -1847,6 +1849,11 @@ mod account_tests {
             .unwrap(),
         ));
         assert!(!identity.needs_restore_retry());
+        identity.session = None;
+        identity.shelf.entries[0] = Remembered::Ely(
+            serde_json::from_str(r#"{"name":"n","uuid":"u","token":"t","client":"c"}"#).unwrap(),
+        );
+        assert!(identity.needs_restore_retry());
     }
 
     #[test]
