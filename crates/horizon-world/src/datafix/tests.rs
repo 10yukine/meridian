@@ -129,12 +129,26 @@ fn test_datafix_26_4_features() {
 
     // Old-fix 26.4 diffs: ZombieVillagerType, ItemShulkerBoxColor, ParticleUnflattening
     let zombie = snbt("{id: \"Zombie\", IsVillager: 1b}");
-    let mut chunk_z = Tag::compound([("Entities", Tag::List(vec![zombie]))]);
-    update(Ty::Chunk, &mut chunk_z, 500, 800);
+    let mut chunk_z = Tag::compound([(
+        "Level",
+        Tag::compound([("Entities", Tag::List(vec![zombie]))]),
+    )]);
+    update(Ty::Chunk, &mut chunk_z, 500, 502);
+    let fixed_zombie = &dynamic::stream(
+        chunk_z.get("Level").and_then(|l| l.get("Entities")),
+    )[0];
+    assert_eq!(fixed_zombie.get("ZombieType"), Some(&Tag::Int(1)));
+    assert!(fixed_zombie.get("IsVillager").is_none());
+    update(Ty::Chunk, &mut chunk_z, 502, 800);
+    let split_zombie = &dynamic::stream(
+        chunk_z.get("Level").and_then(|l| l.get("Entities")),
+    )[0];
     assert_eq!(
-        dynamic::stream(chunk_z.get("Entities"))[0].get("ZombieType"),
-        Some(&Tag::Int(1))
+        dynamic::as_str(split_zombie.get("id")).as_deref(),
+        Some("ZombieVillager")
     );
+    assert_eq!(split_zombie.get("Profession"), Some(&Tag::Int(0)));
+    assert!(split_zombie.get("ZombieType").is_none());
 
     let mut plain_shulker = snbt("{Inventory: [{Slot: 0b, id: \"minecraft:shulker_box\", Count: 1b, tag: {BlockEntityTag: {}}}]}");
     update(Ty::Player, &mut plain_shulker, 800, 820);
