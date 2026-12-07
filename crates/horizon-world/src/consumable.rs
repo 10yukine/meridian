@@ -62,22 +62,24 @@ impl<S: Clone, E> Consumable<S, E> {
         stack: W::Stack,
         count: i32,
     ) -> Result<(), W::Error> {
-        let source = world.random_source(random);
-        let eat_volume = if source.next_boolean() { 0.5 } else { 1.0 };
-        let eat_pitch = source.triangle_float(1.0, 0.2);
-        let drink_pitch = 0.9f32 + source.next_float() * (1.0f32 - 0.9f32);
-        let (volume, pitch) = if self.animation == UseAnimation::Drink {
-            (0.5, drink_pitch)
-        } else {
-            (eat_volume, eat_pitch)
-        };
         if self.particles {
             world.spawn_item_particles(stack.clone(), count)?;
         }
+        // ponytail: 26.4 made `Consumable.sound` `Optional<Holder<SoundEvent>>`
+        // (wire format owned by the protocol/item-component port); once `S` is
+        // optional, skip the RNG draws and `play_sound` when `None`.
         let sound = if world.overrides_consume_sound() {
             world.consume_sound(stack)?
         } else {
             self.sound.clone()
+        };
+        let source = world.random_source(random);
+        let (volume, pitch) = if self.animation == UseAnimation::Drink {
+            (0.5, 0.9f32 + source.next_float() * (1.0f32 - 0.9f32))
+        } else {
+            let eat_volume = if source.next_boolean() { 0.5 } else { 1.0 };
+            let eat_pitch = source.triangle_float(1.0, 0.2);
+            (eat_volume, eat_pitch)
         };
         world.play_sound(sound, volume, pitch)
     }
@@ -192,5 +194,94 @@ impl<S: Clone, E> Consumable<S, E> {
             stack.write().shrink(1);
         }
         Ok(stack)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use horizon_core::random::LegacyRandom;
+    use std::convert::Infallible;
+
+    struct MockWorld {
+        rng: LegacyRandom,
+        events: Vec<&'static str>,
+        played: Vec<(u8, f32, f32)>,
+    }
+
+    impl EmissionWorld for MockWorld {
+        type Error = Infallible;
+        type Stack = ();
+        type Sound = u8;
+        type Random = ();
+        type Source = LegacyRandom;
+
+        fn random_source(&mut self, (): ()) -> &mut LegacyRandom {
+            &mut self.rng
+        }
+
+        fn spawn_item_particles(&mut self, (): (), _count: i32) -> Result<(), Infallible> {
+            let _ = self.rng.next_int();
+            self.events.push("particles");
+            Ok(())
+        }
+
+        fn overrides_consume_sound(&self) -> bool {
+            false
+        }
+
+        fn consume_sound(&mut self, (): ()) -> Result<u8, Infallible> {
+            unreachable!()
+        }
+
+        fn play_sound(&mut self, sound: u8, volume: f32, pitch: f32) -> Result<(), Infallible> {
+            self.events.push("sound");
+            self.played.push((sound, volume, pitch));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn emit_spawns_particles_before_rolling_active_animation_sound() {
+        let seed = 42_u64;
+        let drink = Consumable::<u8> {
+            seconds: 1.6,
+            animation: UseAnimation::Drink,
+            sound: 7,
+            particles: true,
+            effects: vec![],
+        };
+        let mut world = MockWorld {
+            rng: LegacyRandom::new(seed),
+            events: Vec::new(),
+            played: Vec::new(),
+        };
+        drink.emit(&mut world, (), (), 5).unwrap();
+        assert_eq!(world.events, ["particles", "sound"]);
+        let mut expected_rng = LegacyRandom::new(seed);
+        let _ = expected_rng.next_int();
+        let expected_pitch = 0.9f32 + expected_rng.next_float() * (1.0f32 - 0.9f32);
+        assert_eq!(world.played, [(7, 0.5, expected_pitch)]);
+        assert_eq!(world.rng.next_long(), expected_rng.next_long());
+
+        let eat = Consumable::<u8> {
+            seconds: 1.6,
+            animation: UseAnimation::Eat,
+            sound: 9,
+            particles: false,
+            effects: vec![],
+        };
+        let mut world = MockWorld {
+            rng: LegacyRandom::new(seed),
+            events: Vec::new(),
+            played: Vec::new(),
+        };
+        eat.emit(&mut world, (), (), 5).unwrap();
+        assert_eq!(world.events, ["sound"]);
+        let mut expected_rng = LegacyRandom::new(seed);
+        let expected_vol = if expected_rng.next_boolean() { 0.5 } else { 1.0 };
+        let expected_pitch = expected_rng.triangle_float(1.0, 0.2);
+        assert_eq!(world.played, [(9, expected_vol, expected_pitch)]);
+        assert_eq!(world.rng.next_long(), expected_rng.next_long());
     }
 }
