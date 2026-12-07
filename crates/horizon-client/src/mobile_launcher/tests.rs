@@ -4003,3 +4003,77 @@ fn desktop_density_fits_1024x576_page() {
     assert!((super::desktop_density(1920, 1009) - (1009.0 / 576.0)).abs() < 1e-6);
     assert_eq!(super::desktop_density(1920, 1080), 1.875);
 }
+
+#[test]
+fn desktop_drag_rotates_skin_and_scrolls_cape_strip_and_profile_tabs() {
+    let profiles: Vec<Profile> = std::iter::once(Profile {
+        id: VANILLA.into(),
+        name: "Vanilla".into(),
+        description: String::new(),
+        mods: 0,
+        size: 0,
+        worlds: 0,
+        state: ProfileState::Installed,
+    })
+    .chain((1..=20).map(|n| Profile {
+        id: format!("profile-{n}"),
+        name: format!("Long Profile Name {n}"),
+        description: String::new(),
+        mods: 0,
+        size: 0,
+        worlds: 0,
+        state: ProfileState::Installed,
+    }))
+    .collect();
+    let mut l = MobileLauncher::new(Box::new(StubBackend {
+        accounts: vec![Account::Microsoft {
+            name: "Player".into(),
+        }],
+        active: Some(0),
+        setup: Setup::Ready,
+        profiles,
+        capes: (0..12)
+            .map(|n| Cape {
+                id: format!("cape-{n}"),
+                name: format!("Cape {n}"),
+                url: None,
+                active: false,
+            })
+            .collect(),
+        ..StubBackend::default()
+    }));
+    l.set_desktop(true);
+    let size = [1280, 720];
+
+    click_button(&mut l, size, ButtonId::OpenSkins);
+    shown(&l, size);
+    let (sx, sy, sw, sh) = l.skin_drag_bounds.get().unwrap();
+    let yaw0 = l.skin_yaw;
+    let pitch0 = l.skin_pitch;
+    l.drag_from((sx + sw * 0.5, sy + sh * 0.5));
+    l.scroll(60.0, 20.0);
+    assert!(l.skin_yaw > yaw0);
+    assert!(l.skin_pitch > pitch0);
+
+    let ((cx, cy, cw, ch), cape_max) = l.cape_strip_bounds.get().unwrap();
+    assert!(cape_max > 0.0);
+    let yaw1 = l.skin_yaw;
+    l.drag_from((cx + cw * 0.5, cy + ch * 0.5));
+    l.scroll(-80.0, 0.0);
+    assert!(l.cape_scroll.get() > 0.0);
+    assert_eq!(l.skin_yaw, yaw1);
+
+    click_button(&mut l, size, ButtonId::OpenMods);
+    let tab_pt = with_ui(size, (0.0, 0.0), |ui| {
+        let hits = l.layout(&mut Canvas::Hit(ui));
+        let tab = hits
+            .iter()
+            .find(|h| h.id == ButtonId::ModManagerPickProfile(0))
+            .unwrap();
+        (tab.x + tab.w * 0.5, tab.y + tab.h * 0.5)
+    });
+    assert!(l.scroll_max.get() > 0);
+    l.drag_from(tab_pt);
+    l.scroll(-80.0, 0.0);
+    assert!(l.tab_scroll.get() > 0.0);
+}

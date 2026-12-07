@@ -41,9 +41,12 @@ const PAD_SPEED: f64 = 1100.0;
 const PAD_DEADZONE: f32 = 0.25;
 /// A brief grace for a nearly finished cache. A longer wait costs more than an uncached start.
 const MAX_FILE_WAIT: Duration = Duration::from_secs(1);
-/// How far a finger moves, in UI pixels, before it scrolls instead of tapping (Android's touch
-/// slop is 8 dp).
+/// How far a finger or mouse drag moves, in UI pixels, before it scrolls instead of tapping
+/// (Android's touch slop is 8 dp).
 const DRAG: f64 = 8.0;
+/// Synthetic [`Finger::id`] used while dragging with the left mouse button on Windows.
+#[cfg(windows)]
+const MOUSE_DRAG_ID: u64 = u64::MAX;
 
 /// The finger followed: where it went down and last was (physical pixels), and whether it has
 /// started scrolling, so it doesn't tap where it lifts.
@@ -1107,8 +1110,17 @@ impl Host {
         }
     }
 
-    /// A finger past [`DRAG`] scrolls the page by as much as it moves; one that didn't taps.
-    fn touch(&mut self, event_loop: &ActiveEventLoop, phase: TouchPhase, id: u64, at: (f64, f64)) {
+    /// A finger or mouse drag past [`DRAG`] scrolls the page by as much as it moves; one that
+    /// didn't clicks where it lifted. `clear_pointer` hides touch hover on lift while mouse release
+    /// keeps cursor hover at the pointer.
+    fn pointer_drag(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        phase: TouchPhase,
+        id: u64,
+        at: (f64, f64),
+        clear_pointer: bool,
+    ) {
         // The page follows the finger in the launcher's own units (dp).
         let density = f64::from(self.with_ui(|_, ui| ui.density));
         match (phase, &mut self.finger) {
@@ -1143,12 +1155,16 @@ impl Host {
                 if tapped {
                     self.click(event_loop);
                 }
-                // A lifted finger points at nothing, so nothing stays highlighted where it was.
-                self.pointer = (-1.0, -1.0);
+                if clear_pointer {
+                    // A lifted finger points at nothing, so nothing stays highlighted where it was.
+                    self.pointer = (-1.0, -1.0);
+                }
             }
             (TouchPhase::Cancelled, _) => {
                 self.finger = None;
-                self.pointer = (-1.0, -1.0);
+                if clear_pointer {
+                    self.pointer = (-1.0, -1.0);
+                }
             }
             _ => {}
         }
@@ -1340,18 +1356,85 @@ impl ApplicationHandler for Host {
             WindowEvent::RedrawRequested => self.draw(),
             WindowEvent::CursorMoved { position, .. } => {
                 self.pointer = (position.x, position.y);
-                // A PC's pointer is a hand over what takes a click.
                 #[cfg(windows)]
+                {
+                    if self
+                        .finger
+                        .as_ref()
+                        .is_some_and(|f| f.id == MOUSE_DRAG_ID)
+                    {
+                        self.pointer_drag(
+                            event_loop,
+                            TouchPhase::Moved,
+                            MOUSE_DRAG_ID,
+                            self.pointer,
+                            false,
+                        );
+                    }
+                    // A PC's pointer is a hand over what takes a click.
+                    self.sync_cursor();
+                }
+            }
+            #[cfg(windows)]
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                self.pointer_drag(
+                    event_loop,
+                    TouchPhase::Started,
+                    MOUSE_DRAG_ID,
+                    self.pointer,
+                    false,
+                );
+            }
+            #[cfg(windows)]
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => {
+                if self
+                    .finger
+                    .as_ref()
+                    .is_some_and(|f| f.id == MOUSE_DRAG_ID)
+                {
+                    self.pointer_drag(
+                        event_loop,
+                        TouchPhase::Ended,
+                        MOUSE_DRAG_ID,
+                        self.pointer,
+                        false,
+                    );
+                } else {
+                    self.click(event_loop);
+                }
                 self.sync_cursor();
             }
+            #[cfg(not(windows))]
             WindowEvent::MouseInput {
                 state: ElementState::Released,
                 button: MouseButton::Left,
                 ..
             } => {
                 self.click(event_loop);
-                #[cfg(windows)]
-                self.sync_cursor();
+            }
+            #[cfg(windows)]
+            WindowEvent::Focused(false) => {
+                if self
+                    .finger
+                    .as_ref()
+                    .is_some_and(|f| f.id == MOUSE_DRAG_ID)
+                {
+                    self.pointer_drag(
+                        event_loop,
+                        TouchPhase::Cancelled,
+                        MOUSE_DRAG_ID,
+                        self.pointer,
+                        false,
+                    );
+                }
             }
             // A finger is the pointer while it's down, and taps where it lifts unless it dragged.
             WindowEvent::Touch(Touch {
@@ -1362,7 +1445,7 @@ impl ApplicationHandler for Host {
             }) => {
                 self.pad_used = None;
                 self.pointer = (location.x, location.y);
-                self.touch(event_loop, phase, id, (location.x, location.y));
+                self.pointer_drag(event_loop, phase, id, (location.x, location.y), true);
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 // A PC's shortcuts: Esc closes what is open, Ctrl+V pastes (one line); no
