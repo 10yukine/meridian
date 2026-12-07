@@ -758,15 +758,15 @@ fn layout_profiles_page_and_new_settings_rows_work_and_cancel() {
     };
 
     t.open_editor();
-    // Tap "Layout profiles" in HUB ([0.29, 0.38, 0.42, 0.09]) -> pick "Profile 1" (row 1).
-    tap(&mut t, [0.50, 0.425]);
+    // Tap "Layout profiles" in HUB ([0.29, 0.46, 0.42, 0.09]) -> pick "Profile 1" (row 1).
+    tap(&mut t, [0.50, 0.505]);
     tap(&mut t, [0.45, 0.29]);
     assert!(t.settings.sprint_with_joystick);
     assert!(!t.settings.offhand_button);
 
-    // Open Settings ([0.29, 0.49, 0.42, 0.09]): verify AutoSprint, ButtonScale, OffhandButton,
+    // Open Settings ([0.29, 0.56, 0.42, 0.09]): verify AutoSprint, ButtonScale, OffhandButton,
     // AttackDragLook fit without overlap and mutate Settings.
-    tap(&mut t, [0.50, 0.535]);
+    tap(&mut t, [0.50, 0.605]);
     // Auto-sprint is row 2 (col 0): [0.06, 0.13 + 2*0.112 = 0.354, 0.43, 0.098]
     tap(&mut t, [0.20, 0.40]);
     assert!(!t.settings.sprint_with_joystick);
@@ -780,9 +780,9 @@ fn layout_profiles_page_and_new_settings_rows_work_and_cancel() {
     tap(&mut t, [0.65, 0.175]);
     assert!(!t.settings.attack_button_look);
 
-    // Back -> Cancel -> ConfirmDiscard restores original.
+    // Back -> Cancel (HUB [0.29, 0.70, 0.20, 0.09]) -> ConfirmDiscard restores original.
     tap(&mut t, [0.50, 0.90]);
-    tap(&mut t, [0.39, 0.695]);
+    tap(&mut t, [0.39, 0.745]);
     tap(&mut t, [0.625, 0.615]);
     assert!(!t.editing());
     assert_eq!(t.settings, original);
