@@ -613,6 +613,8 @@ impl Run<'_> {
         for main in mains {
             // A jetsam kill leaves no error: the memory left before each exporter names the step.
             #[cfg(in_process_java)]
+            let _turn = self.jdk.is_in_process().then(inproc::turn);
+            #[cfg(in_process_java)]
             let free = |when: &str| {
                 if self.jdk.is_in_process() {
                     let left = inproc::available_mb().map_or("?".into(), |mb| mb.to_string());
@@ -1345,9 +1347,19 @@ fn steps(
                 ]);
                 args
             };
+            #[cfg(in_process_java)]
+            let _turn = run.jdk.is_in_process().then(inproc::turn);
+            #[cfg(in_process_java)]
+            if run.jdk.is_in_process() {
+                (run.log)(&format!("Memory free before the data generator: {:?} MB", inproc::available_mb()));
+            }
             run.jdk
                 .java(&args, Some(&datagen), &log)
                 .map_err(|e| format!("{e} in the data generator; see {}", log_path.display()))?;
+            #[cfg(in_process_java)]
+            if run.jdk.is_in_process() {
+                (run.log)(&format!("Memory free after the data generator: {:?} MB", inproc::available_mb()));
+            }
             let reports = datagen.join("out").join("reports");
             install_datagen_reports(root, &reports)?;
             (run.log)(&format!("Ran the data generator{}", took(started)));

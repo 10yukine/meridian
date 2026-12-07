@@ -46,6 +46,14 @@ static WAITING: Mutex<Option<OnExit>> = Mutex::new(None);
 // ponytail: one exporter at a time; per-loader output streams if the time matters.
 static CALL: Mutex<()> = Mutex::new(());
 
+/// Held by a step that logs the free memory around its Java call, so that "before" and "after"
+/// belong to that call and not to another lane's.
+static TURN: Mutex<()> = Mutex::new(());
+
+pub(crate) fn turn() -> MutexGuard<'static, ()> {
+    locked(&TURN)
+}
+
 /// The JVM's options, to be set before the first Java call (iOS passes its heap, class space and
 /// the like). Without them: a heap of 5 GB, the serial collector, no signal handlers.
 pub fn set_jvm_options(options: Vec<String>) {
