@@ -40,8 +40,8 @@ mod theme {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
-    Standard,
-    Dpad,
+    /// Meridian: one of Bedrock's three touch schemes ([`SCHEMES`]).
+    Scheme(Mode),
     Edit,
     Save,
     Cancel,
@@ -74,8 +74,6 @@ enum Action {
     PopupClose,
     ConfirmReset,
     ConfirmDiscard,
-    SaveAsDefault,
-    SaveToProfiles,
     ConfirmOverwrite,
     ConfirmDelete,
     FocusName,
@@ -84,22 +82,25 @@ enum Action {
 
 const HUB_CARD: [f32; 4] = [0.24, 0.14, 0.52, 0.72];
 
-const HUB: [(Action, [f32; 4], &str); 5] = [
-    (Action::Edit, [0.29, 0.27, 0.42, 0.09], "Edit layout"),
+const HUB: [(Action, [f32; 4], &str); 6] = [
+    (Action::Presets, [0.29, 0.26, 0.42, 0.09], "Control scheme"),
+    (Action::Edit, [0.29, 0.36, 0.42, 0.09], "Edit layout"),
     (
         Action::Profiles,
-        [0.29, 0.38, 0.42, 0.09],
+        [0.29, 0.46, 0.42, 0.09],
         "Layout profiles",
     ),
-    (Action::Settings, [0.29, 0.49, 0.42, 0.09], "Settings"),
-    (Action::Cancel, [0.29, 0.65, 0.20, 0.09], "Cancel"),
-    (Action::Save, [0.51, 0.65, 0.20, 0.09], "Save"),
+    (Action::Settings, [0.29, 0.56, 0.42, 0.09], "Settings"),
+    (Action::Cancel, [0.29, 0.70, 0.20, 0.09], "Cancel"),
+    (Action::Save, [0.51, 0.70, 0.20, 0.09], "Save"),
 ];
 
 /// Meridian: a row of the settings page, a switch or a value with − and +.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Row {
     Sensitivity,
+    /// The D-pad's taps and holds act on the crosshair (MCPE's split controls).
+    SplitControls,
     FloatingJoystick,
     AutoSprint,
     SprintToggle,
@@ -115,8 +116,9 @@ enum Row {
 }
 
 impl Row {
-    const ALL: [Row; 13] = [
+    const ALL: [Row; 14] = [
         Row::Sensitivity,
+        Row::SplitControls,
         Row::FloatingJoystick,
         Row::AutoSprint,
         Row::SprintToggle,
@@ -138,7 +140,7 @@ impl Row {
             .filter(|row| match row {
                 Row::FloatingJoystick | Row::AutoSprint => s.mode != Mode::Dpad,
                 Row::AttackDragLook => s.mode == Mode::Crosshair,
-                Row::SwapJumpSneak => s.mode == Mode::Dpad,
+                Row::SplitControls | Row::SwapJumpSneak => s.mode == Mode::Dpad,
                 _ => true,
             })
             .collect()
@@ -147,6 +149,7 @@ impl Row {
     fn name(self) -> &'static str {
         match self {
             Row::Sensitivity => "Look sensitivity",
+            Row::SplitControls => "Split controls",
             Row::FloatingJoystick => "Floating joystick",
             Row::AutoSprint => "Auto-sprint",
             Row::SprintToggle => "Sprint toggles",
@@ -166,6 +169,7 @@ impl Row {
     fn switch(self, s: &Settings) -> Option<bool> {
         match self {
             Row::Sensitivity | Row::ButtonScale | Row::GyroSpeed => None,
+            Row::SplitControls => Some(s.split_controls),
             Row::FloatingJoystick => Some(s.dynamic_joystick),
             Row::AutoSprint => Some(s.sprint_with_joystick),
             Row::SprintToggle => Some(s.sprint_toggle),
@@ -182,6 +186,12 @@ impl Row {
     fn flip(self, s: &mut Settings) {
         let flag = match self {
             Row::Sensitivity | Row::ButtonScale | Row::GyroSpeed => return,
+            Row::SplitControls => {
+                // A tap or hold anywhere acts on the crosshair, with no attack and use buttons.
+                s.split_controls = !s.split_controls;
+                s.crosshair_gestures = s.split_controls;
+                return;
+            }
             Row::FloatingJoystick => &mut s.dynamic_joystick,
             Row::AutoSprint => &mut s.sprint_with_joystick,
             Row::SprintToggle => &mut s.sprint_toggle,
@@ -282,7 +292,7 @@ const PAGE_BACK: [f32; 4] = [0.42, 0.86, 0.16, 0.09];
 /// Top bar (4 buttons flanking centered title) and center-justified bottom bar (7 buttons, total
 /// width `7 * 0.115 + 6 * 0.010 = 0.865`, margins `0.0675` each side).
 const EDITOR: [(Action, [f32; 4], &str); 11] = [
-    (Action::Presets, [0.02, 0.04, 0.13, 0.09], "Presets"),
+    (Action::Presets, [0.02, 0.04, 0.13, 0.09], "Scheme"),
     (Action::Reset, [0.165, 0.04, 0.145, 0.09], "Reset layout"),
     (Action::Cancel, [0.69, 0.04, 0.13, 0.09], "Cancel"),
     (Action::Save, [0.835, 0.04, 0.145, 0.09], "Save"),
@@ -296,10 +306,23 @@ const EDITOR: [(Action, [f32; 4], &str); 11] = [
 ];
 
 /// Centered modal dialog boxes & buttons.
-const DIALOG_PRESETS: [f32; 4] = [0.28, 0.24, 0.44, 0.52];
-const PRESET_STD: [f32; 4] = [0.32, 0.37, 0.36, 0.09];
-const PRESET_DPAD: [f32; 4] = [0.32, 0.485, 0.36, 0.09];
-const PRESET_CLOSE: [f32; 4] = [0.40, 0.63, 0.20, 0.085];
+const DIALOG_PRESETS: [f32; 4] = [0.27, 0.20, 0.46, 0.60];
+/// Meridian: Bedrock's three touch schemes, in its order, and their buttons. The D-pad's aim at
+/// the crosshair is the settings page's Split controls switch, not a fourth button.
+const SCHEMES: [(Mode, [f32; 4]); 3] = [
+    (Mode::Tap, [0.30, 0.32, 0.40, 0.09]),
+    (Mode::Dpad, [0.30, 0.43, 0.40, 0.09]),
+    (Mode::Crosshair, [0.30, 0.54, 0.40, 0.09]),
+];
+const PRESET_CLOSE: [f32; 4] = [0.40, 0.67, 0.20, 0.085];
+
+/// The scheme's name, as Bedrock's settings show it.
+fn scheme_name(mode: Mode) -> &'static str {
+    Mode::SCHEMES
+        .iter()
+        .find(|&&(m, split, _)| m == mode && !split)
+        .map_or("", |&(_, _, name)| name)
+}
 
 const DIALOG_CONFIRM: [f32; 4] = [0.24, 0.29, 0.52, 0.42];
 const CONFIRM_LEFT: [f32; 4] = [0.27, 0.57, 0.21, 0.09];
@@ -322,10 +345,9 @@ enum Popup {
     Presets,
     ConfirmReset,
     ConfirmDiscard,
-    SavePrompt,
-    ConfirmOverwrite { name: String, is_default: bool },
+    ConfirmOverwrite { name: String },
     ConfirmDelete { index: usize, name: String },
-    NewProfile { name: String, close_after: bool },
+    NewProfile { name: String },
 }
 
 /// Meridian: what the editor selects and drags: a built-in control, a key button (its place in the
@@ -355,14 +377,15 @@ pub(super) struct Editor {
     picking: bool,
     /// Meridian: the settings page is open over the hub.
     page: bool,
-    /// Meridian: the layout profiles page is open (browse mode or save-to-profile mode).
+    /// Meridian: the layout profiles page is open.
     profiles_page: bool,
-    save_to_profile: bool,
     profiles: Vec<profiles::LayoutProfile>,
     popup: Option<Popup>,
     selected: Option<Item>,
     finger: Option<(u64, Gesture)>,
     error: Option<String>,
+    /// Meridian: what the last action did when the screen doesn't show it (a profile loaded).
+    notice: Option<String>,
 }
 
 fn dir_of(path: &Path) -> &Path {
@@ -385,10 +408,9 @@ impl Editor {
     fn popup_action_at(&self, popup: &Popup, point: [f32; 2]) -> Option<Action> {
         match popup {
             Popup::Presets => {
-                if layout::contains(PRESET_STD, point) {
-                    Some(Action::Standard)
-                } else if layout::contains(PRESET_DPAD, point) {
-                    Some(Action::Dpad)
+                if let Some(&(mode, _)) = SCHEMES.iter().find(|(_, r)| layout::contains(*r, point))
+                {
+                    Some(Action::Scheme(mode))
                 } else if layout::contains(PRESET_CLOSE, point) {
                     Some(Action::PopupClose)
                 } else {
@@ -409,15 +431,6 @@ impl Editor {
                     Some(Action::PopupClose)
                 } else if layout::contains(CONFIRM_RIGHT, point) {
                     Some(Action::ConfirmDiscard)
-                } else {
-                    None
-                }
-            }
-            Popup::SavePrompt => {
-                if layout::contains(CONFIRM_LEFT, point) {
-                    Some(Action::SaveAsDefault)
-                } else if layout::contains(CONFIRM_RIGHT, point) {
-                    Some(Action::SaveToProfiles)
                 } else {
                     None
                 }
@@ -466,13 +479,10 @@ impl Editor {
             let total = shown + 1;
             for i in 0..shown {
                 let rect = row_rect(i, total);
-                if !self.save_to_profile
-                    && !self.profiles[i].builtin
-                    && layout::contains(profile_delete_rect(rect), point)
-                {
+                if !self.profiles[i].builtin && layout::contains(profile_delete_rect(rect), point) {
                     return Some(Action::DeleteProfile(i));
                 }
-                let hit = if !self.save_to_profile && !self.profiles[i].builtin {
+                let hit = if !self.profiles[i].builtin {
                     profile_select_rect(rect)
                 } else {
                     rect
@@ -554,12 +564,12 @@ impl TouchControls {
             picking: false,
             page: false,
             profiles_page: false,
-            save_to_profile: false,
             profiles: Vec::new(),
             popup: None,
             selected: None,
             finger: None,
             error: None,
+            notice: None,
         });
     }
 
@@ -629,7 +639,6 @@ impl TouchControls {
             editor.picking = false;
             editor.page = false;
             editor.profiles_page = false;
-            editor.save_to_profile = false;
             self.editor = Some(editor);
             return;
         }
@@ -836,25 +845,18 @@ impl TouchControls {
 
     fn editor_action(&mut self, editor: &mut Editor, action: Action, path: &Path) -> bool {
         editor.error = None;
+        editor.notice = None;
         let dir = dir_of(path).to_path_buf();
         match action {
+            // Meridian: Save keeps the layout as the one in use; a named copy is the profiles
+            // page's + (one with a taken name asks to overwrite it).
             Action::Save => {
                 self.settings.sanitize();
                 if self.overlapping_dpad_actions() {
                     editor.error = Some("Move overlapping buttons apart.".into());
                     return false;
                 }
-                editor.popup = Some(Popup::SavePrompt);
-            }
-            Action::SaveAsDefault => {
-                editor.popup = None;
                 return self.save_active(editor, path);
-            }
-            Action::SaveToProfiles => {
-                editor.popup = None;
-                editor.profiles = profiles::list_profiles(&dir);
-                editor.profiles_page = true;
-                editor.save_to_profile = true;
             }
             Action::Cancel => {
                 if self.settings != editor.original {
@@ -882,66 +884,48 @@ impl TouchControls {
             }
             Action::PopupClose => editor.popup = None,
             Action::Edit => editor.hub = false,
-            Action::Standard | Action::Dpad => {
-                self.settings.mode = if action == Action::Dpad {
-                    Mode::Dpad
-                } else {
-                    Mode::Crosshair
-                };
-                // Meridian: the classic D-pad is MCPE's split controls: the crosshair picks the
-                // block, a tap anywhere places or attacks there and a hold breaks or uses it,
-                // with no attack and use buttons.
-                let dpad = action == Action::Dpad;
-                self.settings.split_controls = dpad;
-                self.settings.crosshair_gestures = dpad;
-                let mode = self.settings.mode.index();
-                self.settings.layouts[mode] = Settings::default().layouts[mode];
-                self.settings.inventory_on_hotbar = true;
-                editor.hub = false;
+            Action::Scheme(mode) => {
+                // Meridian: Bedrock's schemes. Each keeps its own layout. Tap to interact acts
+                // where the finger lands; aim crosshair (and the D-pad's Split controls) acts on
+                // the crosshair: a tap places or attacks, a hold breaks or uses, and the attack
+                // and use buttons hide. Picking the scheme in use changes nothing.
+                if self.settings.mode != mode {
+                    self.settings.mode = mode;
+                    self.settings.split_controls = false;
+                    self.settings.crosshair_gestures = mode == Mode::Crosshair;
+                    editor.selected = None;
+                }
                 editor.popup = None;
-                editor.selected = None;
             }
             Action::Add => editor.picking = true,
             Action::Back => {
                 editor.picking = false;
                 editor.page = false;
                 editor.profiles_page = false;
-                editor.save_to_profile = false;
             }
             Action::Profiles => {
                 editor.profiles = profiles::list_profiles(&dir);
                 editor.profiles_page = true;
-                editor.save_to_profile = false;
             }
             Action::PickProfile(i) => {
                 if let Some(profile) = editor.profiles.get(i).cloned() {
-                    if editor.save_to_profile {
-                        editor.popup = Some(Popup::ConfirmOverwrite {
-                            name: profile.name,
-                            is_default: profile.builtin,
-                        });
-                    } else {
-                        self.settings = profile.settings;
-                        editor.selected = None;
-                        editor.profiles_page = false;
-                    }
+                    self.settings = profile.settings;
+                    editor.selected = None;
+                    editor.profiles_page = false;
+                    editor.notice = Some(format!("Loaded {}. Save to use it.", profile.name));
                 }
             }
             Action::ConfirmOverwrite => {
-                let Some(Popup::ConfirmOverwrite { name, is_default }) = editor.popup.clone()
-                else {
+                let Some(Popup::ConfirmOverwrite { name }) = editor.popup.clone() else {
                     return false;
                 };
                 self.settings.sanitize();
-                if !is_default && let Err(err) = profiles::save_profile(&dir, &name, &self.settings)
-                {
+                if let Err(err) = profiles::save_profile(&dir, &name, &self.settings) {
                     editor.error = Some(err);
                     return false;
                 }
+                editor.profiles = profiles::list_profiles(&dir);
                 editor.popup = None;
-                editor.profiles_page = false;
-                editor.save_to_profile = false;
-                return self.save_active(editor, path);
             }
             Action::DeleteProfile(i) => {
                 if let Some(profile) = editor.profiles.get(i)
@@ -967,14 +951,11 @@ impl TouchControls {
             }
             Action::NewProfile => {
                 let name = profiles::next_profile_name(&editor.profiles);
-                editor.popup = Some(Popup::NewProfile {
-                    name,
-                    close_after: editor.save_to_profile,
-                });
+                editor.popup = Some(Popup::NewProfile { name });
             }
             Action::FocusName => {}
             Action::SubmitNewProfile => {
-                let Some(Popup::NewProfile { name, close_after }) = editor.popup.clone() else {
+                let Some(Popup::NewProfile { name }) = editor.popup.clone() else {
                     return false;
                 };
                 let Some(clean) = profiles::sanitize_profile_name(&name) else {
@@ -986,10 +967,7 @@ impl TouchControls {
                     .iter()
                     .any(|p| !p.builtin && p.name.eq_ignore_ascii_case(&clean))
                 {
-                    editor.popup = Some(Popup::ConfirmOverwrite {
-                        name: clean,
-                        is_default: false,
-                    });
+                    editor.popup = Some(Popup::ConfirmOverwrite { name: clean });
                     return false;
                 }
                 self.settings.sanitize();
@@ -999,11 +977,6 @@ impl TouchControls {
                 }
                 editor.profiles = profiles::list_profiles(&dir);
                 editor.popup = None;
-                if close_after {
-                    editor.profiles_page = false;
-                    editor.save_to_profile = false;
-                    return self.save_active(editor, path);
-                }
             }
             Action::Settings => editor.page = true,
             Action::Toggle(row) => row.flip(&mut self.settings),
@@ -1061,14 +1034,11 @@ impl TouchControls {
         b.fill(a, 0.0, 0.0, b.width, b.height, theme::SCRIM);
 
         let error_shown = editor.popup.is_none().then_some(()).and(editor.error.as_deref());
-        let title = error_shown.unwrap_or(if editor.picking {
+        let notice_shown = editor.popup.is_none().then_some(()).and(editor.notice.as_deref());
+        let title = error_shown.or(notice_shown).unwrap_or(if editor.picking {
             "Pick a key to add"
         } else if editor.profiles_page {
-            if editor.save_to_profile {
-                "Save to profile"
-            } else {
-                "Layout profiles"
-            }
+            "Layout profiles"
         } else if editor.page {
             "Settings"
         } else if editor.hub {
@@ -1078,6 +1048,8 @@ impl TouchControls {
         });
         let title_color = if error_shown.is_some() {
             theme::ERROR_TEXT
+        } else if notice_shown.is_some() {
+            theme::ACCENT_TEXT
         } else {
             u32::MAX
         };
@@ -1104,7 +1076,7 @@ impl TouchControls {
             for i in 0..shown {
                 let profile = &editor.profiles[i];
                 let rect = row_rect(i, total);
-                if !editor.save_to_profile && !profile.builtin {
+                if !profile.builtin {
                     plate_secondary(b, a, profile_select_rect(rect), &profile.name);
                     plate_danger(b, a, profile_delete_rect(rect), "×");
                 } else {
@@ -1113,7 +1085,7 @@ impl TouchControls {
             }
             plate_primary(b, a, row_rect(shown, total), "+");
             plate_secondary(b, a, PAGE_BACK, "Back");
-            draw_popup(b, a, editor);
+            draw_popup(b, a, editor, self.settings.mode);
             return;
         }
 
@@ -1145,7 +1117,7 @@ impl TouchControls {
                 }
             }
             plate_secondary(b, a, PAGE_BACK, "Back");
-            draw_popup(b, a, editor);
+            draw_popup(b, a, editor, self.settings.mode);
             return;
         }
 
@@ -1224,11 +1196,11 @@ impl TouchControls {
             }
         }
 
-        draw_popup(b, a, editor);
+        draw_popup(b, a, editor, self.settings.mode);
     }
 }
 
-fn draw_popup(b: &mut HudBatch, a: &HudAtlas, editor: &Editor) {
+fn draw_popup(b: &mut HudBatch, a: &HudAtlas, editor: &Editor, mode: Mode) {
     let Some(popup) = &editor.popup else {
         return;
     };
@@ -1236,10 +1208,16 @@ fn draw_popup(b: &mut HudBatch, a: &HudAtlas, editor: &Editor) {
     match popup {
         Popup::Presets => {
             panel_box(b, a, DIALOG_PRESETS, theme::CARD, theme::BORDER, true);
-            label(b, a, [0.31, 0.265, 0.38, 0.08], "Control presets", u32::MAX);
-            plate_secondary(b, a, PRESET_STD, "Standard joystick");
-            plate_secondary(b, a, PRESET_DPAD, "Classic D-pad");
-            plate_primary(b, a, PRESET_CLOSE, "Close");
+            label(b, a, [0.30, 0.225, 0.40, 0.08], "Control scheme", u32::MAX);
+            // The scheme in use is the lit one.
+            for (scheme, rect) in SCHEMES {
+                if scheme == mode {
+                    plate_primary(b, a, rect, scheme_name(scheme));
+                } else {
+                    plate_secondary(b, a, rect, scheme_name(scheme));
+                }
+            }
+            plate_secondary(b, a, PRESET_CLOSE, "Close");
         }
         Popup::ConfirmReset => {
             panel_box(b, a, DIALOG_CONFIRM, theme::CARD, theme::BORDER, true);
@@ -1267,20 +1245,7 @@ fn draw_popup(b: &mut HudBatch, a: &HudAtlas, editor: &Editor) {
             plate_secondary(b, a, CONFIRM_LEFT, "Keep editing");
             plate_danger(b, a, CONFIRM_RIGHT, "Discard");
         }
-        Popup::SavePrompt => {
-            panel_box(b, a, DIALOG_CONFIRM, theme::CARD, theme::BORDER, true);
-            label(b, a, [0.27, 0.315, 0.46, 0.08], "Save to a profile?", u32::MAX);
-            label(
-                b,
-                a,
-                [0.26, 0.405, 0.48, 0.07],
-                "Save into a profile or override Default.",
-                theme::MUTED_TEXT,
-            );
-            plate_secondary(b, a, CONFIRM_LEFT, "No (Default)");
-            plate_primary(b, a, CONFIRM_RIGHT, "Yes (Profiles)");
-        }
-        Popup::ConfirmOverwrite { name, .. } => {
+        Popup::ConfirmOverwrite { name } => {
             panel_box(b, a, DIALOG_CONFIRM, theme::CARD, theme::BORDER, true);
             label(b, a, [0.27, 0.315, 0.46, 0.08], "Overwrite profile?", u32::MAX);
             let msg = format!("Replace '{name}' with this layout?");
@@ -1472,6 +1437,10 @@ mod tests {
         center(rect)
     }
 
+    fn scheme_rect(mode: Mode) -> [f32; 4] {
+        SCHEMES.iter().find(|(m, _)| *m == mode).unwrap().1
+    }
+
     fn editor_center(action: Action) -> [f32; 2] {
         let rect = EDITOR
             .iter()
@@ -1617,14 +1586,57 @@ mod tests {
     #[test]
     fn settings_page_rows_follow_the_scheme() {
         let mut s = Settings::default();
+        assert!(!Row::shown(&s).contains(&Row::SplitControls));
         s.mode = Mode::Dpad;
         assert!(Row::shown(&s).contains(&Row::SwapJumpSneak));
+        assert!(Row::shown(&s).contains(&Row::SplitControls));
         assert!(!Row::shown(&s).contains(&Row::FloatingJoystick));
         assert_eq!(Row::LeftHanded.text(&s), "Off");
         assert_eq!(Row::Sensitivity.text(&s), "100%");
         assert_eq!(Row::Vibration.text(&s), "On");
         assert_eq!(Row::Gyro.text(&s), "Off");
         assert_eq!(Row::GyroSpeed.text(&s), "100%");
+    }
+
+    /// Meridian: the hub's Control scheme offers Bedrock's three; only aim crosshair, and the
+    /// D-pad with Split controls on, act on the crosshair.
+    #[test]
+    fn the_three_bedrock_schemes_and_the_dpads_split_controls_switch() {
+        let path = Path::new("unused-touch-schemes.json");
+        let mut t = TouchControls::default();
+        t.viewport(2400, 1080);
+        t.open_editor();
+        let pick = |t: &mut TouchControls, mode| {
+            tap(t, path, hub_center(Action::Presets));
+            tap(t, path, center(scheme_rect(mode)));
+        };
+
+        pick(&mut t, Mode::Tap);
+        assert_eq!(t.settings.mode, Mode::Tap);
+        assert!(!t.settings.crosshair());
+
+        pick(&mut t, Mode::Dpad);
+        assert_eq!(t.settings.mode, Mode::Dpad);
+        assert!(!t.settings.crosshair() && !t.visible(Control::Attack));
+
+        // Settings > Split controls: taps and holds act on the crosshair, no attack button.
+        tap(&mut t, path, hub_center(Action::Settings));
+        let rows = Row::shown(&t.settings);
+        let i = rows.iter().position(|r| *r == Row::SplitControls).unwrap();
+        tap(&mut t, path, center(row_switch(row_rect(i, rows.len()))));
+        assert!(t.settings.split_controls && t.settings.crosshair_gestures);
+        assert!(t.settings.crosshair() && !t.visible(Control::Attack));
+        tap(&mut t, path, center(PAGE_BACK));
+        // Picking the scheme in use keeps the switch.
+        pick(&mut t, Mode::Dpad);
+        assert!(t.settings.split_controls);
+
+        pick(&mut t, Mode::Crosshair);
+        assert_eq!(t.settings.mode, Mode::Crosshair);
+        assert!(!t.settings.split_controls && t.settings.crosshair_gestures);
+        assert!(t.settings.crosshair() && !t.visible(Control::Use));
+        assert!(t.editing() && t.editor.as_ref().unwrap().hub);
+        assert!(!path.exists());
     }
 
     #[test]
@@ -1636,9 +1648,9 @@ mod tests {
         t.open_editor();
         tap(&mut t, &path, hub_center(Action::Edit));
         tap(&mut t, &path, editor_center(Action::Presets));
-        tap(&mut t, &path, center(PRESET_DPAD));
+        tap(&mut t, &path, center(scheme_rect(Mode::Dpad)));
         assert_eq!(t.settings.mode, Mode::Dpad);
-        assert!(t.settings.split_controls && t.settings.crosshair_gestures);
+        assert!(!t.settings.split_controls && !t.settings.crosshair());
         assert!(!t.visible(Control::Attack) && !t.visible(Control::Use));
 
         let control = Control::Jump;
@@ -1653,10 +1665,8 @@ mod tests {
         assert!(t.state().left.iter().all(|v| *v == 0.0));
         tap(&mut t, &path, editor_center(Action::Larger));
         assert!(t.placement(control).size > original.size);
-        // Save -> SavePrompt -> No (Default) overrides touch-layout.json directly.
+        // Save writes touch-layout.json and closes, with no question.
         tap(&mut t, &path, editor_center(Action::Save));
-        assert!(t.editing());
-        tap(&mut t, &path, center(CONFIRM_LEFT));
         assert!(!t.editing());
         assert_eq!(Settings::load(&path), t.settings);
         std::fs::remove_file(path).unwrap();
@@ -1699,14 +1709,13 @@ mod tests {
         tap(&mut t, &path, add);
         tap(&mut t, &path, pick("F12"));
         tap(&mut t, &path, editor_center(Action::Save));
-        tap(&mut t, &path, center(CONFIRM_LEFT));
         assert!(!t.editing());
         assert_eq!(Settings::load(&path).mode_keys()[0].key, "F12");
         std::fs::remove_file(path).unwrap();
     }
 
     #[test]
-    fn reset_discard_and_save_to_profile_flows_confirm_and_persist() {
+    fn reset_discard_save_and_profile_flows_confirm_and_persist() {
         let dir = std::env::temp_dir().join(format!(
             "meridian-touch-popups-{}",
             std::process::id()
@@ -1740,37 +1749,51 @@ mod tests {
         tap(&mut t, &path, center(CONFIRM_LEFT));
         assert!(t.editing());
 
-        // Save -> Yes (Profiles) -> '+' -> NewProfile ("Profile 1") -> Save.
+        // Save keeps the layout in use and closes, with no question.
         tap(&mut t, &path, editor_center(Action::Save));
-        tap(&mut t, &path, center(CONFIRM_RIGHT));
+        assert!(!t.editing());
+        assert_eq!(Settings::load(&path).sensitivity, 2.0);
+
+        // Layout profiles -> '+' -> NewProfile ("Profile 9") -> Save stores a copy, page stays.
+        t.open_editor();
+        tap(&mut t, &path, hub_center(Action::Profiles));
         // Shown: [Default, +] -> row 1 of 2 is '+'
         tap(&mut t, &path, center(row_rect(1, 2)));
         assert!(t.editor_typing());
         t.editor_backspace();
         t.editor_text("9");
         tap(&mut t, &path, center(NEW_PROFILE_SAVE));
-        assert!(!t.editing());
+        assert!(t.editing() && t.editor.as_ref().unwrap().profiles_page);
         assert!(dir.join("touch-layouts/Profile 9.json").is_file());
-        assert_eq!(Settings::load(&path).sensitivity, 2.0);
 
-        // Open again, edit -> Hub Save -> Yes (Profiles) -> tap 'Profile 9' -> Overwrite confirm!
-        t.open_editor();
+        // A taken name asks to overwrite; Overwrite stores the new settings there.
         t.settings.sensitivity = 1.5;
-        tap(&mut t, &path, hub_center(Action::Save));
-        tap(&mut t, &path, center(CONFIRM_RIGHT));
-        // Shown: [Default, Profile 9, +] -> row 1 of 3 is Profile 9
-        tap(&mut t, &path, center(row_rect(1, 3)));
+        // Shown: [Default, Profile 9, +] -> row 2 of 3 is '+'
+        tap(&mut t, &path, center(row_rect(2, 3)));
+        t.editor_backspace();
+        t.editor_text("9");
+        tap(&mut t, &path, center(NEW_PROFILE_SAVE));
         assert!(matches!(
             t.editor.as_ref().unwrap().popup,
             Some(Popup::ConfirmOverwrite { .. })
         ));
         tap(&mut t, &path, center(CONFIRM_RIGHT));
-        assert!(!t.editing());
         let saved_p9 = profiles::list_profiles(&dir)
             .into_iter()
             .find(|p| p.name == "Profile 9")
             .unwrap();
         assert_eq!(saved_p9.settings.sensitivity, 1.5);
+
+        // Loading a profile says so and goes back to the hub; Save puts it in use.
+        t.settings.sensitivity = 1.0;
+        tap(&mut t, &path, center(profile_select_rect(row_rect(1, 3))));
+        let editor = t.editor.as_ref().unwrap();
+        assert!(editor.hub && !editor.profiles_page);
+        assert_eq!(editor.notice.as_deref(), Some("Loaded Profile 9. Save to use it."));
+        assert_eq!(t.settings.sensitivity, 1.5);
+        tap(&mut t, &path, hub_center(Action::Save));
+        assert!(!t.editing());
+        assert_eq!(Settings::load(&path).sensitivity, 1.5);
 
         // Browse Layout profiles -> delete Profile 9 via '×' + confirm!
         t.open_editor();
@@ -1814,7 +1837,6 @@ mod tests {
         tap(&mut t, &path, editor_center(Action::Reset));
         tap(&mut t, &path, center(CONFIRM_RIGHT));
         tap(&mut t, &path, editor_center(Action::Save));
-        tap(&mut t, &path, center(CONFIRM_LEFT));
         assert!(!t.editing());
         std::fs::remove_file(path).unwrap();
     }
@@ -1828,7 +1850,7 @@ mod tests {
         t.open_editor();
         tap(&mut t, &path, hub_center(Action::Edit));
         tap(&mut t, &path, editor_center(Action::Presets));
-        tap(&mut t, &path, center(PRESET_DPAD));
+        tap(&mut t, &path, center(scheme_rect(Mode::Dpad)));
         assert_ne!(t.settings, original);
         let save_pt = editor_center(Action::Save);
         t.edit_at(1, save_pt, TouchPhase::Started, &path);
