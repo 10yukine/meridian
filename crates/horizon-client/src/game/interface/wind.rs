@@ -173,6 +173,19 @@ pub(super) fn reverse(p: &mut Projectile) {
 pub(super) fn above_the_top(shape: LevelShape, y: f64) -> bool {
     y >= f64::from(shape.max_y() + 30)
 }
+/// `AbstractHurtingProjectile.killFromHeight` (26.4): whether a hurting
+/// projectile above `max_y + 30` explodes before discarding (`Some(true)`),
+/// discards silently (`Some(false)`), or is not a hurting projectile (`None`).
+pub(super) fn top_kill_explodes(kind: &ProjectileKind) -> Option<bool> {
+    match kind {
+        ProjectileKind::WindCharge
+        | ProjectileKind::BreezeWindCharge
+        | ProjectileKind::LargeFireball { .. }
+        | ProjectileKind::WitherSkull { .. } => Some(true),
+        ProjectileKind::SmallFireball | ProjectileKind::DragonFireball => Some(false),
+        _ => None,
+    }
+}
 /// Whether a block reacts to a wind charge's burst by being used.
 fn triggers(name: &str) -> bool {
     let n = name.trim_start_matches("minecraft:");
@@ -1046,5 +1059,32 @@ mod tests {
         assert_eq!(back.acceleration, 0.05);
         // The power a server sends with the turn is the halved one.
         assert_eq!(p.acceleration_power(), Some(0.05));
+    }
+
+    #[test]
+    fn hurting_projectiles_match_26_4_kill_from_height() {
+        assert_eq!(top_kill_explodes(&ProjectileKind::WindCharge), Some(true));
+        assert_eq!(
+            top_kill_explodes(&ProjectileKind::BreezeWindCharge),
+            Some(true)
+        );
+        assert_eq!(
+            top_kill_explodes(&ProjectileKind::LargeFireball { power: 1 }),
+            Some(true)
+        );
+        assert_eq!(
+            top_kill_explodes(&ProjectileKind::WitherSkull { dangerous: false }),
+            Some(true)
+        );
+        assert_eq!(
+            top_kill_explodes(&ProjectileKind::SmallFireball),
+            Some(false)
+        );
+        assert_eq!(
+            top_kill_explodes(&ProjectileKind::DragonFireball),
+            Some(false)
+        );
+        assert_eq!(top_kill_explodes(&ProjectileKind::Snowball), None);
+        assert_eq!(top_kill_explodes(&ProjectileKind::EnderPearl), None);
     }
 }

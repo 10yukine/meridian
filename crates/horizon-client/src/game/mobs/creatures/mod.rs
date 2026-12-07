@@ -4632,16 +4632,23 @@ impl Game<'_> {
                         deflections.push((id, [at.x, at.y, at.z]));
                         return;
                     }
-                    // AbstractWindCharge.tick: out of the world's top it bursts.
-                    if wind && keep && super::wind::above_the_top(self.world.shape, p.position.y) {
-                        hits.push((
-                            p.clone(),
-                            Hit::Block {
-                                pos: [0; 3],
-                                at: p.position,
-                                face: [0; 3],
-                            },
-                        ));
+                    // AbstractHurtingProjectile.tick (26.4): above maxY + 30 it runs
+                    // `killFromHeight()`. Wind charges, large fireballs, and wither
+                    // skulls explode and discard; small and dragon fireballs just discard.
+                    if keep
+                        && let Some(explodes) = super::wind::top_kill_explodes(&p.kind)
+                        && super::wind::above_the_top(self.world.shape, p.position.y)
+                    {
+                        if explodes {
+                            hits.push((
+                                p.clone(),
+                                Hit::Block {
+                                    pos: [0; 3],
+                                    at: p.position,
+                                    face: [0; 3],
+                                },
+                            ));
+                        }
                         keep_flags[i] = false;
                         return;
                     }
