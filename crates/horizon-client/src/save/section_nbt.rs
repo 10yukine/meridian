@@ -223,7 +223,11 @@ mod tests {
                     .collect();
                 let refs: Vec<((i32, i32), &Record)> =
                     records.iter().map(|(k, r)| (*k, r)).collect();
-                let compressed = compress_records(&refs, 1_700_000_000);
+                let compressed = super::compression_pool::compress_records_as(
+                    &refs,
+                    1_700_000_000,
+                    horizon_world::compression::Compression::Zlib,
+                );
                 fs::create_dir_all(path).unwrap();
                 let file = path.join("r.0.0.mca");
                 let mut region = RegionFile::open_writable(&file, true).unwrap();

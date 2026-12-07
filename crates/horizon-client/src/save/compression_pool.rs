@@ -193,11 +193,19 @@ pub fn compress_records_with_pool(
     timestamp: u32,
     pool: &CompressionPool,
 ) -> Vec<io::Result<Option<ChunkRecord>>> {
+    compress_records_with_compression(records, timestamp, Compression::selected(), pool)
+}
+
+pub(super) fn compress_records_with_compression(
+    records: &[((i32, i32), &Record)],
+    timestamp: u32,
+    compression: Compression,
+    pool: &CompressionPool,
+) -> Vec<io::Result<Option<ChunkRecord>>> {
     let count = records.len();
     if count == 0 {
         return Vec::new();
     }
-    let compression = Compression::selected();
     let compress = move |record: &Record| {
         if let Record::Chunk(_, encoding, _) | Record::Proto(_, encoding) = record {
             encoding
@@ -237,4 +245,12 @@ pub fn compress_records(
     timestamp: u32,
 ) -> Vec<io::Result<Option<ChunkRecord>>> {
     compress_records_with_pool(records, timestamp, pool())
+}
+
+pub(super) fn compress_records_as(
+    records: &[((i32, i32), &Record)],
+    timestamp: u32,
+    compression: Compression,
+) -> Vec<io::Result<Option<ChunkRecord>>> {
+    compress_records_with_compression(records, timestamp, compression, pool())
 }

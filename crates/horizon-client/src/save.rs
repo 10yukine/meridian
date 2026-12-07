@@ -8055,7 +8055,7 @@ mod tests {
             [
                 "savetest:flowing_oil",
                 "savetest:oil",
-                "minecraft:flowing_water",
+                "minecraft:water",
                 "minecraft:lava"
             ]
         );
@@ -9780,7 +9780,7 @@ mod tests {
                 ("xPos", Tag::Int(0)),
                 ("zPos", Tag::Int(0)),
                 ("yPos", Tag::Int(-4)),
-                ("status", string("minecraft:full")),
+                ("Status", string("minecraft:full")),
                 ("sections", Tag::List(vec![section])),
             ]),
         );
@@ -9868,7 +9868,7 @@ mod tests {
                 ("xPos", Tag::Int(0)),
                 ("zPos", Tag::Int(0)),
                 ("yPos", Tag::Int(0)),
-                ("status", string("minecraft:full")),
+                ("Status", string("minecraft:full")),
                 ("sections", Tag::List(Vec::new())),
             ]),
         );
@@ -9955,7 +9955,7 @@ mod tests {
                     Tag::compound([
                         ("xPos", Tag::Int(0)),
                         ("zPos", Tag::Int(0)),
-                        ("status", string("full")),
+                        ("Status", string("full")),
                         ("Biomes", Tag::IntArray(vec![1; 1024])),
                         ("Sections", Tag::List(vec![section])),
                     ]),
@@ -10025,7 +10025,7 @@ mod tests {
                     Tag::compound([
                         ("xPos", Tag::Int(0)),
                         ("zPos", Tag::Int(0)),
-                        ("status", string("full")),
+                        ("Status", string("full")),
                         ("Biomes", Tag::IntArray(vec![1; 1024])),
                         ("Sections", Tag::List(vec![section])),
                         ("Entities", Tag::List(vec![minecart])),
