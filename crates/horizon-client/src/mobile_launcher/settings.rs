@@ -600,8 +600,9 @@ impl MobileLauncher {
         let status_shown = self.file_busy || self.file_status.is_some();
         let content_h = match active_tab {
             SettingsTab::Game => {
-                // Six switches and two value buttons (Performance Mode, Refresh Rate).
-                let content_h = 8.0 * g_row_h
+                // Six switches and up to two value buttons (Performance Mode, and Android-only Refresh Rate).
+                let rows = if self.desktop { 7.0 } else { 8.0 };
+                let content_h = rows * g_row_h
                     + if self.game_options_error.is_some() {
                         22.0
                     } else {
@@ -831,6 +832,9 @@ impl MobileLauncher {
             }
             // The same rows with a value button that cycles the choice, in the list's 28dp style.
             for (idx, title, desc, val_label) in selectors {
+                if self.desktop && idx == 7 {
+                    continue;
+                }
                 if let Some(ry) = rows.next(g_row_h, g_row_h) {
                     let bx = buttons(
                         ui,

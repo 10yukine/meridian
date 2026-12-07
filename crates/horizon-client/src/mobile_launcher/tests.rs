@@ -3874,3 +3874,38 @@ fn shader_empty_labels_name_shader_packs() {
         "No packs matched."
     );
 }
+
+#[test]
+fn desktop_game_settings_hides_android_refresh_rate() {
+    let size = [1024, 576];
+    let mut l = MobileLauncher::new(Box::new(StubBackend {
+        accounts: vec![Account::Offline {
+            name: "Steve".into(),
+        }],
+        active: Some(0),
+        setup: Setup::Ready,
+        ..StubBackend::default()
+    }));
+    click_button(&mut l, size, ButtonId::OpenSettings);
+    click_button(&mut l, size, ButtonId::SelectSettingsTab(SettingsTab::Game));
+    let ids = |l: &MobileLauncher| -> Vec<ButtonId> {
+        with_ui(size, (0.0, 0.0), |ui| {
+            l.layout(&mut Canvas::Hit(ui))
+                .into_iter()
+                .map(|h| h.id)
+                .collect()
+        })
+    };
+    let mobile_ids = ids(&l);
+    assert!(mobile_ids.contains(&ButtonId::ToggleGameOption(6)));
+    assert!(mobile_ids.contains(&ButtonId::ToggleGameOption(7)));
+
+    l.set_desktop(true);
+    assert_hits_fit_without_overlap(&l, size, "desktop settings game");
+    let desktop_ids = ids(&l);
+    assert!(desktop_ids.contains(&ButtonId::ToggleGameOption(6)));
+    assert!(
+        !desktop_ids.contains(&ButtonId::ToggleGameOption(7)),
+        "Android Refresh Rate row must stay hidden on desktop"
+    );
+}
