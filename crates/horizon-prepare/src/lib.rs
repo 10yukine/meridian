@@ -14,9 +14,9 @@ pub mod artifacts;
 mod check;
 pub mod exporters;
 mod files;
-mod inventory;
 #[cfg(in_process_java)]
 mod inproc;
+mod inventory;
 pub mod java;
 pub mod launch_api;
 mod pool;
@@ -907,7 +907,8 @@ fn steps(
     run.stage();
     let block_tags = "data/minecraft/tags/block/";
     let tags = json_resources(&mut open_zip(&run.server)?, block_tags)?;
-    if run.server != run.client && tags != json_resources(&mut open_zip(&run.client)?, block_tags)? {
+    if run.server != run.client && tags != json_resources(&mut open_zip(&run.client)?, block_tags)?
+    {
         return Err("Reference block tags disagree".into());
     }
     write_json(&root.join("block-tags.json"), &tags)?;
@@ -1322,7 +1323,10 @@ fn steps(
             // In process the JVM has one working folder for all runs, so the generator's relative
             // paths (its output, the bundler's `libraries/`) are made absolute here.
             let (output, repo) = if run.jdk.is_in_process() {
-                (arg(&datagen.join("out")), Some(format!("-DbundlerRepoDir={}", arg(&datagen))))
+                (
+                    arg(&datagen.join("out")),
+                    Some(format!("-DbundlerRepoDir={}", arg(&datagen))),
+                )
             } else {
                 ("out".to_string(), None)
             };
@@ -1351,14 +1355,20 @@ fn steps(
             let _turn = run.jdk.is_in_process().then(inproc::turn);
             #[cfg(in_process_java)]
             if run.jdk.is_in_process() {
-                (run.log)(&format!("Memory free before the data generator: {:?} MB", inproc::available_mb()));
+                (run.log)(&format!(
+                    "Memory free before the data generator: {:?} MB",
+                    inproc::available_mb()
+                ));
             }
             run.jdk
                 .java(&args, Some(&datagen), &log)
                 .map_err(|e| format!("{e} in the data generator; see {}", log_path.display()))?;
             #[cfg(in_process_java)]
             if run.jdk.is_in_process() {
-                (run.log)(&format!("Memory free after the data generator: {:?} MB", inproc::available_mb()));
+                (run.log)(&format!(
+                    "Memory free after the data generator: {:?} MB",
+                    inproc::available_mb()
+                ));
             }
             let reports = datagen.join("out").join("reports");
             install_datagen_reports(root, &reports)?;

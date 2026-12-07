@@ -51,7 +51,8 @@ fn in_process_java() {
     }
     println!("cargo:rustc-cfg=in_process_java");
     if os == "linux" {
-        let home = std::env::var("JAVA_HOME").expect("in-process-java on Linux needs JAVA_HOME (a JDK)");
+        let home =
+            std::env::var("JAVA_HOME").expect("in-process-java on Linux needs JAVA_HOME (a JDK)");
         let server = format!("{home}/lib/server");
         println!("cargo:rustc-link-search=native={server}");
         println!("cargo:rustc-link-lib=dylib=jvm");

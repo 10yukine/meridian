@@ -19,7 +19,9 @@ pub struct Jdk {
 
 /// The in-process JVM's options and working folder, to set before its first use.
 #[cfg(in_process_java)]
-pub use crate::inproc::{set_jvm_options as set_in_process_options, set_user_dir as set_in_process_user_dir};
+pub use crate::inproc::{
+    set_jvm_options as set_in_process_options, set_user_dir as set_in_process_user_dir,
+};
 
 const TIMEOUT: Duration = Duration::from_secs(3600);
 

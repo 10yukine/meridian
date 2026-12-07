@@ -78,7 +78,10 @@ fn runs_java_mains_in_this_process() {
     let started = Instant::now();
     let (result, log) = run(&jdk, &dir, &["T", "linger"]);
     assert_eq!(result, Ok(()), "{log}");
-    assert!(started.elapsed().as_millis() >= 700 && log.contains("late"), "{log}");
+    assert!(
+        started.elapsed().as_millis() >= 700 && log.contains("late"),
+        "{log}"
+    );
 
     // System.exit is an error, not the end of this process, and the JVM is spent after it.
     let (result, _) = run(&jdk, &dir, &["T", "exit"]);

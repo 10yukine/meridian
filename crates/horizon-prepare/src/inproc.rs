@@ -252,7 +252,8 @@ fn class_loader<'l>(env: &mut JNIEnv<'l>, paths: &[String]) -> jni::errors::Resu
     for (i, path) in paths.iter().enumerate() {
         env.with_local_frame(8, |env| {
             let path = env.new_string(path)?;
-            let file = env.new_object("java/io/File", "(Ljava/lang/String;)V", &[(&path).into()])?;
+            let file =
+                env.new_object("java/io/File", "(Ljava/lang/String;)V", &[(&path).into()])?;
             let uri = env
                 .call_method(&file, "toURI", "()Ljava/net/URI;", &[])?
                 .l()?;
@@ -280,7 +281,12 @@ fn class_loader<'l>(env: &mut JNIEnv<'l>, paths: &[String]) -> jni::errors::Resu
 /// The current thread's context class loader, which log4j and netty find their plugins through.
 fn set_context_loader(env: &mut JNIEnv, loader: &JObject) -> jni::errors::Result<()> {
     let thread = env
-        .call_static_method("java/lang/Thread", "currentThread", "()Ljava/lang/Thread;", &[])?
+        .call_static_method(
+            "java/lang/Thread",
+            "currentThread",
+            "()Ljava/lang/Thread;",
+            &[],
+        )?
         .l()?;
     env.call_method(
         &thread,
@@ -366,9 +372,8 @@ impl Job {
 /// `Main-Class` of a jar's manifest, which `java -jar` runs.
 fn manifest_main(jar: &Path) -> Result<String, String> {
     let fail = |e: String| format!("{}: {e}", jar.display());
-    let mut zip =
-        zip::ZipArchive::new(fs::File::open(jar).map_err(|e| fail(e.to_string()))?)
-            .map_err(|e| fail(e.to_string()))?;
+    let mut zip = zip::ZipArchive::new(fs::File::open(jar).map_err(|e| fail(e.to_string()))?)
+        .map_err(|e| fail(e.to_string()))?;
     let mut text = String::new();
     zip.by_name("META-INF/MANIFEST.MF")
         .map_err(|e| fail(e.to_string()))?
@@ -419,7 +424,9 @@ fn one_shot(job: Job, log: OwnedFd) -> Result<(), String> {
                 move || main_thread(vm, &group, &loader, &main, &argv)
             })
             .map_err(|e| e.to_string())?;
-        let result = thread.join().unwrap_or_else(|_| Err("the main thread panicked".into()));
+        let result = thread
+            .join()
+            .unwrap_or_else(|_| Err("the main thread panicked".into()));
         let waited = wait_for_group(env, &group);
         // Back to how it was: the next run's loader and properties start clean.
         let _ = env.call_method(&out, "flush", "()V", &[]);
@@ -451,8 +458,12 @@ fn redirect<'l>(
         &[(&file).into(), JValue::Bool(1)],
     )?;
     let stream = "Ljava/io/PrintStream;";
-    let previous_out = env.get_static_field("java/lang/System", "out", stream)?.l()?;
-    let previous_err = env.get_static_field("java/lang/System", "err", stream)?.l()?;
+    let previous_out = env
+        .get_static_field("java/lang/System", "out", stream)?
+        .l()?;
+    let previous_err = env
+        .get_static_field("java/lang/System", "err", stream)?
+        .l()?;
     set_streams(env, &out, &out)?;
     Ok((out, previous_out, previous_err))
 }
@@ -509,7 +520,11 @@ fn set_property(env: &mut JNIEnv, name: &str, value: Option<&str>) -> jni::error
 
 fn new_group<'l>(env: &mut JNIEnv<'l>) -> jni::errors::Result<JObject<'l>> {
     let name = env.new_string("horizon-prepare-java")?;
-    env.new_object("java/lang/ThreadGroup", "(Ljava/lang/String;)V", &[(&name).into()])
+    env.new_object(
+        "java/lang/ThreadGroup",
+        "(Ljava/lang/String;)V",
+        &[(&name).into()],
+    )
 }
 
 /// The names of the group's live non-daemon threads.
@@ -517,7 +532,12 @@ fn live_threads(env: &mut JNIEnv, group: &JObject) -> jni::errors::Result<Vec<St
     env.with_local_frame(1024, |env| {
         let list = env.new_object_array(256, "java/lang/Thread", JObject::null())?;
         let count = env
-            .call_method(group, "enumerate", "([Ljava/lang/Thread;Z)I", &[(&list).into(), JValue::Bool(1)])?
+            .call_method(
+                group,
+                "enumerate",
+                "([Ljava/lang/Thread;Z)I",
+                &[(&list).into(), JValue::Bool(1)],
+            )?
             .i()?;
         let mut names = Vec::new();
         for i in 0..count.min(256) {
@@ -751,7 +771,10 @@ mod tests {
         assert_eq!(
             job,
             Job {
-                props: vec![("bundlerMainClass".into(), "a.B".into()), ("flag".into(), "".into())],
+                props: vec![
+                    ("bundlerMainClass".into(), "a.B".into()),
+                    ("flag".into(), "".into())
+                ],
                 classpath: vec!["x.jar".into(), "y/".into()],
                 main: "dev.Main".into(),
                 args: args("--reports --output out"),
