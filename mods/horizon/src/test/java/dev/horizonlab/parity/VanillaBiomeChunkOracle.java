@@ -18,9 +18,11 @@ public final class VanillaBiomeChunkOracle {
     public static void main(String[] args) throws Exception {
         net.minecraft.SharedConstants.tryDetectVersion();net.minecraft.server.Bootstrap.bootStrap();
         var ids=new IdMapper<Holder<Biome>>();
+        var owner=new HolderOwner<Biome>(){};
         for(int i=0;i<512;i++) {
             String key=switch(i){case 0->"minecraft:lush_caves";case 1->"minecraft:dripstone_caves";case 2->"minecraft:deep_dark";case 3->"horizon:lush_caves";default->"horizon:biome_"+i;};
-            ids.add(i==511?Holder.direct(null):Holder.Reference.createStandAlone(new HolderOwner<Biome>(){},ResourceKey.create(Registries.BIOME,Identifier.parse(key))));
+            boolean retrogen=i<3;
+            ids.add(i==511?Holder.direct(null):new Holder.Reference<Biome>(Holder.Reference.Type.STAND_ALONE,owner,ResourceKey.create(Registries.BIOME,Identifier.parse(key)),null){@Override public boolean is(net.minecraft.tags.TagKey<Biome> tag){return retrogen&&tag.equals(net.minecraft.tags.BiomeTags.GENERATED_IN_BELOW_ZERO_RETROGEN);}});
         }
         var upgrade=RetroGen.CODEC.parse(JsonOps.INSTANCE,JsonParser.parseString("{\"target_status\":\"minecraft:features\",\"statuses_to_rerun\":[\"minecraft:biomes\"],\"has_below_zero_retrogen\":true}")).getOrThrow();
         Path dir=Path.of(args[1]);
@@ -46,7 +48,7 @@ public final class VanillaBiomeChunkOracle {
                     }catch(IllegalStateException error){ok=false;}
                     out.println("fill "+(ok?"ok":"error")+" "+calls[0]);
                     for(int section=0;section<height/16;section++) {
-                        out.println("section "+section);var noise=chunk.getNoiseBiomeChunk();var data=noise!=null?noise.getSection(section):null;
+                        out.println("section "+section);var noise=chunk.getNoiseBiomeChunk();var data=noise!=null?noise.getSection((min>>4)+section):null;
                         for(int y=0;y<4;y++)for(int z=0;z<4;z++){out.print("biomes");for(int x=0;x<4;x++)out.print(" "+ids.getId(data!=null?data.get(x,y,z):ids.byId(0)));out.println();}
                     }
                     for(var q:f.getAsJsonArray("queries")){var a=q.getAsJsonArray();var noise=chunk.getNoiseBiomeChunk();out.println("query "+ids.getId(noise!=null?noise.getNoiseBiome(a.get(0).getAsInt(),a.get(1).getAsInt(),a.get(2).getAsInt()):ids.byId(0)));}

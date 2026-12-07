@@ -57,9 +57,11 @@ impl<T: Clone> BiomeChunk<T> {
     /// The caller is responsible for selecting the chunk containing X/Z.
     pub fn noise_biome(&self, quart: [i32; 3]) -> &T {
         let bottom = self.min_y >> 2;
-        let y = quart[1].clamp(bottom, bottom + (self.height >> 2) - 1);
-        let section = ((y - bottom) >> 2) as usize;
-        &self.sections[section][index(quart[0], y, quart[2])]
+        let clamped = quart[1]
+            .wrapping_sub(bottom)
+            .clamp(0, (self.height >> 2) - 1);
+        let section = (clamped >> 2) as usize;
+        &self.sections[section][index(quart[0], clamped, quart[2])]
     }
     /// The quart Ys `noise_biome` clamps to: the lowest and the highest.
     pub fn quart_range(&self) -> (i32, i32) {
@@ -103,8 +105,8 @@ impl<T: Clone> BiomeChunk<T> {
         if min_y < self.min_y || max_y >= self.min_y + self.height || min_y > max_y {
             return Err(BiomeFillError::InvalidBounds);
         }
-        let x = self.position.x.wrapping_shl(4) >> 2;
-        let z = self.position.z.wrapping_shl(4) >> 2;
+        let x = self.position.x.wrapping_shl(2);
+        let z = self.position.z.wrapping_shl(2);
         for section_y in (min_y >> 4)..=(max_y >> 4) {
             let section = (section_y - (self.min_y >> 4)) as usize;
             let mut values = self.sections[section].clone();
@@ -210,5 +212,33 @@ impl<T: Clone> BiomeRegion<T> {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn noise_biome_wraps_subtraction_like_vanilla_noise_biome_chunk() {
+        let mut neg_chunk = BiomeChunk::new(ChunkPos::new(0, 0), -64, 384, -1).unwrap();
+        let bottom_fill: i32 = 17;
+        neg_chunk.sections[0][index(0, 0, 0)] = bottom_fill;
+        neg_chunk.sections[23][index(0, 3, 0)] = 99;
+        assert_eq!(
+            *neg_chunk.noise_biome([0, i32::MAX, 0]),
+            bottom_fill,
+            "quart_y=i32::MAX with bottom=-16 wraps negative and clamps to 0"
+        );
+
+        let mut high_chunk = BiomeChunk::new(ChunkPos::new(0, 0), 2000, 32, -1).unwrap();
+        let top_fill: i32 = 42;
+        high_chunk.sections[0][index(0, 0, 0)] = 7;
+        high_chunk.sections[1][index(0, 3, 0)] = top_fill;
+        assert_eq!(
+            *high_chunk.noise_biome([0, i32::MIN, 0]),
+            top_fill,
+            "quart_y=i32::MIN with bottom=500 wraps positive and clamps to y_size - 1"
+        );
     }
 }
