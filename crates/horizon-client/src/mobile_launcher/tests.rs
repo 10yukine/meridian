@@ -4077,3 +4077,100 @@ fn desktop_drag_rotates_skin_and_scrolls_cape_strip_and_profile_tabs() {
     l.scroll(-80.0, 0.0);
     assert!(l.tab_scroll.get() > 0.0);
 }
+
+#[test]
+fn desktop_pagination_shows_prev_next_arrows_and_wheel_pages_accounts() {
+    let info = |i: usize| ModInfo {
+        id: format!("mod-{i}"),
+        name: format!("Mod {i}"),
+        description: String::new(),
+        version: "1.0.0".into(),
+        size: 1_000,
+    };
+    let mut profiles = StubBackend::default().profiles;
+    profiles.push(Profile {
+        id: "pack".into(),
+        name: "Pack".into(),
+        description: String::new(),
+        mods: 25,
+        size: 1_000_000,
+        worlds: 0,
+        state: ProfileState::Installed,
+    });
+    let accounts: Vec<Account> = (0..20)
+        .map(|i| Account::Offline {
+            name: format!("Player{i}"),
+        })
+        .collect();
+    let mut l = MobileLauncher::new(Box::new(StubBackend {
+        accounts,
+        active: Some(0),
+        setup: Setup::Ready,
+        profiles,
+        selected_profile: "pack".into(),
+        mods: (100..125)
+            .map(|i| ProfileMod {
+                info: info(i),
+                enabled: true,
+                local: false,
+                builtin: false,
+            })
+            .collect(),
+        search: ModSearch::Done((0..25).map(info).collect()),
+        ..StubBackend::default()
+    }));
+    l.set_desktop(true);
+    let size = [1280, 720];
+
+    click_button(&mut l, size, ButtonId::OpenAccountSwitcher);
+    let account_ids = |l: &MobileLauncher| -> Vec<usize> {
+        shown(l, size)
+            .into_iter()
+            .filter_map(|id| match id {
+                ButtonId::RemoveAccount(i) => Some(i),
+                _ => None,
+            })
+            .collect()
+    };
+    let first_page = account_ids(&l);
+    assert!(!first_page.is_empty());
+    let ids = shown(&l, size);
+    assert!(ids.contains(&ButtonId::AccountsNext));
+    assert!(!ids.contains(&ButtonId::AccountsPrev));
+    assert_hits_fit_without_overlap(&l, size, "desktop accounts page 0");
+
+    let list_top = l.account_list_top.get().unwrap();
+    l.wheel((640.0, 20.0), -40.0);
+    assert_eq!(account_ids(&l), first_page);
+    l.wheel((640.0, list_top + 20.0), -40.0);
+    assert_ne!(account_ids(&l), first_page);
+    let ids = shown(&l, size);
+    assert!(ids.contains(&ButtonId::AccountsPrev));
+    assert_hits_fit_without_overlap(&l, size, "desktop accounts page 1");
+    while shown(&l, size).contains(&ButtonId::AccountsNext) {
+        click_button(&mut l, size, ButtonId::AccountsNext);
+    }
+    assert!(shown(&l, size).contains(&ButtonId::AccountsPrev));
+    l.wheel((640.0, list_top + 20.0), -40.0);
+    assert!(!shown(&l, size).contains(&ButtonId::AccountsNext));
+    while shown(&l, size).contains(&ButtonId::AccountsPrev) {
+        l.wheel((640.0, list_top + 20.0), 40.0);
+    }
+    assert_eq!(account_ids(&l), first_page);
+
+    click_button(&mut l, size, ButtonId::OpenMods);
+    let ids = shown(&l, size);
+    assert!(ids.contains(&ButtonId::ProfileModsNext) && ids.contains(&ButtonId::RegistryModsNext));
+    assert!(!ids.contains(&ButtonId::ProfileModsPrev) && !ids.contains(&ButtonId::RegistryModsPrev));
+    assert_hits_fit_without_overlap(&l, size, "desktop mods page 0");
+
+    click_button(&mut l, size, ButtonId::ProfileModsNext);
+    click_button(&mut l, size, ButtonId::RegistryModsNext);
+    let ids = shown(&l, size);
+    assert!(ids.contains(&ButtonId::ProfileModsPrev) && ids.contains(&ButtonId::RegistryModsPrev));
+    assert_hits_fit_without_overlap(&l, size, "desktop mods page 1");
+    click_button(&mut l, size, ButtonId::ProfileModsPrev);
+    click_button(&mut l, size, ButtonId::RegistryModsPrev);
+    let ids = shown(&l, size);
+    assert!(!ids.contains(&ButtonId::ProfileModsPrev) && !ids.contains(&ButtonId::RegistryModsPrev));
+}

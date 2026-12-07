@@ -1082,11 +1082,13 @@ impl MobileLauncher {
         super::mods::draw_page_dots(
             ui,
             hits,
+            self.desktop.then_some(ButtonId::AccountsPrev),
             ButtonId::AccountsNext,
             inner_x,
             rows_limit,
             bottom,
             inner_w,
+            page,
             shown,
             total_pages,
         );

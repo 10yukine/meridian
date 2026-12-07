@@ -1,9 +1,9 @@
 //! Profile tabs, installed content and catalogue browsers.
 
 use super::widgets::{
-    Canvas, HitRect, Tone, draw_button, draw_icon_box, draw_icon_check, draw_icon_trash_button,
-    draw_input_box, draw_m3_switch, draw_plate, draw_segmented, draw_tab_with_tools, format_size,
-    palette, truncate_to_fit, wrap_lines,
+    Canvas, HitRect, Tone, draw_button, draw_icon_box, draw_icon_check, draw_icon_chevron_x,
+    draw_icon_trash_button, draw_input_box, draw_m3_switch, draw_plate, draw_segmented,
+    draw_tab_with_tools, format_size, palette, truncate_to_fit, wrap_lines,
 };
 use super::{ButtonId, MobileLauncher, ProfileContent, Route};
 use crate::launcher_backend::{
@@ -689,11 +689,13 @@ impl MobileLauncher {
         draw_page_dots(
             ui,
             hits,
+            self.desktop.then_some(ButtonId::ProfileModsPrev),
             ButtonId::ProfileModsNext,
             px,
             rows_limit,
             y + h,
             pw,
+            page,
             shown,
             total_pages,
         );
@@ -803,11 +805,13 @@ impl MobileLauncher {
         draw_page_dots(
             ui,
             hits,
+            self.desktop.then_some(ButtonId::ProfileModsPrev),
             ButtonId::ProfileModsNext,
             x,
             local_end,
             bottom,
             w,
+            local_page,
             self.dots_at(0, local_page),
             local_pages,
         );
@@ -882,11 +886,13 @@ impl MobileLauncher {
         draw_page_dots(
             ui,
             hits,
+            self.desktop.then_some(ButtonId::RegistryModsPrev),
             ButtonId::RegistryModsNext,
             right_x,
             catalog_end,
             bottom,
             w,
+            page,
             self.dots_at(1, page),
             catalog_pages,
         );
@@ -1135,11 +1141,13 @@ impl MobileLauncher {
                 draw_page_dots(
                     ui,
                     hits,
+                    self.desktop.then_some(ButtonId::RegistryModsPrev),
                     ButtonId::RegistryModsNext,
                     px,
                     rows_limit,
                     y + h,
                     pw,
+                    page,
                     shown,
                     total_pages,
                 );
@@ -1207,17 +1215,20 @@ pub(super) fn dot_row(shown: f32, pages: usize) -> Vec<(usize, f32, f32, f32)> {
 }
 
 /// Under a list of more than one page, between the rows' `end` and the pane's `bottom`: up to
-/// five dots, the page shown lit ([`dot_row`], at `shown`). A swipe on the list turns its page;
-/// a tap here shows the next, for a controller or mouse.
+/// five dots, the page shown lit ([`dot_row`], at `shown`). On a phone a swipe turns pages and
+/// tapping the dots advances; on a PC (`desktop_prev` is `Some`), Prev/Next chevrons sit beside the
+/// dots and dim when at either end.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_page_dots(
     ui: &mut Canvas<'_, '_>,
     hits: &mut Vec<HitRect>,
+    desktop_prev: Option<ButtonId>,
     id: ButtonId,
     x: f32,
     end: f32,
     bottom: f32,
     w: f32,
+    page: usize,
     shown: f32,
     pages: usize,
 ) {
@@ -1225,18 +1236,63 @@ pub(super) fn draw_page_dots(
         return;
     }
     let y = bottom - DOTS_H;
-    hits.push(HitRect {
-        id,
-        x,
-        y,
-        w,
-        h: DOTS_H,
-    });
-    let Some(p) = ui.paint() else { return };
     let (dot, step) = (6.0, 14.0);
     let span = pages.min(MAX_DOTS) as f32;
     let left = x + (w - (span - 1.0) * step) * 0.5;
     let mid = y + DOTS_H * 0.5;
+
+    let arrow_w = 24.0;
+    let arrow_gap = 10.0;
+    let dots_left = left - dot * 0.5;
+    let dots_right = left + (span - 1.0) * step + dot * 0.5;
+    let prev_hit = desktop_prev.map(|prev_id| HitRect {
+        id: prev_id,
+        x: (dots_left - arrow_gap - arrow_w).max(x),
+        y,
+        w: arrow_w,
+        h: DOTS_H,
+    });
+    let next_hit = HitRect {
+        id,
+        x: (dots_right + arrow_gap).min(x + w - arrow_w),
+        y,
+        w: arrow_w,
+        h: DOTS_H,
+    };
+    let can_prev = page > 0;
+    let can_next = page + 1 < pages;
+
+    if let Some(prev_hit) = prev_hit {
+        if can_prev {
+            hits.push(prev_hit);
+        }
+        if can_next {
+            hits.push(next_hit);
+        }
+    } else {
+        hits.push(HitRect {
+            id,
+            x,
+            y,
+            w,
+            h: DOTS_H,
+        });
+    }
+
+    let Some(p) = ui.paint() else { return };
+    if let Some(prev_hit) = prev_hit {
+        for (hit, enabled, is_left) in [(prev_hit, can_prev, true), (next_hit, can_next, false)] {
+            if enabled && hit.contains(p.cursor) {
+                p.rounded(hit.x, hit.y, hit.w, hit.h, 5.0, palette::surface_hover());
+            }
+            let col = if enabled {
+                palette::text()
+            } else {
+                color::with_alpha(palette::muted(), 0.28)
+            };
+            draw_icon_chevron_x(p, hit.x + hit.w * 0.5, mid, 9.0, col, is_left);
+        }
+    }
     for (_, at, size, lit) in dot_row(shown, pages) {
         let (d, cx) = (dot * size, left + at * step);
         let dim = color::with_alpha(palette::muted(), 0.45);
