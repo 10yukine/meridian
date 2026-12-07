@@ -15,6 +15,8 @@ use crate::sky::{Blend, Fade, SkyLayer, Weather, time as parse_clock_time};
 
 const DAY: i64 = 24_000;
 const FSB_DIR: &str = "assets/fabricskyboxes/sky/";
+/// FabricSkyBoxes definitions are small JSON files.
+const MAX_JSON_BYTES: u64 = 1024 * 1024;
 
 /// Texture layout of a FabricSkyBoxes layer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -207,7 +209,10 @@ pub fn scan(root: &ResourceSource) -> BTreeMap<i32, Vec<FabricSkyLayer>> {
         if !file.ends_with(".json") {
             continue;
         }
-        let Ok(text) = root.read_to_string(&file) else {
+        let Ok(bytes) = root.read_limited(&file, MAX_JSON_BYTES) else {
+            continue;
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
             continue;
         };
         let Some((parsed, worlds)) = FabricSkyLayer::parse_with_worlds(&file, &text) else {
@@ -666,5 +671,23 @@ mod tests {
         assert_eq!(scanned[&1].len(), 2);
         assert_eq!(scanned[&1][0].file, "assets/fabricskyboxes/sky/empty.json");
         assert_eq!(scanned[&1][1].file, "assets/fabricskyboxes/sky/mixed.json");
+    }
+
+    #[test]
+    fn scan_skips_json_files_over_size_limit() {
+        let padding = " ".repeat(MAX_JSON_BYTES as usize);
+        let big = format!(
+            r#"{padding}{{"schemaVersion":2,"type":"single-sprite-square-textured","textures":"fabricskyboxes:sky/a.png"}}"#
+        );
+        let mut files = BTreeMap::new();
+        files.insert(
+            "assets/fabricskyboxes/sky/big.json".to_owned(),
+            Resource::bytes(big.into_bytes()),
+        );
+        files.insert(
+            "assets/fabricskyboxes/sky/a.png".to_owned(),
+            Resource::bytes(b"png".to_vec()),
+        );
+        assert!(scan(&ResourceSource::indexed(files)).is_empty());
     }
 }

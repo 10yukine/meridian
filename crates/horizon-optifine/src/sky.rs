@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use crate::matchers::{IdList, RangeList};
 use crate::paths::{properties_files, resolve};
 use crate::properties::Properties;
+use crate::random_textures::MAX_PROPERTIES;
 
 /// Ticks in a day.
 const DAY: i64 = 24_000;
@@ -400,8 +401,9 @@ impl WorldSky {
     /// The layers and bodies of the folder at resource path `dir`.
     fn scan(root: &ResourceSource, dir: &str) -> Self {
         let read = |file: &str| {
-            root.read_to_string(file)
+            root.read_limited(file, MAX_PROPERTIES)
                 .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
                 .map(|t| Properties::parse(&t))
         };
         let feature = dir.split_once("/sky/").map_or("", |(_, w)| w);
@@ -667,5 +669,21 @@ mod tests {
         assert_eq!(moon.blend, Blend::Alpha);
         assert_eq!(skies.worlds[&1].layers.len(), 1);
         assert_eq!(skies.worlds.len(), 2);
+    }
+
+    #[test]
+    fn scan_skips_properties_over_size_limit() {
+        let big = format!("blend=alpha\n#{}", "x".repeat(MAX_PROPERTIES as usize));
+        let mut files = BTreeMap::new();
+        files.insert(
+            "assets/minecraft/optifine/sky/world0/sky1.properties".to_owned(),
+            horizon_assets::resource_source::Resource::bytes(big.into_bytes()),
+        );
+        files.insert(
+            "assets/minecraft/optifine/sky/world0/sky1.png".to_owned(),
+            horizon_assets::resource_source::Resource::bytes(b"png".to_vec()),
+        );
+        let source = ResourceSource::indexed(files);
+        assert!(Skies::scan(&source).is_empty());
     }
 }
