@@ -78,6 +78,7 @@ pub(super) enum RailIcon {
     Settings,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct HitRect {
     pub id: ButtonId,
     pub x: f32,
