@@ -236,13 +236,14 @@ pub fn run(root: &std::path::Path) -> Result<bool> {
     host.error.map_or(Ok(host.play), Err)
 }
 
-/// A PC lays the launcher out at 1024x576 dp and scales it to the window (1280x720 is 1.25, 1920x1080
-/// is 1.875), never below 1.25 of the display's own scale: the same page at any 16:9 size.
+/// A PC lays the launcher out at 1024x576 dp and scales it to the window (1024x576 is 1.0,
+/// 1280x720 is 1.25, 1920x1080 is 1.875): the same page at any 16:9 size.
 #[cfg(windows)]
-fn desktop_density(size: winit::dpi::PhysicalSize<u32>, scale: f64) {
-    let density = (size.width as f32 / 1024.0)
-        .min(size.height as f32 / 576.0)
-        .max(1.25 * scale as f32);
+fn desktop_density(size: winit::dpi::PhysicalSize<u32>) {
+    if size.width == 0 || size.height == 0 {
+        return;
+    }
+    let density = horizon_client::mobile_launcher::desktop_density(size.width, size.height);
     horizon_client::ui_theme::set_min_density(density);
     horizon_client::ui_theme::set_max_density(density);
 }
@@ -1264,7 +1265,7 @@ impl ApplicationHandler for Host {
                 #[cfg(not(windows))]
                 horizon_client::ui_theme::set_min_density(window.scale_factor() as f32);
                 #[cfg(windows)]
-                desktop_density(window.inner_size(), window.scale_factor());
+                desktop_density(window.inner_size());
                 window.request_redraw();
                 self.window = Some(window);
                 self.renderer = Some(renderer);
@@ -1297,14 +1298,14 @@ impl ApplicationHandler for Host {
                 }
                 #[cfg(windows)]
                 {
-                    desktop_density(size, window.scale_factor());
+                    desktop_density(size);
                     self.sync_cursor();
                 }
                 window.request_redraw();
             }
             #[cfg(windows)]
-            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                desktop_density(window.inner_size(), scale_factor);
+            WindowEvent::ScaleFactorChanged { .. } => {
+                desktop_density(window.inner_size());
                 self.sync_cursor();
                 window.request_redraw();
             }

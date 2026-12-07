@@ -20,6 +20,13 @@ const SIDE_W: f32 = 196.0;
 const TOP: f32 = 60.0;
 const PAGE_MAX: f32 = 1040.0;
 const PAGE_PAD: f32 = 24.0;
+/// Scale from the 1024x576 dp design grid to a window of `width` x `height` physical pixels,
+/// clamped to at least 1.0 (down to 1024x576 uses 1.0; larger windows scale up cleanly).
+pub fn density(width: u32, height: u32) -> f32 {
+    (width as f32 / 1024.0)
+        .min(height as f32 / 576.0)
+        .max(1.0)
+}
 /// Home's card: its height, and Play's and the picker's.
 const CARD_H: f32 = 132.0;
 const PLAY_W: f32 = 176.0;

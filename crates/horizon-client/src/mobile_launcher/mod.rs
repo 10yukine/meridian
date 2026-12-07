@@ -23,6 +23,8 @@ mod tests;
 mod updates;
 mod widgets;
 
+pub use desktop::density as desktop_density;
+
 use crate::launcher_backend::update::{Checker as UpdateChecker, State as UpdateState};
 use crate::launcher_backend::{
     Account, AppearanceSync, Backend, CapeState, ELY_SKINS, GameOptions, ImportKind, Language,

@@ -3995,3 +3995,11 @@ fn profiles_tab_bar_keeps_active_tools_visible_on_shrink_and_avoids_squished_sel
         "Mods/Packs/Shaders selector should wrap to full width rather than squishing Shaders"
     );
 }
+
+#[test]
+fn desktop_density_fits_1024x576_page() {
+    assert_eq!(super::desktop_density(1024, 576), 1.0);
+    assert_eq!(super::desktop_density(1280, 720), 1.25);
+    assert!((super::desktop_density(1920, 1009) - (1009.0 / 576.0)).abs() < 1e-6);
+    assert_eq!(super::desktop_density(1920, 1080), 1.875);
+}
