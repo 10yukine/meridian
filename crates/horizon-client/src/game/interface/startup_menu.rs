@@ -1150,6 +1150,19 @@ impl Loading {
 
         let size = self.menu_size();
         let scale = f64::from(HudBatch::new(size, self.settings.gui_scale_inputs()).scale);
+        // Meridian iOS scratch (test5): this touch in touch-debug.log, the menus' side of it.
+        #[cfg(target_os = "ios")]
+        let _debug_line = touch_debug::Line::new(
+            "menu",
+            self.window.as_ref(),
+            &touch,
+            size,
+            [
+                touch.location.x as f32 / size[0].max(1) as f32,
+                touch.location.y as f32 / size[1].max(1) as f32,
+            ],
+            || format!("gui_scale={scale}"),
+        );
         let device_id = touch.device_id;
         let started = touch.phase == TouchPhase::Started;
         let ended = matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled);

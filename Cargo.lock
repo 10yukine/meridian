@@ -1896,6 +1896,7 @@ dependencies = [
  "horizon-threads",
  "horizon-world",
  "log",
+ "meridian-ios-probe",
  "naga",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -3658,6 +3659,18 @@ dependencies = [
  "libc",
  "winit",
  "zip",
+]
+
+[[package]]
+name = "meridian-ios-probe"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "jni-sys 0.3.1",
+ "libc",
+ "serde_json",
+ "sha1",
+ "ureq",
 ]
 
 [[package]]

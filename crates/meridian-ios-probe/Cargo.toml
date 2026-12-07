@@ -1,0 +1,20 @@
+[package]
+name = "meridian-ios-probe"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Scratch (test4): starts the iOS JRE in the app and runs Mojang's data generator"
+publish = false
+
+# iOS only: on other targets this builds an empty library.
+[target.'cfg(target_os = "ios")'.dependencies]
+chrono = { version = "0.4.42", default-features = false, features = ["clock", "std"] }
+jni-sys = "0.3"
+libc = "0.2"
+serde_json = "1"
+sha1 = "0.10"
+ureq = { version = "2", default-features = false, features = ["tls"] }
+
+[lints]
+workspace = true

@@ -146,8 +146,13 @@ impl Loading {
         // `--offscreen` renders into a texture: its window would only show white.
         let window_step = startup::step("window.create");
         let window = match event_loop.create_window(
-            attributes
-                .with_inner_size(winit::dpi::LogicalSize::new(size[0], size[1]))
+            {
+                    let mut sized = attributes.with_inner_size(winit::dpi::LogicalSize::new(size[0], size[1]));
+                    if cfg!(target_os = "ios") {
+                        sized.inner_size = None;
+                    }
+                    sized
+                }
                 .with_fullscreen(fullscreen.then_some(winit::window::Fullscreen::Borderless(None)))
                 .with_visible(!self.options.as_ref().is_some_and(|o| o.offscreen)),
         ) {
@@ -227,6 +232,16 @@ impl Loading {
         id: WindowId,
         mut event: WindowEvent,
     ) {
+        // Meridian iOS scratch (test5): the sizes, for touch-debug.log.
+        #[cfg(target_os = "ios")]
+        touch_debug::window_event(
+            "loading",
+            self.window.as_ref(),
+            self.renderer
+                .as_ref()
+                .map(|r| [r.config.width, r.config.height]),
+            &event,
+        );
         if self.window.as_ref().is_none_or(|w| w.id() != id) {
             return;
         }

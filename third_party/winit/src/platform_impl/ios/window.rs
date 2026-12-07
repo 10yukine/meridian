@@ -156,9 +156,10 @@ impl Inner {
     pub fn pre_present_notify(&self) {}
 
     pub fn inner_position(&self) -> Result<PhysicalPosition<i32>, NotSupportedError> {
-        let safe_area = self.safe_area_screen_space();
+        // Horizon's patch (Meridian iOS): the game draws edge to edge, so the inner size is the full window, like Resized and touch locations.
+        let screen_frame = self.screen_frame();
         let position =
-            LogicalPosition { x: safe_area.origin.x as f64, y: safe_area.origin.y as f64 };
+            LogicalPosition { x: screen_frame.origin.x as f64, y: screen_frame.origin.y as f64 };
         let scale_factor = self.scale_factor();
         Ok(position.to_physical(scale_factor))
     }
@@ -184,11 +185,12 @@ impl Inner {
     }
 
     pub fn inner_size(&self) -> PhysicalSize<u32> {
+        // Horizon's patch (Meridian iOS): the game draws edge to edge, so the inner size is the full window, like Resized and touch locations.
         let scale_factor = self.scale_factor();
-        let safe_area = self.safe_area_screen_space();
+        let screen_frame = self.screen_frame();
         let size = LogicalSize {
-            width: safe_area.size.width as f64,
-            height: safe_area.size.height as f64,
+            width: screen_frame.size.width as f64,
+            height: screen_frame.size.height as f64,
         };
         size.to_physical(scale_factor)
     }
@@ -521,6 +523,11 @@ impl Window {
         };
 
         let view = WinitView::new(mtm, &window_attributes, frame);
+        // Horizon's patch (Meridian iOS): touch locations and inner_size() use the view's scale, Resized the
+        // screen's; make them one (a Metal-backed view may start at 1.0).
+        if window_attributes.platform_specific.scale_factor.is_none() {
+            view.setContentScaleFactor(screen.scale());
+        }
 
         let gl_or_metal_backed =
             view.isKindOfClass(class!(CAMetalLayer)) || view.isKindOfClass(class!(CAEAGLLayer));
@@ -669,6 +676,7 @@ impl Inner {
         self.window.convertRect_fromCoordinateSpace(rect, &screen_space)
     }
 
+    #[allow(dead_code)] // Horizon's patch (Meridian iOS): inner_size() no longer asks.
     fn safe_area_screen_space(&self) -> CGRect {
         let bounds = self.window.bounds();
         if app_state::os_capabilities().safe_area {

@@ -11346,6 +11346,10 @@ pub(crate) fn run_with(
         }
         return Err(error.into());
     }
+    // Meridian iOS scratch (test5): no launcher downloads Bedrock's control artwork here, so it
+    // comes now, before anything reads horizon-data.bin.
+    #[cfg(target_os = "ios")]
+    ios_art::fetch(&vanilla_root);
     // A window's start takes the last one's graphics device loss into its settings
     // (`gfx::safe_start`); held in memory too, for a hold its settings file didn't keep.
     let device_loss_hold = Game::options_path()

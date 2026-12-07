@@ -244,6 +244,47 @@ impl TouchControls {
         })
     }
 
+    /// Meridian iOS scratch (test5): what a touch at `point` would hit, for `touch-debug.log`.
+    #[cfg(target_os = "ios")]
+    pub fn debug_hit(&self, point: [f32; 2]) -> String {
+        let aspect = self.aspect();
+        let rects: String = Control::ALL
+            .into_iter()
+            .filter(|&c| self.visible(c))
+            .map(|c| {
+                let [x, y, w, h] = self.placement(c).rect(aspect);
+                format!(" {c:?}=[{x:.3},{y:.3},{w:.3},{h:.3}]")
+            })
+            .collect();
+        format!(
+            "aspect={aspect:.4} hud={:?} lift={} auxiliary_only={} control_at={:?} key_at={:?} \
+             hotbar_at={:?} rects:{rects}",
+            self.hud,
+            self.bottom_hud_lift,
+            self.auxiliary_only,
+            self.control_at(point),
+            self.key_at(point),
+            self.hotbar_at(point),
+        )
+    }
+
+    /// Meridian iOS scratch (test5): what finger `id` became after landing, for `touch-debug.log`.
+    #[cfg(target_os = "ios")]
+    pub fn debug_role(&self, id: u64) -> String {
+        format!(
+            "role={:?} landed={:?} fingers={} requests[chat={} settings={} debug={} perspective={}] \
+             key_events={}",
+            self.fingers.get(&id).map(|(role, _)| role),
+            self.landed.get(&id),
+            self.fingers.len(),
+            self.chat_requested,
+            self.settings_requested,
+            self.debug_requested,
+            self.perspective_requested,
+            self.key_events.len(),
+        )
+    }
+
     fn aspect(&self) -> f32 {
         if self.aspect > 0.0 {
             self.aspect

@@ -514,8 +514,13 @@ impl ApplicationHandler for Game<'_> {
         // `--offscreen` renders into a texture: its window would only show white.
         let window_step = startup::step("window.create");
         let window = match event_loop.create_window(
-            attributes
-                .with_inner_size(winit::dpi::LogicalSize::new(size[0], size[1]))
+            {
+                    let mut sized = attributes.with_inner_size(winit::dpi::LogicalSize::new(size[0], size[1]));
+                    if cfg!(target_os = "ios") {
+                        sized.inner_size = None;
+                    }
+                    sized
+                }
                 .with_fullscreen(fullscreen.then_some(winit::window::Fullscreen::Borderless(None)))
                 .with_visible(!self.options.offscreen)
                 .with_active(!agent_started),
@@ -582,6 +587,16 @@ impl ApplicationHandler for Game<'_> {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        // Meridian iOS scratch (test5): the sizes, for touch-debug.log.
+        #[cfg(target_os = "ios")]
+        touch_debug::window_event(
+            "game",
+            self.window.as_ref(),
+            self.renderer
+                .as_ref()
+                .map(|r| [r.config.width, r.config.height]),
+            &event,
+        );
         // Meridian: phones deliver fingers, not a mouse.
         #[cfg(any(target_os = "android", target_os = "ios"))]
         if let WindowEvent::Touch(touch) = event {
@@ -765,6 +780,20 @@ impl Game<'_> {
         // Meridian: a finger that ends anywhere but in play (a screen its press opened took the
         // lift) is the touch controls' to let go of, or its button (the inventory's) stays held.
         let play = self.screen == Screen::Playing && self.player.is_some();
+        // Meridian iOS scratch (test5): this touch's line in touch-debug.log, written when the
+        // handler returns, with what the controls decide added below.
+        #[cfg(target_os = "ios")]
+        let mut debug_line =
+            touch_debug::Line::new("game", self.window.as_ref(), &touch, [w, h], point, || {
+                format!(
+                    "play={play} screen={:?} focused={} captured={} input={:?} editing={}",
+                    self.screen,
+                    self.focused,
+                    self.captured,
+                    horizon_client_render::android_runtime::active_input(),
+                    self.pad.touch.editing(),
+                )
+            });
         if ended && !play {
             self.pad.touch.forget(touch.id);
         }
@@ -814,7 +843,13 @@ impl Game<'_> {
             self.touch_prepare();
             let controls = &mut self.pad.touch;
             controls.viewport(w, h);
+            #[cfg(target_os = "ios")]
+            if started {
+                debug_line.add(|| controls.debug_hit(point));
+            }
             let drag = controls.update(touch.id, point, started, ended);
+            #[cfg(target_os = "ios")]
+            debug_line.add(|| controls.debug_role(touch.id));
             // Degrees, as the touch settings scale them; the game turns in 0.15° units.
             let turn = (drag != [0.0; 2]).then(|| {
                 horizon_client_render::touch::camera_delta(drag, w, h, &controls.settings)

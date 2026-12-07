@@ -10,6 +10,7 @@ members = [
     "crates/horizon-mod-host",
     "crates/horizon-game",
     "crates/meridian-android",
+    "crates/meridian-ios-probe",
     "crates/horizon-official",
     "crates/horizon-heartbeat",
 

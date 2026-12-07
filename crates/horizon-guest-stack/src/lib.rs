@@ -45,7 +45,7 @@ pub fn run_on_guest_stack(test: impl FnOnce() + Send + 'static) {
 /// allocates. It stays on the main thread, where AppKit needs the window and the event loop, and
 /// where a guest's host imports find their caller's state.
 pub fn run_main<R>(body: impl FnOnce() -> R) -> R {
-    #[cfg(all(target_vendor = "apple", target_arch = "x86_64"))]
+    #[cfg(any(all(target_vendor = "apple", target_arch = "x86_64"), all(target_arch = "aarch64", target_os = "ios")))]
     {
         // SAFETY: pthread_main_np only reads the calling thread's identity.
         if inspect_current().is_err() && unsafe { libc::pthread_main_np() } != 0 {
@@ -77,10 +77,7 @@ thread_local! {
 
 /// Runs `body` on this same thread on a new stack of `size` bytes above a guard, then returns its
 /// result here, or resumes its panic here. `body` gets the new stack's usable range.
-#[cfg(all(
-    target_arch = "x86_64",
-    any(target_vendor = "apple", all(test, target_os = "linux"))
-))]
+#[cfg(any(all(target_arch = "x86_64", any(target_vendor = "apple", all(test, target_os = "linux"))), all(target_arch = "aarch64", target_os = "ios")))]
 fn on_new_stack<R>(
     size: usize,
     body: impl FnOnce(std::ops::Range<usize>) -> R,
@@ -92,20 +89,14 @@ fn on_new_stack<R>(
 /// A stack mapping: a guard, the stack, and zeroed room above the stack's top, so a backtrace
 /// taken on it that walks past its first frame by the stack pointer reads zeros, which end the
 /// walk, not unmapped memory. Unmapped when dropped.
-#[cfg(all(
-    target_arch = "x86_64",
-    any(target_vendor = "apple", all(test, target_os = "linux"))
-))]
+#[cfg(any(all(target_arch = "x86_64", any(target_vendor = "apple", all(test, target_os = "linux"))), all(target_arch = "aarch64", target_os = "ios")))]
 struct MappedStack {
     base: *mut libc::c_void,
     length: usize,
     stack: std::ops::Range<usize>,
 }
 
-#[cfg(all(
-    target_arch = "x86_64",
-    any(target_vendor = "apple", all(test, target_os = "linux"))
-))]
+#[cfg(any(all(target_arch = "x86_64", any(target_vendor = "apple", all(test, target_os = "linux"))), all(target_arch = "aarch64", target_os = "ios")))]
 impl MappedStack {
     fn new(size: usize) -> std::io::Result<Self> {
         const GUARD: usize = 64 * 1024;
@@ -138,10 +129,7 @@ impl MappedStack {
     }
 }
 
-#[cfg(all(
-    target_arch = "x86_64",
-    any(target_vendor = "apple", all(test, target_os = "linux"))
-))]
+#[cfg(any(all(target_arch = "x86_64", any(target_vendor = "apple", all(test, target_os = "linux"))), all(target_arch = "aarch64", target_os = "ios")))]
 impl Drop for MappedStack {
     fn drop(&mut self) {
         // SAFETY: the mapping `new` made; nothing runs on it once `on_stack` has returned.
@@ -152,10 +140,7 @@ impl Drop for MappedStack {
 /// Runs `body` on `mapped`. A guest-stack check cached for the outer stack is set aside, so the
 /// body checks afresh, and whatever the body cached is dropped on the way out, so a later switch
 /// to a mapping at the same address checks afresh too.
-#[cfg(all(
-    target_arch = "x86_64",
-    any(target_vendor = "apple", all(test, target_os = "linux"))
-))]
+#[cfg(any(all(target_arch = "x86_64", any(target_vendor = "apple", all(test, target_os = "linux"))), all(target_arch = "aarch64", target_os = "ios")))]
 fn on_stack<R>(mapped: &MappedStack, body: impl FnOnce(std::ops::Range<usize>) -> R) -> R {
     let stack = mapped.stack.clone();
     let mut body = Some(body);
@@ -187,10 +172,7 @@ fn on_stack<R>(mapped: &MappedStack, body: impl FnOnce(std::ops::Range<usize>) -
 /// # Safety
 /// `top` must be the 16-byte aligned end of writable memory deep enough for `run`, and `run`
 /// must not unwind.
-#[cfg(all(
-    target_arch = "x86_64",
-    any(target_vendor = "apple", all(test, target_os = "linux"))
-))]
+#[cfg(all(target_arch = "x86_64", any(target_vendor = "apple", all(test, target_os = "linux"))))]
 unsafe fn call_on_stack(top: usize, run: &mut &mut dyn FnMut()) {
     extern "C" fn enter(run: *mut std::ffi::c_void) {
         // SAFETY: call_on_stack passes its live `run`.
@@ -346,10 +328,7 @@ fn too_small(size: usize, measured_by: &str) -> Result<(), &'static str> {
 }
 
 fn inspect_current() -> Result<(), &'static str> {
-    #[cfg(all(
-        target_arch = "x86_64",
-        any(target_vendor = "apple", all(test, target_os = "linux"))
-    ))]
+    #[cfg(any(all(target_arch = "x86_64", any(target_vendor = "apple", all(test, target_os = "linux"))), all(target_arch = "aarch64", target_os = "ios")))]
     {
         // On a stack on_new_stack allocated, its bounds are known: no platform query describes it.
         let (start, end) = ACTIVE_STACK.get();
@@ -1096,5 +1075,32 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+}
+
+/// The arm64 form of `call_on_stack`.
+///
+/// # Safety
+/// As the x86_64 one: `top` is the 16-byte aligned end of writable memory, `run` must not unwind.
+#[cfg(all(target_arch = "aarch64", target_os = "ios"))]
+unsafe fn call_on_stack(top: usize, run: &mut &mut dyn FnMut()) {
+    extern "C" fn enter(run: *mut std::ffi::c_void) {
+        // SAFETY: call_on_stack passes its live `run`.
+        let run = unsafe { &mut *run.cast::<&mut dyn FnMut()>() };
+        run();
+    }
+    // SAFETY: the caller's contract; x20 is callee-saved, so it keeps the old stack pointer.
+    unsafe {
+        std::arch::asm!(
+            "mov x20, sp",
+            "mov sp, {top}",
+            "bl {enter}",
+            "mov sp, x20",
+            top = in(reg) top,
+            enter = sym enter,
+            in("x0") std::ptr::from_mut(run).cast::<std::ffi::c_void>(),
+            out("x20") _,
+            clobber_abi("C"),
+        );
     }
 }

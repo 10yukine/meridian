@@ -127,6 +127,10 @@ winit = { version = "0.30.13", features = ["android-native-activity"] }
 # DirectX 12 driver (`graphicsApi`, graphics.rs).
 wgpu = { version = "30.0.1", default-features = false, features = ["gles"] }
 
+[target.'cfg(target_os = "ios")'.dependencies]
+# Scratch (test4): the Java probe, started from entry.rs.
+meridian-ios-probe = { path = "../meridian-ios-probe" }
+
 [features]
 # Source retention only: not compiled/tested on the fork; incompatible with typed residency.
 # Do not enable (including via --all-features); integration is tracked in arismoko/horizon#3491.
