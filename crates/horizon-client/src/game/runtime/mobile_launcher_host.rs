@@ -1188,6 +1188,24 @@ impl Host {
             self.click(event_loop);
         }
     }
+
+    /// Keeps a PC's pointer icon in step with what sits under it, including when a click, Esc,
+    /// wheel scroll or resize moves controls under a stationary mouse.
+    #[cfg(windows)]
+    fn sync_cursor(&mut self) {
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        let hand = self.with_ui(|screen, ui| screen.hovering(ui));
+        if hand != self.hand {
+            self.hand = hand;
+            window.set_cursor(if hand {
+                winit::window::CursorIcon::Pointer
+            } else {
+                winit::window::CursorIcon::Default
+            });
+        }
+    }
 }
 
 impl ApplicationHandler for Host {
@@ -1278,12 +1296,16 @@ impl ApplicationHandler for Host {
                     r.resize(size.width, size.height);
                 }
                 #[cfg(windows)]
-                desktop_density(size, window.scale_factor());
+                {
+                    desktop_density(size, window.scale_factor());
+                    self.sync_cursor();
+                }
                 window.request_redraw();
             }
             #[cfg(windows)]
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 desktop_density(window.inner_size(), scale_factor);
+                self.sync_cursor();
                 window.request_redraw();
             }
             #[cfg(windows)]
@@ -1302,6 +1324,7 @@ impl ApplicationHandler for Host {
                     };
                     screen.wheel(ui.cursor, dy);
                 });
+                self.sync_cursor();
             }
             #[cfg(windows)]
             WindowEvent::DroppedFile(path) => {
@@ -1318,23 +1341,17 @@ impl ApplicationHandler for Host {
                 self.pointer = (position.x, position.y);
                 // A PC's pointer is a hand over what takes a click.
                 #[cfg(windows)]
-                {
-                    let hand = self.with_ui(|screen, ui| screen.hovering(ui));
-                    if hand != self.hand {
-                        self.hand = hand;
-                        window.set_cursor(if hand {
-                            winit::window::CursorIcon::Pointer
-                        } else {
-                            winit::window::CursorIcon::Default
-                        });
-                    }
-                }
+                self.sync_cursor();
             }
             WindowEvent::MouseInput {
                 state: ElementState::Released,
                 button: MouseButton::Left,
                 ..
-            } => self.click(event_loop),
+            } => {
+                self.click(event_loop);
+                #[cfg(windows)]
+                self.sync_cursor();
+            }
             // A finger is the pointer while it's down, and taps where it lifts unless it dragged.
             WindowEvent::Touch(Touch {
                 phase,
@@ -1370,6 +1387,7 @@ impl ApplicationHandler for Host {
                 #[cfg(windows)]
                 if event.physical_key == PhysicalKey::Code(KeyCode::Escape) {
                     self.screen.escape();
+                    self.sync_cursor();
                     return;
                 }
                 match event.physical_key {
