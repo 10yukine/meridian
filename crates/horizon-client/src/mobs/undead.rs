@@ -578,12 +578,13 @@ fn in_powder_snow(m: &Mob, w: &super::MobWorld) -> bool {
     false
 }
 /// `Skeleton.freezingTracker` (`ConversionTracker.tick`): 140 ticks in
-/// powder snow start a conversion into a stray that takes 300 more; leaving
-/// the snow stops it. `counter` is the affliction time (-1 outside the snow)
-/// and `counter2` the conversion time plus one while converting, so that
+/// powder snow (while not wearing `#minecraft:freeze_immune_wearables`) start a
+/// conversion into a stray that takes 300 more; leaving the snow or wearing
+/// freeze-immune gear stops it. `counter` is the affliction time (-1 outside the
+/// snow) and `counter2` the conversion time plus one while converting, so that
 /// reaching 0 is vanilla's `conversionTime < 0`.
 fn skeleton_freezing(m: &mut Mob, cx: &mut Cx) {
-    if !in_powder_snow(m, cx.w) {
+    if !in_powder_snow(m, cx.w) || super::ai::wearing_freeze_immune_wearables(m, cx.w) {
         m.extra.counter = -1;
         m.extra.counter2 = 0;
     } else if m.extra.counter2 > 0 {
