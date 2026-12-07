@@ -1509,13 +1509,20 @@ impl Behaviours {
     }
     /// `isFaceSturdy(level, pos, direction, FULL)` from the empty-level cache.
     pub fn is_face_sturdy(&self, state: BlockStateId, direction: Direction) -> bool {
-        self.facts(state).sturdy & (1 << direction as u32) != 0
+        // ponytail: 26.3 resource tables cached honey_block's inset collision
+        // shape; 26.4 `HoneyBlock.getBlockSupportShape` returns `Shapes.block()`.
+        self.is_block(state, self.named.honey_block)
+            || self.facts(state).sturdy & (1 << direction as u32) != 0
     }
     pub fn is_face_sturdy_center(&self, state: BlockStateId, direction: Direction) -> bool {
-        self.facts(state).sturdy & (1 << (6 + direction as u32)) != 0
+        // ponytail: 26.4 `HoneyBlock.getBlockSupportShape` returns `Shapes.block()`.
+        self.is_block(state, self.named.honey_block)
+            || self.facts(state).sturdy & (1 << (6 + direction as u32)) != 0
     }
     pub fn is_face_sturdy_rigid(&self, state: BlockStateId, direction: Direction) -> bool {
-        self.facts(state).sturdy & (1 << (12 + direction as u32)) != 0
+        // ponytail: 26.4 `HoneyBlock.getBlockSupportShape` returns `Shapes.block()`.
+        self.is_block(state, self.named.honey_block)
+            || self.facts(state).sturdy & (1 << (12 + direction as u32)) != 0
     }
     /// Tick type ID of a fluid for [`Ticks::schedule_fluid`].
     pub fn fluid_kind(&self, state: BlockStateId) -> FluidKind {

@@ -492,7 +492,8 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             if b.is_block(bottom_state, b.block(state))
                 && b.table.text(bottom_state, p.half) == "lower"
             {
-                let replacement = if b.is_water_fluid(b.fluid(bottom_state).kind()) {
+                let fluid = b.fluid(bottom_state);
+                let replacement = if fluid.is_source() && b.is_water_fluid(fluid.kind()) {
                     b.default_of(b.named.water)
                 } else {
                     b.air()

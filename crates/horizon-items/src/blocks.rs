@@ -577,7 +577,13 @@ impl BlockFacts {
                 random_offset: entry.offset,
                 outline_offset: entry.outline_offset.unwrap_or(entry.offset),
                 legacy_solid: behaviour_states[index][1].as_u64().unwrap_or(0) & 1 != 0,
-                sturdy_full: (behaviour_states[index][0].as_u64().unwrap_or(0) & 63) as u8,
+                // ponytail: 26.3 resource tables cached honey_block's inset shape;
+                // 26.4 `HoneyBlock.getBlockSupportShape` returns `Shapes.block()`.
+                sturdy_full: if state.name == "minecraft:honey_block" {
+                    63
+                } else {
+                    (behaviour_states[index][0].as_u64().unwrap_or(0) & 63) as u8
+                },
                 classes: classes
                     .get(state.name.as_str())
                     .cloned()

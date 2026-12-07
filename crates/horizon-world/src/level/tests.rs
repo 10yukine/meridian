@@ -1416,6 +1416,53 @@ fn frogspawn_requires_water_source_below() {
     }
 }
 
+/// `FallingBlockEntity.tick` (26.4): only water source blocks waterlog a landed
+/// waterloggable block (`isSourceOfType(Fluids.WATER)`), not flowing water.
+#[test]
+fn falling_waterloggable_block_only_waterlogs_in_water_source() {
+    let mut w = world!();
+    let stone = w.id("stone", &[]);
+    let dripstone = w.id(
+        "pointed_dripstone",
+        &[
+            ("vertical_direction", "up"),
+            ("thickness", "tip"),
+            ("waterlogged", "false"),
+        ],
+    );
+    let source_pos = BlockPos::new(0, 64, 0);
+    w.put(BlockPos::new(0, 63, 0), stone);
+    w.put(source_pos, w.id("water", &[("level", "0")]));
+    assert!(matches!(
+        w.b()
+            .falling_block_landed(&mut w.level, &mut w.ticks, source_pos, dripstone, false),
+        falling::Landing::Placed(_)
+    ));
+    assert_eq!(w.prop(source_pos, "waterlogged"), "true");
+
+    let flowing_pos = BlockPos::new(2, 64, 0);
+    w.put(BlockPos::new(2, 63, 0), stone);
+    w.put(flowing_pos, w.id("water", &[("level", "1")]));
+    assert!(matches!(
+        w.b()
+            .falling_block_landed(&mut w.level, &mut w.ticks, flowing_pos, dripstone, false),
+        falling::Landing::Placed(_)
+    ));
+    assert_eq!(w.prop(flowing_pos, "waterlogged"), "false");
+}
+
+/// `HoneyBlock.getBlockSupportShape` (26.4): full block support on all faces.
+#[test]
+fn honey_block_is_sturdy_on_all_faces() {
+    let w = world!();
+    let honey = w.id("honey_block", &[]);
+    for dir in Direction::ALL {
+        assert!(w.b().is_face_sturdy(honey, dir), "{dir:?} FULL");
+        assert!(w.b().is_face_sturdy_center(honey, dir), "{dir:?} CENTER");
+        assert!(w.b().is_face_sturdy_rigid(honey, dir), "{dir:?} RIGID");
+    }
+}
+
 #[test]
 fn stairs_form_corners() {
     let mut w = world!();

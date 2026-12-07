@@ -114,8 +114,10 @@ impl Behaviours {
             return Landing::Broken;
         }
         let mut placed = state;
+        let fluid = sim.fluid_at(pos);
         if self.table.has(placed, self.props.waterlogged)
-            && self.is_water_fluid(sim.fluid_at(pos).kind())
+            && fluid.is_source()
+            && self.is_water_fluid(fluid.kind())
         {
             placed = self.table.set_bool(placed, self.props.waterlogged, true);
         }
