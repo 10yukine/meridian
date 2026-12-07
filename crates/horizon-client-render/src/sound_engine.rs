@@ -539,6 +539,15 @@ impl SoundInstance {
     pub fn riding_nautilus(nautilus: &RiddenSound, random: LegacyRandom) -> Self {
         Self::riding_entity("minecraft:entity.nautilus.riding", nautilus, true, random)
     }
+    /// `ZombieNautilus.getRidingSound` (26.4): plays `entity.zombie_nautilus.riding`.
+    pub fn riding_zombie_nautilus(nautilus: &RiddenSound, random: LegacyRandom) -> Self {
+        Self::riding_entity(
+            "minecraft:entity.zombie_nautilus.riding",
+            nautilus,
+            true,
+            random,
+        )
+    }
     fn riding_entity(
         id: &str,
         entity: &RiddenSound,
@@ -2145,6 +2154,36 @@ mod tests {
             underwater: true,
         };
         let mut s = SoundInstance::riding_nautilus(&nautilus, crate::random_source::create());
+        let mut ctx = TickContext {
+            ridden: Some(nautilus),
+            ..TickContext::default()
+        };
+        s.tick(&ctx);
+        assert!((s.volume - 1.0).abs() < 1e-6, "{}", s.volume);
+        ctx.ridden = Some(RiddenSound {
+            underwater: false,
+            ..nautilus
+        });
+        s.tick(&ctx);
+        assert_eq!(s.volume, 0.0);
+        assert!(!s.stopped);
+    }
+
+    #[test]
+    fn zombie_nautilus_riding_sound_uses_its_own_event() {
+        let nautilus = RiddenSound {
+            id: 10,
+            speed: 0.2,
+            silent: false,
+            underwater: true,
+        };
+        assert_eq!(
+            SoundInstance::riding_nautilus(&nautilus, crate::random_source::create()).identifier,
+            "minecraft:entity.nautilus.riding"
+        );
+        let mut s =
+            SoundInstance::riding_zombie_nautilus(&nautilus, crate::random_source::create());
+        assert_eq!(s.identifier, "minecraft:entity.zombie_nautilus.riding");
         let mut ctx = TickContext {
             ridden: Some(nautilus),
             ..TickContext::default()
