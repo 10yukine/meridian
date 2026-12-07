@@ -3,6 +3,14 @@ name: ios-zero
 # Builds OpenJDK Mobile's Zero VM (pure C++ interpreter) for iOS arm64 as static
 # libraries, plus the runtime image (lib/modules and friends) it needs at start.
 # Runs on every push to ci/ios-zero (workflow_dispatch needs the default branch).
+#
+# Two jobs, because openjdk/mobile cannot build a runtime image for iOS itself:
+# `jdk-image` for ios needs a buildjdk and shared libs, and its Link/toolchain
+# rules treat ios like Linux (.so, -soname), so it fails at "ld: unknown options:
+# -soname". The iOS target compiles the same Java sources as macOS (no ios/classes
+# dirs; macosx/classes + unix + share), so lib/modules comes from a native macOS
+# build of the same commit. Job `static-libs` = iOS libjvm.a + JDK .a files;
+# job `runtime` = macOS jdk-image; job `package` merges them.
 on:
   push:
     branches: [ci/ios-zero]
@@ -10,7 +18,6 @@ on:
 env:
   MOBILE_REPO: openjdk/mobile
   MOBILE_SHA: c13417aa36f8f44755d0984b58aa735d0b41f233   # master, 2026-11
-  CONF: ios-aarch64-zero-release
   # openjdk/mobile make/conf/github-actions.conf: MACOS_AARCH64_BOOT_JDK (JDK 26 GA; master accepts 26-28)
   BOOT_JDK_URL: https://download.java.net/java/GA/jdk26/c3cc523845074aa0af4f5e1e1ed4151d/35/GPL/openjdk-26_macos-aarch64_bin.tar.gz
   BOOT_JDK_SHA256: 254586bcd1bf6dcd125ad667ac32562cb1e2ab1abf3a61fb117b6fabb571e765
@@ -19,9 +26,11 @@ env:
   SUPPORT_SHA256: 5793dd8700612fe0c5a1cbbfb280464167aea5944b3c01f32b340542976e9440
 
 jobs:
-  build:
+  static-libs:
     runs-on: macos-15
     timeout-minutes: 300
+    env:
+      CONF: ios-aarch64-zero-release
     steps:
       - name: Checkout openjdk/mobile at pinned commit
         uses: actions/checkout@v4
@@ -36,13 +45,11 @@ jobs:
           set -euxo pipefail
           df -h /
           sw_vers; sysctl -n hw.ncpu hw.memsize
-          ls /Applications | grep -i xcode || true
           if [ -d /Applications/Xcode_16.4.app ]; then sudo xcode-select --switch /Applications/Xcode_16.4.app/Contents/Developer; fi
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
           brew install autoconf make
           echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
-
           mkdir -p "$RUNNER_TEMP/dl" "$RUNNER_TEMP/bootjdk" "$RUNNER_TEMP/support"
           curl -fsSL -o "$RUNNER_TEMP/dl/boot.tar.gz" "$BOOT_JDK_URL"
           echo "$BOOT_JDK_SHA256  $RUNNER_TEMP/dl/boot.tar.gz" | shasum -a 256 -c -
@@ -50,7 +57,6 @@ jobs:
           BOOT_HOME=$(dirname "$(dirname "$(find "$RUNNER_TEMP/bootjdk" -path '*/Contents/Home/bin/java' | head -1)")")
           echo "BOOT_HOME=$BOOT_HOME" >> "$GITHUB_ENV"
           "$BOOT_HOME/bin/java" -version
-
           curl -fsSL -o "$RUNNER_TEMP/dl/support.zip" "$SUPPORT_URL"
           echo "$SUPPORT_SHA256  $RUNNER_TEMP/dl/support.zip" | shasum -a 256 -c -
           unzip -q "$RUNNER_TEMP/dl/support.zip" -d "$RUNNER_TEMP/support"
@@ -83,52 +89,137 @@ jobs:
           date
           df -h /
 
-      - name: make jdk-image (runtime image)
-        id: jdkimage
-        continue-on-error: true
-        working-directory: mobile
-        run: |
-          set -o pipefail
-          date
-          make CONF=$CONF LOG=info jdk-image 2>&1 | tee "$RUNNER_TEMP/make-jdk-image.log" | tail -n 400
-          date
-          df -h /
-
-      - name: Assemble artifact
+      - name: Assemble
         if: always()
         working-directory: mobile
         run: |
           set -x
           B=build/$CONF
           O="$RUNNER_TEMP/out"
-          rm -rf "$O"; mkdir -p "$O/static-libs" "$O/runtime" "$O/logs" "$O/lib-flags"
+          rm -rf "$O"; mkdir -p "$O/static-libs" "$O/lib-flags" "$O/logs"
           if [ -d $B/images/static-libs/lib ]; then
             (cd $B/images/static-libs/lib && find . -name '*.a' | tar -cf - -T -) | tar -xf - -C "$O/static-libs"
           fi
           # external libraries each static lib needs at link time (frameworks, -l flags)
           (cd $B/support/native && find . -name '*.a.lib-flags.txt' | while read f; do cp "$f" "$O/lib-flags/$(echo "$f" | tr '/' '_' | sed 's/^\._//')"; done) || true
+          cp $B/build.log $B/configure-support/config.log $B/spec.gmk "$O/logs/" || true
+          cp "$RUNNER_TEMP"/make-*.log "$O/logs/" || true
+          cp -R $B/make-support/failure-logs "$O/logs/" || true
+          { echo "xcode: $(xcodebuild -version | tr '\n' ' ')"; echo "sdk: $SYSROOT";
+            echo "boot jdk: $("$BOOT_HOME/bin/java" -version 2>&1 | head -1)"; } > "$O/build-info.txt"
+          find "$O" -type f | head -100
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: part-static-libs
+          path: ${{ runner.temp }}/out
+
+  runtime:
+    # Native macOS aarch64 build of the same commit, only to get lib/modules + conf/ + lib/*.properties.
+    runs-on: macos-15
+    timeout-minutes: 300
+    env:
+      CONF: macos-aarch64-runtime
+    steps:
+      - name: Checkout openjdk/mobile at pinned commit
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.MOBILE_REPO }}
+          ref: ${{ env.MOBILE_SHA }}
+          fetch-depth: 1
+          path: mobile
+
+      - name: Toolchain and boot JDK
+        run: |
+          set -euxo pipefail
+          df -h /
+          if [ -d /Applications/Xcode_16.4.app ]; then sudo xcode-select --switch /Applications/Xcode_16.4.app/Contents/Developer; fi
+          brew install autoconf make
+          echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+          mkdir -p "$RUNNER_TEMP/dl" "$RUNNER_TEMP/bootjdk"
+          curl -fsSL -o "$RUNNER_TEMP/dl/boot.tar.gz" "$BOOT_JDK_URL"
+          echo "$BOOT_JDK_SHA256  $RUNNER_TEMP/dl/boot.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/dl/boot.tar.gz" -C "$RUNNER_TEMP/bootjdk"
+          BOOT_HOME=$(dirname "$(dirname "$(find "$RUNNER_TEMP/bootjdk" -path '*/Contents/Home/bin/java' | head -1)")")
+          echo "BOOT_HOME=$BOOT_HOME" >> "$GITHUB_ENV"
+
+      - name: Configure
+        working-directory: mobile
+        run: |
+          bash configure --disable-warnings-as-errors --with-conf-name=$CONF \
+            --with-boot-jdk="$BOOT_HOME" --with-native-debug-symbols=none \
+            --with-jobs=$(sysctl -n hw.ncpu) \
+            || { tail -n 200 config.log; exit 1; }
+
+      - name: make jdk-image
+        working-directory: mobile
+        run: |
+          set -o pipefail
+          date
+          make CONF=$CONF LOG=info jdk-image 2>&1 | tee "$RUNNER_TEMP/make-runtime.log" | tail -n 300
+          date
+          df -h /
+
+      - name: Assemble
+        if: always()
+        working-directory: mobile
+        run: |
+          set -x
+          B=build/$CONF
+          O="$RUNNER_TEMP/out"
+          rm -rf "$O"; mkdir -p "$O/runtime" "$O/logs"
           if [ -d $B/images/jdk ]; then
-            tar -C $B/images/jdk -cf -               --exclude='./bin' --exclude='./include' --exclude='./legal' --exclude='./jmods' --exclude='./man' --exclude='./demo'               --exclude='*.dylib' --exclude='*.dSYM' --exclude='*.diz' . | tar -xf - -C "$O/runtime"
+            tar -C $B/images/jdk -cf - --exclude='./bin' --exclude='./include' --exclude='./legal' --exclude='./jmods' --exclude='./man' --exclude='./demo' --exclude='*.dylib' --exclude='*.dSYM' --exclude='*.diz' --exclude='*.jsa' --exclude='./lib/jspawnhelper' --exclude='./lib/src.zip' --exclude='./lib/ct.sym' . | tar -xf - -C "$O/runtime"
+            # slim image for the app: modules Minecraft + launcher code use (extra, best effort)
+            $B/images/jdk/bin/jlink --module-path $B/images/jdk/jmods \
+              --add-modules java.base,java.logging,java.management,java.naming,java.net.http,java.sql,java.xml,java.prefs,java.desktop,jdk.crypto.ec,jdk.unsupported,jdk.zipfs,jdk.net,jdk.naming.dns \
+              --strip-debug --no-header-files --no-man-pages --compress zip-6 --output "$RUNNER_TEMP/slim" || true
+            if [ -d "$RUNNER_TEMP/slim" ]; then
+              mkdir -p "$O/runtime-slim"
+              tar -C "$RUNNER_TEMP/slim" -cf - --exclude='./bin' --exclude='./include' --exclude='./legal' --exclude='./man' --exclude='*.dylib' --exclude='*.jsa' --exclude='./lib/jspawnhelper' . | tar -xf - -C "$O/runtime-slim"
+            fi
+            $B/images/jdk/bin/java --list-modules > "$O/modules-list.txt" || true
+            $B/images/jdk/bin/java -version 2> "$O/java-version.txt" || true
           fi
           cp $B/build.log $B/configure-support/config.log "$O/logs/" || true
           cp "$RUNNER_TEMP"/make-*.log "$O/logs/" || true
           cp -R $B/make-support/failure-logs "$O/logs/" || true
-          cp $B/spec.gmk "$O/logs/" || true
-          { echo "openjdk/mobile commit: $MOBILE_SHA";
-            echo "boot jdk: $("$BOOT_HOME/bin/java" -version 2>&1 | head -1)";
-            echo "xcode: $(xcodebuild -version | tr '\n' ' ')"; echo "sdk: $SYSROOT";
-            echo "jdk-image step outcome: ${{ steps.jdkimage.outcome }}";
-            echo; echo "== sizes"; (cd "$O" && du -sk static-libs runtime lib-flags; find static-libs runtime -type f -size +1M -exec ls -l {} \; | awk '{print $5, $9}');
-            echo; echo "== sha256"; (cd "$O" && find static-libs runtime -type f \( -name '*.a' -o -name modules \) -exec shasum -a 256 {} \;);
-            echo; echo "== lib flags"; cat "$O"/lib-flags/* | tr ' ' '\n' | sort -u; } > "$O/manifest.txt"
-          cat "$O/manifest.txt"
-          find "$O/static-libs" "$O/runtime" -maxdepth 2 | head -100
+          find "$O" -maxdepth 3 | head -80
 
-      - name: Upload result
+      - uses: actions/upload-artifact@v4
         if: always()
-        uses: actions/upload-artifact@v4
+        with:
+          name: part-runtime
+          path: ${{ runner.temp }}/out
+
+  package:
+    needs: [static-libs, runtime]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: parts
+          merge-multiple: false
+      - name: Merge and write manifest
+        run: |
+          set -x
+          mkdir -p out/logs-runtime
+          cp -R parts/part-static-libs/. out/ || true
+          mv parts/part-runtime/logs/* out/logs-runtime/ || true
+          rmdir parts/part-runtime/logs || true
+          cp -R parts/part-runtime/. out/ || true
+          cd out
+          { echo "openjdk/mobile commit: $MOBILE_SHA"
+            echo "static-libs job: ${{ needs.static-libs.result }}   runtime job: ${{ needs.runtime.result }}"
+            cat build-info.txt java-version.txt 2>/dev/null
+            echo; echo "== sizes (KB)"; du -sk static-libs runtime runtime-slim lib-flags 2>/dev/null
+            echo; echo "== files >100KB"; find static-libs runtime runtime-slim -type f -size +100k -exec ls -l {} \; | awk '{print $5, $9}'
+            echo; echo "== sha256"; find static-libs runtime runtime-slim -type f \( -name '*.a' -o -name modules \) -exec sha256sum {} \;
+            echo; echo "== external link flags"; cat lib-flags/* 2>/dev/null | tr ' ' '\n' | sort -u; } > manifest.txt
+          cat manifest.txt
+      - uses: actions/upload-artifact@v4
         with:
           name: ios-zero
-          path: ${{ runner.temp }}/out
-          if-no-files-found: warn
-          compression-level: 6
+          path: out
