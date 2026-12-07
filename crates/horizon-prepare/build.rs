@@ -37,4 +37,25 @@ fn main() {
     }
     let hex: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
     println!("cargo:rustc-env=HORIZON_PREPARE_SOURCES_SHA256={hex}");
+    in_process_java();
+}
+
+/// `cfg(in_process_java)`: the in-process Java backend (src/inproc.rs) is built, on iOS always and
+/// elsewhere with the `in-process-java` feature. On Linux the feature links the JDK's libjvm.so.
+fn in_process_java() {
+    println!("cargo:rustc-check-cfg=cfg(in_process_java)");
+    println!("cargo:rerun-if-env-changed=JAVA_HOME");
+    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if os != "ios" && std::env::var_os("CARGO_FEATURE_IN_PROCESS_JAVA").is_none() {
+        return;
+    }
+    println!("cargo:rustc-cfg=in_process_java");
+    if os == "linux" {
+        let home = std::env::var("JAVA_HOME").expect("in-process-java on Linux needs JAVA_HOME (a JDK)");
+        let server = format!("{home}/lib/server");
+        println!("cargo:rustc-link-search=native={server}");
+        println!("cargo:rustc-link-lib=dylib=jvm");
+        // The binaries and tests find libjvm.so without LD_LIBRARY_PATH.
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{server}");
+    }
 }

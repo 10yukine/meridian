@@ -9,12 +9,21 @@ description = "Prepares Horizon's resources from the player's own Minecraft: imp
 [lints]
 workspace = true
 
+[features]
+# Runs the exporters and the data generator in one JVM inside this process (no spawned processes),
+# as iOS must. On iOS it is always on. On Linux it links the JDK libjvm.so named by JAVA_HOME.
+in-process-java = ["dep:jni"]
+
 [dependencies]
 crc32fast = "1"
 regex = { version = "1", default-features = false, features = ["std", "unicode-perl"] }
 sha1 = "0.10"
 sha2 = "0.10"
 zip = { version = "9.1.3", default-features = false, features = ["deflate"] }
+jni = { version = "0.21", optional = true }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+jni = "0.21"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc = "0.2"

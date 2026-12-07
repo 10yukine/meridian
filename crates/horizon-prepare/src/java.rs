@@ -12,7 +12,14 @@ pub struct Jdk {
     pub javac: PathBuf,
     pub java: PathBuf,
     launcher: Option<(PathBuf, Vec<(OsString, OsString)>)>,
+    /// Runs Java inside this process instead of spawning it (iOS cannot spawn).
+    #[cfg(in_process_java)]
+    in_process: bool,
 }
+
+/// The in-process JVM's options and working folder, to set before its first use.
+#[cfg(in_process_java)]
+pub use crate::inproc::{set_jvm_options as set_in_process_options, set_user_dir as set_in_process_user_dir};
 
 const TIMEOUT: Duration = Duration::from_secs(3600);
 
@@ -334,6 +341,8 @@ fn find_tools(major: i64, more: &[PathBuf], compiler: bool) -> Result<Jdk, Strin
                     javac: std::path::absolute(&javac).unwrap_or(javac),
                     java: std::path::absolute(&java).unwrap_or(java),
                     launcher: None,
+                    #[cfg(in_process_java)]
+                    in_process: false,
                 });
             }
             Err(e) => problems.push(format!("{from}: {e}")),
@@ -394,7 +403,29 @@ impl Jdk {
             java: home.join("bin/java"),
             javac: home.join("bin/javac"),
             launcher: Some((executable, env)),
+            #[cfg(in_process_java)]
+            in_process: false,
         }
+    }
+
+    /// The same Java home, run inside this process: `java` runs a `main` in one JVM that lives as
+    /// long as the process (see `inproc`).
+    #[cfg(in_process_java)]
+    pub fn in_process(home: &Path) -> Self {
+        Self {
+            java: home.join("bin/java"),
+            javac: home.join("bin/javac"),
+            launcher: None,
+            in_process: true,
+        }
+    }
+
+    /// Whether Java runs inside this process.
+    pub fn is_in_process(&self) -> bool {
+        #[cfg(in_process_java)]
+        return self.in_process;
+        #[cfg(not(in_process_java))]
+        false
     }
 
     pub(crate) fn java_command(&self) -> Command {
@@ -442,6 +473,10 @@ impl Jdk {
     }
 
     pub fn java(&self, args: &[String], cwd: Option<&Path>, log: &fs::File) -> Result<(), String> {
+        #[cfg(in_process_java)]
+        if self.in_process {
+            return crate::inproc::run_main(args, cwd, log);
+        }
         let mut command = self.java_command();
         command.args(BATCH_OPTIONS).args(args);
         if let Some(dir) = cwd {

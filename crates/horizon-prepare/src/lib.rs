@@ -15,6 +15,8 @@ mod check;
 pub mod exporters;
 mod files;
 mod inventory;
+#[cfg(in_process_java)]
+mod inproc;
 pub mod java;
 pub mod launch_api;
 mod pool;
@@ -452,6 +454,10 @@ struct Run<'a> {
     /// The exporter JVMs, which run at the same time: the server's, the client's, and on a
     /// machine with cores to spare a second server one for the generator's block behaviour.
     workers: [Mutex<Option<worker::Worker>>; 3],
+    /// The same, when Java runs inside this process (`Jdk::in_process`): the process kind above
+    /// stays empty then.
+    #[cfg(in_process_java)]
+    in_process_workers: [Mutex<Option<inproc::Worker>>; 3],
     previous: Value,
     origin: Value,
     /// Progress lines from every lane; the caller's thread prints them.
@@ -482,6 +488,8 @@ impl Run<'_> {
     /// Stops an exporter JVM once its lane needs it no more, to free its memory.
     fn close_worker(&self, worker: usize) {
         drop(self.workers[worker].lock().unwrap().take());
+        #[cfg(in_process_java)]
+        drop(self.in_process_workers[worker].lock().unwrap().take());
     }
 
     fn oracle(&self, name: &str) -> PathBuf {
@@ -536,6 +544,14 @@ impl Run<'_> {
             "server"
         });
         if worker != OWN_JVM && std::env::var_os("HORIZON_PREPARE_ISOLATED").is_none() {
+            #[cfg(in_process_java)]
+            if self.jdk.is_in_process() {
+                let mut worker = self.in_process_workers[worker].lock().unwrap();
+                if worker.is_none() {
+                    *worker = Some(inproc::Worker::new(&classes, classpath)?);
+                }
+                return worker.as_mut().unwrap().run(main, args, log_path);
+            }
             let name = ["server", "client", "server-blocks"][worker];
             let mut worker = self.workers[worker].lock().unwrap();
             if worker.is_none() {
@@ -595,8 +611,20 @@ impl Run<'_> {
         mkdir(classes)?;
         let file = self.log_file(log)?;
         for main in mains {
+            // A jetsam kill leaves no error: the memory left before each exporter names the step.
+            #[cfg(in_process_java)]
+            let free = |when: &str| {
+                if self.jdk.is_in_process() {
+                    let left = inproc::available_mb().map_or("?".into(), |mb| mb.to_string());
+                    (self.log)(&format!("Memory free {when} {main}: {left} MB"));
+                }
+            };
+            #[cfg(in_process_java)]
+            free("before");
             self.run(side, worker, heap, classpath, main, args, &file, log)
                 .map_err(|e| java::export_failure(fail(e), &self.jdk.java, log))?;
+            #[cfg(in_process_java)]
+            free("after");
         }
         (self.log)(&format!("Exported {what}{}", took(started)));
         Ok(())
@@ -678,6 +706,13 @@ fn prepare_impl(
     let jdk = match jdk {
         Some(jdk) => jdk,
         None => java::find_runtime(lock.java_major, &homes)?,
+    };
+    // The Linux check of the in-process backend: the JDK found above, run inside this process.
+    #[cfg(in_process_java)]
+    let jdk = if std::env::var_os("HORIZON_PREPARE_IN_PROCESS").is_some() {
+        java::Jdk::in_process(&jdk.home())
+    } else {
+        jdk
     };
     // The import and the exporters' scratch files.
     let _local_lock = hold_lock(&root.join(".local"), log)?;
@@ -766,6 +801,11 @@ fn prepare_impl(
             let stage = move || {
                 let _ = staged.send(None);
             };
+            // The JVM's `user.dir`, where vanilla's `logs/` go: fixed once, whichever lane starts it.
+            #[cfg(in_process_java)]
+            if jdk.is_in_process() {
+                java::set_in_process_user_dir(&local);
+            }
             let run = Run {
                 root: root.clone(),
                 local,
@@ -779,6 +819,8 @@ fn prepare_impl(
                 server_from_client: found.server_from_client,
                 bundles: Mutex::new(None),
                 workers: [Mutex::new(None), Mutex::new(None), Mutex::new(None)],
+                #[cfg(in_process_java)]
+                in_process_workers: [Mutex::new(None), Mutex::new(None), Mutex::new(None)],
                 previous,
                 origin,
                 log: &say,
@@ -901,7 +943,8 @@ fn steps(
     let command_oracle = run.oracle("VanillaCommandParseOracle.java");
     let command_sources = source_hashes(repo, &[&command_oracle])?;
 
-    let split_blocks = pool::jobs() >= SPLIT_BLOCKS_JOBS;
+    // One JVM runs one exporter at a time in process: a second server worker would only wait.
+    let split_blocks = pool::jobs() >= SPLIT_BLOCKS_JOBS && !run.jdk.is_in_process();
 
     // One file each, exported again when the exporter or the jar it reads changed.
     let single = |what: &str,
@@ -1274,6 +1317,13 @@ fn steps(
             let log = run.log_file(&log_path)?;
             // A server bundle names the data generator in its manifest; with the client jar as
             // the server side (a Prism install has no server jar) the classpath names it instead.
+            // In process the JVM has one working folder for all runs, so the generator's relative
+            // paths (its output, the bundler's `libraries/`) are made absolute here.
+            let (output, repo) = if run.jdk.is_in_process() {
+                (arg(&datagen.join("out")), Some(format!("-DbundlerRepoDir={}", arg(&datagen))))
+            } else {
+                ("out".to_string(), None)
+            };
             let args = if run.server_from_client {
                 vec![
                     "-cp".into(),
@@ -1281,17 +1331,19 @@ fn steps(
                     "net.minecraft.data.Main".into(),
                     "--reports".into(),
                     "--output".into(),
-                    "out".into(),
+                    output,
                 ]
             } else {
-                vec![
-                    "-DbundlerMainClass=net.minecraft.data.Main".into(),
+                let mut args = vec!["-DbundlerMainClass=net.minecraft.data.Main".into()];
+                args.extend(repo);
+                args.extend([
                     "-jar".into(),
                     arg(&lock.directory.join("jars").join("server.jar")),
                     "--reports".into(),
                     "--output".into(),
-                    "out".into(),
-                ]
+                    output,
+                ]);
+                args
             };
             run.jdk
                 .java(&args, Some(&datagen), &log)
