@@ -459,7 +459,7 @@ impl Browser {
         let query = self.query.clone();
         let filters = self.filters.clone();
         let sender = self.sender.clone();
-        spawn("pack-browser-search", move || {
+        spawn("pack-browser-search", Some(&self.sender), move || {
             let message = search_result(
                 get_text(&url).and_then(|body| parse_search(&body)),
                 kind,
@@ -483,7 +483,7 @@ impl Browser {
             return;
         }
         let sender = self.sender.clone();
-        spawn("pack-browser-icons", move || {
+        spawn("pack-browser-icons", None, move || {
             for (id, url) in wanted {
                 match get_bytes(&url, MAX_ICON_BYTES) {
                     Ok(bytes) => {
@@ -514,7 +514,7 @@ impl Browser {
         let compatible = game_version == MIRROR_GAME;
         let dir = dir.to_path_buf();
         let sender = self.sender.clone();
-        spawn("pack-browser-download", move || {
+        spawn("pack-browser-download", Some(&self.sender), move || {
             let message = match mirror {
                 Some(pack) if compatible => download_mirror_pack(pack, &dir),
                 Some(_) => {
@@ -527,9 +527,20 @@ impl Browser {
     }
 }
 
-fn spawn(name: &str, work: impl FnOnce() + Send + 'static) {
-    if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(work) {
+fn spawn(name: &str, on_fail: Option<&Sender<Message>>, work: impl FnOnce() + Send + 'static) {
+    finish_spawn(
+        name,
+        std::thread::Builder::new().name(name.into()).spawn(work),
+        on_fail,
+    );
+}
+
+fn finish_spawn<T>(name: &str, result: std::io::Result<T>, on_fail: Option<&Sender<Message>>) {
+    if let Err(e) = result {
         log::warn!("Horizon: {name} did not start: {e}");
+        if let Some(sender) = on_fail {
+            let _ = sender.send(Message::Failed(format!("{name} did not start: {e}")));
+        }
     }
 }
 
@@ -852,5 +863,24 @@ mod tests {
         std::fs::write(dir.join("p (2).zip"), b"x").unwrap();
         assert_eq!(free_path(&dir, "p.zip"), Some(dir.join("p (3).zip")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_spawn_failure_sends_failed_and_clears_busy_and_installing() {
+        let mut browser = Browser::new();
+        browser.busy = true;
+        browser.installing = Some(0);
+        finish_spawn::<()>(
+            "pack-browser-download",
+            Err(std::io::Error::other("thread limit")),
+            Some(&browser.sender),
+        );
+        let msg = browser.poll();
+        assert!(
+            matches!(msg, Some(Message::Failed(ref reason)) if reason.contains("thread limit"))
+        );
+        assert!(!browser.busy);
+        assert!(browser.installing.is_none());
+        assert!(browser.status.is_some());
     }
 }

@@ -8,15 +8,15 @@ use crate::resource_source::ResourceSource;
 use glam::{Mat4, Vec3};
 use horizon_optifine::fabricskyboxes::{self, SkyTexture};
 use horizon_optifine::sky::{Blend, Conditions, Now, Skies, SkyLayer, Transition};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::custom_sky::{self as engine, Draw, Image, SkyLayers, State};
 
-/// The pack's layers, by world, with one texture per layer (`images[i]` for the `i`th layer
-/// over all worlds, in `worlds` order), plus optional custom `sun` / `moon` textures per world.
+/// The pack's layers, by world, with each layer's index into `images` (layers sharing a texture
+/// reuse one slot), plus optional custom `sun` / `moon` textures per world.
 #[derive(Default)]
 pub struct CustomSky {
-    worlds: Vec<(i32, Vec<SkyLayer>)>,
+    worlds: Vec<(i32, Vec<(SkyLayer, u16)>)>,
     pub images: Vec<Image>,
     sun_images: Vec<(i32, Image)>,
     moon_images: Vec<(i32, Image)>,
@@ -25,10 +25,36 @@ pub struct CustomSky {
 /// Textures past this many texels in all are left out (a skybox is a few megapixels at most).
 const TEXEL_BUDGET: u64 = 64 << 20;
 
+#[derive(PartialEq, Eq, Hash)]
+enum TextureKey {
+    Single(String),
+    Faces6([String; 6]),
+}
+
+fn load_texture(
+    cache: &mut HashMap<TextureKey, Option<u16>>,
+    images: &mut Vec<Image>,
+    texels: &mut u64,
+    key: TextureKey,
+    decode: impl FnOnce(&mut u64) -> Option<Image>,
+) -> Option<u16> {
+    if let Some(&slot) = cache.get(&key) {
+        return slot;
+    }
+    let slot = u16::try_from(images.len()).ok().and_then(|idx| {
+        let img = decode(texels)?;
+        images.push(img);
+        Some(idx)
+    });
+    cache.insert(key, slot);
+    slot
+}
+
 fn decode_within_budget(
     root: &ResourceSource,
     path: &str,
     texels: &mut u64,
+    budget: u64,
 ) -> Option<Image> {
     match root
         .read(path)
@@ -36,7 +62,7 @@ fn decode_within_budget(
         .and_then(|bytes| crate::hud::decode_image_bytes(&bytes))
     {
         Ok((width, height, rgba))
-            if *texels + u64::from(width) * u64::from(height) <= TEXEL_BUDGET =>
+            if *texels + u64::from(width) * u64::from(height) <= budget =>
         {
             *texels += u64::from(width) * u64::from(height);
             Some(Image {
@@ -60,6 +86,7 @@ fn stitch_faces6(
     root: &ResourceSource,
     faces: [&str; 6],
     texels: &mut u64,
+    budget: u64,
 ) -> Option<Image> {
     let mut decoded: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(6);
     let mut side: Option<u32> = None;
@@ -86,7 +113,7 @@ fn stitch_faces6(
     let total_w = s.checked_mul(3)?;
     let total_h = s.checked_mul(2)?;
     let layer_texels = u64::from(total_w).checked_mul(u64::from(total_h))?;
-    if *texels + layer_texels > TEXEL_BUDGET {
+    if *texels + layer_texels > budget {
         log::warn!("{}: past the custom sky's texture budget", faces[0]);
         return None;
     }
@@ -115,26 +142,38 @@ impl CustomSky {
     /// The custom skies of the overlay at `root` (OptiFine + FabricSkyBoxes). Textures that do
     /// not decode or exceed [`TEXEL_BUDGET`] are dropped with a warning.
     pub fn load(root: &ResourceSource) -> Self {
+        Self::load_with_budget(root, TEXEL_BUDGET)
+    }
+
+    fn load_with_budget(root: &ResourceSource, budget: u64) -> Self {
         let skies = Skies::scan(root);
         let mut out = Self::default();
         let mut texels = 0u64;
-        let mut by_world: BTreeMap<i32, Vec<(SkyLayer, Image)>> = BTreeMap::new();
+        let mut cache: HashMap<TextureKey, Option<u16>> = HashMap::new();
+        let mut by_world: BTreeMap<i32, Vec<(SkyLayer, u16)>> = BTreeMap::new();
 
         for (world, sky) in skies.worlds {
             if let Some(sun) = sky.sun
-                && let Some(img) = decode_within_budget(root, &sun.source, &mut texels)
+                && let Some(img) = decode_within_budget(root, &sun.source, &mut texels, budget)
             {
                 out.sun_images.push((world, img));
             }
             if let Some(moon) = sky.moon
-                && let Some(img) = decode_within_budget(root, &moon.source, &mut texels)
+                && let Some(img) = decode_within_budget(root, &moon.source, &mut texels, budget)
             {
                 out.moon_images.push((world, img));
             }
             let entry = by_world.entry(world).or_default();
             for layer in sky.layers {
-                if let Some(img) = decode_within_budget(root, &layer.source, &mut texels) {
-                    entry.push((layer, img));
+                let source = layer.source.clone();
+                if let Some(image) = load_texture(
+                    &mut cache,
+                    &mut out.images,
+                    &mut texels,
+                    TextureKey::Single(source.clone()),
+                    |t| decode_within_budget(root, &source, t, budget),
+                ) {
+                    entry.push((layer, image));
                 }
             }
         }
@@ -143,7 +182,13 @@ impl CustomSky {
             let entry = by_world.entry(world).or_default();
             for fsb in layers {
                 let image = match &fsb.source {
-                    SkyTexture::Grid3x2(path) => decode_within_budget(root, path, &mut texels),
+                    SkyTexture::Grid3x2(path) => load_texture(
+                        &mut cache,
+                        &mut out.images,
+                        &mut texels,
+                        TextureKey::Single(path.clone()),
+                        |t| decode_within_budget(root, path, t, budget),
+                    ),
                     SkyTexture::Faces6 {
                         bottom,
                         top,
@@ -151,35 +196,45 @@ impl CustomSky {
                         west,
                         north,
                         east,
-                    } => stitch_faces6(
-                        root,
-                        [
-                            bottom.as_str(),
-                            top.as_str(),
-                            south.as_str(),
-                            west.as_str(),
-                            north.as_str(),
-                            east.as_str(),
-                        ],
+                    } => load_texture(
+                        &mut cache,
+                        &mut out.images,
                         &mut texels,
+                        TextureKey::Faces6([
+                            bottom.clone(),
+                            top.clone(),
+                            south.clone(),
+                            west.clone(),
+                            north.clone(),
+                            east.clone(),
+                        ]),
+                        |t| {
+                            stitch_faces6(
+                                root,
+                                [
+                                    bottom.as_str(),
+                                    top.as_str(),
+                                    south.as_str(),
+                                    west.as_str(),
+                                    north.as_str(),
+                                    east.as_str(),
+                                ],
+                                t,
+                                budget,
+                            )
+                        },
                     ),
                 };
-                if let Some(img) = image {
-                    entry.push((fsb.layer, img));
+                if let Some(image) = image {
+                    entry.push((fsb.layer, image));
                 }
             }
         }
 
-        for (world, pairs) in by_world {
-            if pairs.is_empty() {
-                continue;
+        for (world, layers) in by_world {
+            if !layers.is_empty() {
+                out.worlds.push((world, layers));
             }
-            let mut layers = Vec::with_capacity(pairs.len());
-            for (layer, img) in pairs {
-                layers.push(layer);
-                out.images.push(img);
-            }
-            out.worlds.push((world, layers));
         }
         out
     }
@@ -248,16 +303,11 @@ impl SkyLayers for CustomSky {
             y: conditions.y,
         };
         out.clear();
-        let mut first = 0;
-        let mut found = None;
-        for (w, layers) in &self.worlds {
-            if *w == world {
-                found = Some(layers);
-                break;
-            }
-            first += layers.len();
-        }
-        let Some(layers) = found else {
+        let Some(layers) = self
+            .worlds
+            .iter()
+            .find_map(|(w, layers)| (*w == world).then_some(layers))
+        else {
             state.world = None;
             return;
         };
@@ -268,7 +318,7 @@ impl SkyLayers for CustomSky {
             state.eased.clear();
             state.eased.resize(layers.len(), 0.0);
         }
-        for (i, (layer, eased)) in layers.iter().zip(&mut state.eased).enumerate() {
+        for ((layer, image), eased) in layers.iter().zip(&mut state.eased) {
             let target = if layer.shows(conditions) { 1.0 } else { 0.0 };
             let shown = if snap {
                 *eased = target;
@@ -289,7 +339,7 @@ impl SkyLayers for CustomSky {
                 Mat4::from_axis_angle(Vec3::from_array(layer.axis), turns * std::f32::consts::TAU)
             };
             out.push(Draw {
-                image: (first + i) as u16,
+                image: *image,
                 blend: blend(layer.blend),
                 brightness,
                 rotation,
@@ -470,5 +520,57 @@ mod tests {
         assert_eq!(stitched.rgba[row2 + 4 * 4], 6);
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn worldless_fabricskyboxes_layers_are_decoded_and_budgeted_once() {
+        let root = std::env::temp_dir().join(format!("horizon-fsb-worldless-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let make_png = |w: u32, h: u32, rgba: [u8; 4]| {
+            let mut bytes = Vec::new();
+            let mut enc = png::Encoder::new(&mut bytes, w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer
+                .write_image_data(&rgba.repeat((w * h) as usize))
+                .unwrap();
+            writer.finish().unwrap();
+            bytes
+        };
+
+        let fsb_dir = root.join("assets/fabricskyboxes/sky");
+        let tex_dir = root.join("assets/fabricskyboxes/textures");
+        std::fs::create_dir_all(&fsb_dir).unwrap();
+        std::fs::create_dir_all(&tex_dir).unwrap();
+
+        std::fs::write(
+            fsb_dir.join("a_grid.json"),
+            r#"{"schemaVersion":2,"type":"single-sprite-square-textured","textures":"fabricskyboxes:textures/grid.png","properties":{"priority":1,"fade":{"alwaysOn":true}}}"#,
+        )
+        .unwrap();
+        std::fs::write(tex_dir.join("grid.png"), make_png(6, 4, [10, 20, 30, 255])).unwrap();
+
+        std::fs::write(
+            fsb_dir.join("b_faces.json"),
+            r#"{"schemaVersion":1,"type":"square-textured","textures":{"bottom":"fabricskyboxes:textures/b.png","top":"fabricskyboxes:textures/t.png","south":"fabricskyboxes:textures/s.png","west":"fabricskyboxes:textures/w.png","north":"fabricskyboxes:textures/n.png","east":"fabricskyboxes:textures/e.png"},"properties":{"priority":2,"fade":{"alwaysOn":true}}}"#,
+        )
+        .unwrap();
+        for name in ["b.png", "t.png", "s.png", "w.png", "n.png", "e.png"] {
+            std::fs::write(tex_dir.join(name), make_png(2, 2, [1, 2, 3, 255])).unwrap();
+        }
+
+        // Exact texel budget for decoding each 6x4 layer once (24 + 24 = 48 texels).
+        let sky = CustomSky::load_with_budget(&ResourceSource::directory(root.clone()), 48);
+        let _ = std::fs::remove_dir_all(root);
+
+        assert_eq!(sky.images().len(), 2);
+        assert!(sky.has(-1) && sky.has(0) && sky.has(1));
+
+        let (mut state, mut out) = (State::default(), Vec::new());
+        for world in [-1, 0, 1] {
+            sky.draws(world, &noon("minecraft:plains"), 0.0, 0.0, &mut state, &mut out);
+            assert_eq!(out.iter().map(|d| d.image).collect::<Vec<_>>(), [0, 1]);
+        }
     }
 }

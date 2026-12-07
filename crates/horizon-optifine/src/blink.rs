@@ -16,7 +16,7 @@ use std::fs;
 
 use crate::paths::files_under;
 use crate::properties::Properties;
-use crate::random_textures::{RandomTextures, atlas_name};
+use crate::random_textures::{MAX_PROPERTIES, RandomTextures, atlas_name};
 
 pub const LENGTH: u32 = 5;
 pub const FREQUENCY: u32 = 150;
@@ -94,7 +94,9 @@ impl Blink {
     /// frame's atlas name from its path.
     fn read(root: &ResourceSource, stem: &str, name: impl Fn(&str) -> String) -> Self {
         let props = root
-            .read_to_string(&format!("{stem}_blink.properties"))
+            .read_limited(&format!("{stem}_blink.properties"), MAX_PROPERTIES)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
             .map(|text| Properties::parse(&text))
             .unwrap_or_default();
         let number = |key, default| {
@@ -237,6 +239,25 @@ mod tests {
         let pig = b.get("entity/pig/pig").unwrap();
         assert_eq!((pig.length, pig.frequency), (u32::MAX - 1, u32::MAX));
         assert_eq!(pig.frame(u32::MAX - 1, 0), None, "the one open tick");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn oversized_blink_properties_falls_back_to_defaults() {
+        let big = format!(
+            "blinkLength=2\nblinkFrequency=10\n#{}",
+            "x".repeat(MAX_PROPERTIES as usize)
+        );
+        let (root, b) = pack(
+            "oversized",
+            &[
+                (&format!("{ENTITY}/creeper/creeper.png"), ""),
+                (&format!("{ENTITY}/creeper/creeper_blink.png"), ""),
+                (&format!("{ENTITY}/creeper/creeper_blink.properties"), &big),
+            ],
+        );
+        let creeper = b.get("entity/creeper/creeper").unwrap();
+        assert_eq!((creeper.length, creeper.frequency), (LENGTH, FREQUENCY));
         let _ = fs::remove_dir_all(root);
     }
 }
