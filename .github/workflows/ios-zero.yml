@@ -31,6 +31,8 @@ jobs:
     timeout-minutes: 300
     env:
       CONF: ios-aarch64-zero-release
+      # The app targets iOS 15.0; clang takes the minimum from this and from the flags below.
+      IPHONEOS_DEPLOYMENT_TARGET: "15.0"
     steps:
       - name: Checkout openjdk/mobile at pinned commit
         uses: actions/checkout@v4
@@ -76,6 +78,9 @@ jobs:
             --with-libffi-lib="$SUPPORT/libffi/libs" \
             --with-cups-include="$SUPPORT/cups-2.3.6" \
             --with-sysroot="$SYSROOT" \
+            --with-extra-cflags=-miphoneos-version-min=15.0 \
+            --with-extra-cxxflags=-miphoneos-version-min=15.0 \
+            --with-extra-ldflags=-miphoneos-version-min=15.0 \
             --with-native-debug-symbols=none \
             --with-jobs=$(sysctl -n hw.ncpu) \
             || { echo "--- config.log"; tail -n 200 config.log; exit 1; }
@@ -105,6 +110,16 @@ jobs:
           cp $B/build.log $B/configure-support/config.log $B/spec.gmk "$O/logs/" || true
           cp "$RUNNER_TEMP"/make-*.log "$O/logs/" || true
           cp -R $B/make-support/failure-logs "$O/logs/" || true
+          # Gluon's iOS libffi (libjvm's Zero interpreter and the FFM fallback linker need it) with its headers
+          mkdir -p "$O/support/libffi"
+          cp -R "$SUPPORT/libffi/libs" "$SUPPORT/libffi/include" "$O/support/libffi/"
+          # deployment target of every object in the static libs: a count per platform/minos line
+          for a in $(find "$O/static-libs" -name '*.a'); do
+            X="$RUNNER_TEMP/x"; rm -rf "$X"; mkdir -p "$X"; (cd "$X" && ar x "$a")
+            echo "== ${a#$O/}"
+            (cd "$X" && find . -name '*.o' -exec vtool -show-build {} + 2>/dev/null | grep -E '^ *(platform|minos) ' | paste - - | sort | uniq -c)
+          done > "$O/logs/minos-check.txt" 2>&1 || true
+          cat "$O/logs/minos-check.txt"
           { echo "xcode: $(xcodebuild -version | tr '\n' ' ')"; echo "sdk: $SYSROOT";
             echo "boot jdk: $("$BOOT_HOME/bin/java" -version 2>&1 | head -1)"; } > "$O/build-info.txt"
           find "$O" -type f | head -100
@@ -173,7 +188,7 @@ jobs:
             tar -C $B/images/jdk -cf - --exclude='./bin' --exclude='./include' --exclude='./legal' --exclude='./jmods' --exclude='./man' --exclude='./demo' --exclude='*.dylib' --exclude='*.dSYM' --exclude='*.diz' --exclude='*.jsa' --exclude='./lib/jspawnhelper' --exclude='./lib/src.zip' --exclude='./lib/ct.sym' . | tar -xf - -C "$O/runtime"
             # slim image for the app: modules Minecraft + launcher code use (extra, best effort)
             $B/images/jdk/bin/jlink --module-path $B/images/jdk/jmods \
-              --add-modules java.base,java.logging,java.management,java.naming,java.net.http,java.sql,java.xml,java.prefs,java.desktop,jdk.crypto.ec,jdk.unsupported,jdk.zipfs,jdk.net,jdk.naming.dns \
+              --add-modules java.base,java.logging,java.management,java.naming,java.net.http,java.sql,java.xml,java.prefs,java.desktop,jdk.crypto.ec,jdk.unsupported,jdk.zipfs,jdk.net,jdk.naming.dns,jdk.jfr,jdk.management,jdk.management.jfr \
               --strip-debug --no-header-files --no-man-pages --compress zip-6 --output "$RUNNER_TEMP/slim" || true
             if [ -d "$RUNNER_TEMP/slim" ]; then
               mkdir -p "$O/runtime-slim"
