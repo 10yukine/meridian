@@ -138,7 +138,7 @@ impl MobileLauncher {
             .max(124.0)
             .min(iw * 0.45);
         let selector_room = iw - (right_x - ix) - new_w - 10.0;
-        let selector_inline = selector_room >= 126.0;
+        let selector_inline = selector_room >= 172.0;
         let selector_w = if selector_inline {
             selector_room.min(pane_w * 0.59)
         } else {
@@ -231,8 +231,8 @@ impl MobileLauncher {
             .collect();
         let max = (widths.iter().map(|w| w + 6.0).sum::<f32>() - 6.0 - view_w).max(0.0);
         let mut scroll = self.tab_scroll.get();
-        // A tab newly shown, or opened for its name, is scrolled into view once.
-        let shown = (pid.clone(), self.profile_rename.is_some());
+        // A tab newly shown, opened for its name, or after a strip width change scrolls into view once.
+        let shown = (pid.clone(), self.profile_rename.is_some(), view_w.round() as u32);
         if self.tab_revealed.take().as_ref() != Some(&shown)
             && let Some(i) = profiles.iter().position(|p| p.id == pid)
         {

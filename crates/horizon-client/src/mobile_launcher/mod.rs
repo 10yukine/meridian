@@ -367,9 +367,9 @@ pub struct MobileLauncher {
     /// How far the list a drag scrolls can go, from the last layout.
     scroll_max: Cell<usize>,
     /// How far Mods' profile tabs are scrolled sideways (UI px), and the tab last scrolled into
-    /// view (and whether it was being renamed), as laid out.
+    /// view (with whether it was being renamed and the strip width), as laid out.
     tab_scroll: Cell<f32>,
-    tab_revealed: Cell<Option<(String, bool)>>,
+    tab_revealed: Cell<Option<(String, bool, u32)>>,
     /// Mods' two lists as laid out: where they start and the line between them (dp), and how
     /// many pages each has (the profile's, then the registry's). None without them.
     mod_lists: Cell<Option<(f32, f32)>>,

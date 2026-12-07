@@ -3931,3 +3931,67 @@ fn desktop_copy_avoids_phone_and_android_wording() {
     assert!(!super::updates::no_release_message(true).contains("Android"));
     assert!(super::updates::no_release_message(false).contains("Android"));
 }
+
+#[test]
+fn profiles_tab_bar_keeps_active_tools_visible_on_shrink_and_avoids_squished_selector() {
+    let profiles: Vec<Profile> = std::iter::once(Profile {
+        id: VANILLA.into(),
+        name: "Vanilla".into(),
+        description: String::new(),
+        mods: 0,
+        size: 0,
+        worlds: 0,
+        state: ProfileState::Installed,
+    })
+    .chain((1..=5).map(|n| Profile {
+        id: format!("profile-{n}"),
+        name: format!("Profile {n}"),
+        description: String::new(),
+        mods: 0,
+        size: 0,
+        worlds: 0,
+        state: ProfileState::Installed,
+    }))
+    .collect();
+    let mut l = MobileLauncher::new(Box::new(StubBackend {
+        accounts: vec![Account::Offline {
+            name: "Steve".into(),
+        }],
+        active: Some(0),
+        setup: Setup::Ready,
+        profiles,
+        selected_profile: "profile-5".into(),
+        ..StubBackend::default()
+    }));
+    l.set_desktop(true);
+
+    let wide = [1400, 720];
+    click_button(&mut l, wide, ButtonId::OpenMods);
+    shown(&l, wide);
+
+    let narrow = [819, 460];
+    assert_hits_fit_without_overlap(&l, narrow, "desktop profiles shrunk");
+    let hits = with_ui(narrow, (0.0, 0.0), |ui| l.layout(&mut Canvas::Hit(ui)));
+    let del = hits
+        .iter()
+        .find(|h| h.id == ButtonId::DeleteTabProfile)
+        .expect("active profile Delete button must remain visible when shrunk");
+    assert!(
+        del.w >= 29.0,
+        "Delete button should not be clipped off after window shrink (got w={})",
+        del.w
+    );
+
+    let mods_tab = hits
+        .iter()
+        .find(|h| h.id == ButtonId::SelectProfileContent(ProfileContent::Mods))
+        .unwrap();
+    let shaders_tab = hits
+        .iter()
+        .find(|h| h.id == ButtonId::SelectProfileContent(ProfileContent::Shaders))
+        .unwrap();
+    assert!(
+        (shaders_tab.x + shaders_tab.w) - mods_tab.x >= 170.0,
+        "Mods/Packs/Shaders selector should wrap to full width rather than squishing Shaders"
+    );
+}
