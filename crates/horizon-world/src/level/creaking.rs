@@ -29,7 +29,8 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         axis_directions(axis).into_iter().all(|d| {
             let neighbour = self.state(rel(pos, d));
             b.in_set(neighbour, &b.tags.pale_oak_logs)
-                && b.table.text(neighbour, b.props.axis) == axis
+                && (!b.table.has(neighbour, b.props.axis)
+                    || b.table.text(neighbour, b.props.axis) == axis)
         })
     }
     /// `CreakingHeartBlock.updateState`: an uprooted heart with its logs wakes

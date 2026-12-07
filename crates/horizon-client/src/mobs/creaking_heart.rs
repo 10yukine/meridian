@@ -131,7 +131,7 @@ fn has_required_logs(b: &Blocks, state: BlockStateId, pos: [i32; 3]) -> bool {
         ];
         let s = b.get(n);
         b.w.has_tag("minecraft:pale_oak_logs", b.name(s))
-            && b.prop(s, "axis").as_deref() == Some(axis.as_str())
+            && b.prop(s, "axis").as_deref().unwrap_or(axis.as_str()) == axis.as_str()
     })
 }
 
