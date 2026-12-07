@@ -2362,7 +2362,7 @@ mod tests {
         assert!(!s.horizon.animated_textures);
         assert_eq!(s.horizon.chunk_updates, 4);
         assert_eq!(s.horizon.resolution_scale, 25);
-        assert!(!s.horizon.dynamic_resolution);
+        assert!(s.horizon.dynamic_resolution);
         // Next preset: FullPerformance
         Item::Horizon(H::Preset).cycle(&mut s, false, [854, 480], &NONE);
         assert_eq!(s.horizon.preset, Preset::FullPerformance);
