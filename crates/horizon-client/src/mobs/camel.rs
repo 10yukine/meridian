@@ -345,12 +345,14 @@ pub fn voice(m: &Mob, which: usize) -> &'static str {
     }
 }
 fn sound(m: &Mob, name: &'static str, events: &mut Vec<MobEvent>) {
-    events.push(MobEvent::Sound(
-        name,
-        [m.position.x, m.position.y, m.position.z],
-        1.0,
-        1.0,
-    ));
+    if !m.silent {
+        events.push(MobEvent::Sound(
+            name,
+            [m.position.x, m.position.y, m.position.z],
+            1.0,
+            1.0,
+        ));
+    }
 }
 /// `CamelAi.CamelPanic`: standing up at once to flee.
 #[derive(Clone, Debug)]
@@ -712,6 +714,33 @@ mod tests {
         assert!(!refuse_to_move(&m));
         stand_up_instantly(&mut m);
         assert!(!refuse_to_move(&m));
+    }
+
+    #[test]
+    fn silent_camel_suppresses_dash_ready_sound() {
+        let mut m = camel();
+        register(&mut m);
+        m.silent = true;
+        m.extra.anim_ticks = 1;
+        let mut events = Vec::new();
+        ai_step(&mut m, &mut events);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, MobEvent::Sound("entity.camel.dash_ready", ..))),
+            "silent camel must not emit dash_ready sound"
+        );
+
+        m.silent = false;
+        m.extra.anim_ticks = 1;
+        events.clear();
+        ai_step(&mut m, &mut events);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, MobEvent::Sound("entity.camel.dash_ready", ..))),
+            "audible camel emits dash_ready sound"
+        );
     }
 
     #[test]
