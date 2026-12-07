@@ -353,9 +353,10 @@ impl Game<'_> {
         // MobEffect.onEffectAdded plays at the player's feet.
         let feet = if self.acting_uuid() == uuid {
             let added = transform_bad_omen(&mut self.potions.effects);
+            let silent = self.player_silent();
             self.player
                 .as_ref()
-                .filter(|_| added)
+                .filter(|_| added && super::potions::sound_on_added("trial_omen", silent).is_some())
                 .map(|p| [p.position.x, p.position.y, p.position.z])
         } else {
             let acting = self.lan_acting;
@@ -368,7 +369,8 @@ impl Game<'_> {
                 return;
             };
             host.hub.guests.update(index, |guest| {
-                transform_bad_omen(&mut guest.effects).then_some(guest.position)
+                let silent = super::entity_sounds::saved_silent(guest.saved.as_ref());
+                (transform_bad_omen(&mut guest.effects) && !silent).then_some(guest.position)
             })
         };
         if let Some(at) = feet {

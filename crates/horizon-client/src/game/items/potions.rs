@@ -1417,7 +1417,7 @@ impl Game<'_> {
         // player's feet (#11373).
         if new
             && changed
-            && let Some(sound) = sound_on_added(id)
+            && let Some(sound) = sound_on_added(id, self.player_silent())
             && let Some(p) = self.player.as_ref()
         {
             let at = [p.position.x, p.position.y, p.position.z];
@@ -3734,8 +3734,11 @@ mod tests {
 }
 
 /// `MobEffect.withSoundOnAdded`: the sound `onEffectAdded` plays when the
-/// effect is new on an entity (`MobEffects`: the three omens).
-pub(super) fn sound_on_added(effect: &str) -> Option<&'static str> {
+/// effect is new on a non-silent entity (`MobEffects`: the three omens).
+pub(super) fn sound_on_added(effect: &str, silent: bool) -> Option<&'static str> {
+    if silent {
+        return None;
+    }
     match effect.strip_prefix("minecraft:").unwrap_or(effect) {
         "bad_omen" => Some("minecraft:event.mob_effect.bad_omen"),
         "trial_omen" => Some("minecraft:event.mob_effect.trial_omen"),
@@ -3790,6 +3793,26 @@ mod sound_on_added_tests {
                 ]
             );
         });
+    }
+
+    #[test]
+    fn silent_entity_suppresses_sound_on_added() {
+        assert_eq!(
+            super::sound_on_added("bad_omen", false),
+            Some("minecraft:event.mob_effect.bad_omen")
+        );
+        assert_eq!(
+            super::sound_on_added("minecraft:trial_omen", false),
+            Some("minecraft:event.mob_effect.trial_omen")
+        );
+        assert_eq!(
+            super::sound_on_added("raid_omen", false),
+            Some("minecraft:event.mob_effect.raid_omen")
+        );
+        assert_eq!(super::sound_on_added("speed", false), None);
+        for id in ["bad_omen", "trial_omen", "raid_omen"] {
+            assert_eq!(super::sound_on_added(id, true), None, "{id}");
+        }
     }
 }
 

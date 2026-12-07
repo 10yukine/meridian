@@ -3,7 +3,7 @@ use super::{Game, level_sounds::LevelSound};
 use horizon_client::sound_engine::{SoundEntity, SoundEntityState};
 use horizon_core::nbt::Tag;
 
-fn saved_silent(extra: Option<&Tag>) -> bool {
+pub(super) fn saved_silent(extra: Option<&Tag>) -> bool {
     horizon_client::save::number(extra.and_then(|tag| tag.get("Silent"))).unwrap_or(0) != 0
 }
 
