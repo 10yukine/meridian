@@ -521,8 +521,7 @@ impl MusicManager {
     ) -> bool {
         let mut instance = SoundInstance::for_music(&music.sound, crate::random_source::create());
         // No track off and no row to play: vanilla's startPlaying as it is.
-        // `resolve` picks the track, and an event with nothing to play (or no
-        // event) is still the current music, with the delay at its maximum.
+        // `resolve` picks the track; `NotStarted` leaves `current` None.
         if only.is_none() && self.off.is_empty() {
             return self.play_current(instance, only, sounds);
         }
@@ -571,18 +570,28 @@ impl MusicManager {
             self.set_current(None, sounds);
         }
         let (id, result) = sounds.play_instance(instance, true);
-        self.set_current(Some(id), sounds);
-        self.forced = only.is_some();
+        self.next_song_delay = i32::MAX;
         match result {
             PlayResult::Started => {
+                self.set_current(Some(id), sounds);
+                self.forced = only.is_some();
                 self.toast_requests.push(true);
                 self.toast_shown = true;
+                true
             }
-            PlayResult::StartedSilently => self.toast_shown = false,
-            PlayResult::NotStarted => {}
+            PlayResult::StartedSilently => {
+                self.set_current(Some(id), sounds);
+                self.forced = only.is_some();
+                self.toast_shown = false;
+                true
+            }
+            PlayResult::NotStarted => {
+                sounds.release(id);
+                self.set_current(None, sounds);
+                self.toast_requests.push(false);
+                false
+            }
         }
-        self.next_song_delay = i32::MAX;
-        true
     }
     /// `MusicManager.showNowPlayingToastIfNeeded`.
     pub fn show_now_playing_toast_if_needed(&mut self) {
@@ -1079,5 +1088,30 @@ mod tests {
             },
         ));
         assert!(m.current_instance().is_none());
+    }
+
+    #[test]
+    fn not_started_music_clears_current_and_hides_toast() {
+        let (mut engine, mut backend) = (two_tracks(), Null::default());
+        let mut m = MusicManager::new(15);
+        m.start_playing(
+            &Music::menu(),
+            &mut Bound {
+                engine: &mut engine,
+                backend: &mut backend,
+            },
+        );
+        assert!(m.current_instance().is_some());
+        m.toast_requests.clear();
+        m.start_playing(
+            &Music::new("minecraft:music.missing", 0, 0, true),
+            &mut Bound {
+                engine: &mut engine,
+                backend: &mut backend,
+            },
+        );
+        assert!(m.current_instance().is_none());
+        assert_eq!(m.next_song_delay(), i32::MAX);
+        assert_eq!(m.toast_requests, [false]);
     }
 }
