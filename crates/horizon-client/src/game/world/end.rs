@@ -731,35 +731,38 @@ impl Game<'_> {
         &mut self,
         target: Vec3,
         finder: &mut Option<PlayerSpawnFinder>,
+        create_platform: bool,
     ) -> Result<Option<(Vec3, Option<f32>)>> {
         if self.dim == Dim::End {
-            // EndPlatformFeature.createEndPlatform below the spawn point.
-            let origin = [END_SPAWN[0], END_SPAWN[1] - 1, END_SPAWN[2]];
-            for dz in -2..=2 {
-                for dx in -2..=2 {
-                    for dy in -1..3 {
-                        let p = [origin[0] + dx, origin[1] + dy, origin[2] + dz];
-                        let name = if dy == -1 {
-                            "minecraft:obsidian"
-                        } else {
-                            "minecraft:air"
-                        };
-                        if &*self.block_name(p) != name {
-                            // Portal arrivals rebuild the platform with drops enabled.
-                            self.with_level(|b, level, ticks| {
-                                b.destroy_block(
-                                    level,
-                                    ticks,
-                                    BlockPos::new(p[0], p[1], p[2]),
-                                    true,
-                                );
-                            });
-                            self.set_state_named(p, name, &[])?;
+            if create_platform {
+                // EndPlatformFeature.createEndPlatform below the spawn point.
+                let origin = [END_SPAWN[0], END_SPAWN[1] - 1, END_SPAWN[2]];
+                for dz in -2..=2 {
+                    for dx in -2..=2 {
+                        for dy in -1..3 {
+                            let p = [origin[0] + dx, origin[1] + dy, origin[2] + dz];
+                            let name = if dy == -1 {
+                                "minecraft:obsidian"
+                            } else {
+                                "minecraft:air"
+                            };
+                            if &*self.block_name(p) != name {
+                                // Portal arrivals rebuild the platform with drops enabled.
+                                self.with_level(|b, level, ticks| {
+                                    b.destroy_block(
+                                        level,
+                                        ticks,
+                                        BlockPos::new(p[0], p[1], p[2]),
+                                        true,
+                                    );
+                                });
+                                self.set_state_named(p, name, &[])?;
+                            }
                         }
                     }
                 }
+                self.native_portal_create("minecraft:the_end", origin);
             }
-            self.native_portal_create("minecraft:the_end", origin);
             // Direction.WEST.toYRot().
             return Ok(Some((target, Some(90.0))));
         }
@@ -2180,6 +2183,31 @@ mod tests {
         for (x, y) in [(-60.0, -180.0), (10.0, 95.0), (-25.0, 3.0)] {
             assert!((at(x, y).length() - 100.0).abs() < 1e-3);
         }
+    }
+
+    /// `EndPortalBlock` (26.4): a spectator arriving in the End keeps its spawn
+    /// arrival position/yaw without creating or overwriting the obsidian platform.
+    #[test]
+    #[ignore = "daily"]
+    fn spectator_end_arrival_skips_obsidian_platform() {
+        use super::super::native_entity_refs::tests::with_game;
+
+        with_game(|game| {
+            game.dim = Dim::End;
+            for cz in [-1, 0] {
+                game.world.chunks.insert(
+                    (6, cz),
+                    std::sync::Arc::new(horizon_client::chunk::Chunk::empty(6, cz)),
+                );
+            }
+            let target = Vec3::new(100.5, 49.0, 0.5);
+            let floor = [END_SPAWN[0], END_SPAWN[1] - 2, END_SPAWN[2]];
+            let arrival = game.end_arrival(target, &mut None, false).unwrap();
+            assert_eq!(arrival, Some((target, Some(90.0))));
+            assert_eq!(&*game.block_name(floor), "minecraft:air");
+            assert_eq!(game.end_arrival(target, &mut None, true).unwrap(), arrival);
+            assert_eq!(&*game.block_name(floor), "minecraft:obsidian");
+        });
     }
 }
 

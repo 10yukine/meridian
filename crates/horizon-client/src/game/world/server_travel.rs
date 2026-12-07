@@ -1289,11 +1289,16 @@ impl Game<'_> {
                     }
                 }
             } else if trip.end {
-                let guest_arrival =
-                    self.as_guest(trip.conn, |g| g.end_arrival(trip.target, &mut trip.finder));
+                let guest_arrival = self.as_guest(trip.conn, |g| {
+                    let create = !g.spectator();
+                    g.end_arrival(trip.target, &mut trip.finder, create)
+                });
                 let arrival = match guest_arrival {
                     Some(arrival) => arrival,
-                    None => self.end_arrival(trip.target, &mut trip.finder),
+                    None => {
+                        let create = !self.spectator();
+                        self.end_arrival(trip.target, &mut trip.finder, create)
+                    }
                 };
                 match arrival {
                     Ok(Some((at, turned))) => {
