@@ -308,10 +308,12 @@ impl Game<'_> {
                 .name
                 .starts_with("minecraft:suspicious_")
             {
-                // BrushableBlock.onBrokenAfterFall.
+                // BrushableBlock.onBrokenAfterFall: LevelEvent.playParticlesAndSoundDestroyBlock
+                // (2014 when silent, 2001 otherwise).
                 let at = BlockPos::new(pos[0], pos[1], pos[2]);
+                let id = if self.entity_silent(block.id) { 2014 } else { 2001 };
                 self.level_events.push(LevelEvent::LevelEvent {
-                    id: 2001,
+                    id,
                     pos: at,
                     data: block.state.0 as i32,
                     source: None,
