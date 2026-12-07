@@ -95,6 +95,15 @@ fn an_adventure_click_primes_tnt_only_with_a_can_break_that_names_it() {
     assert_eq!(game.world.block(pos[0], pos[1], pos[2]), tnt);
     assert_eq!(game.held().map(|s| s.damage), Some(0));
     assert!(events.is_empty(), "no game event, got {events:?}");
+    assert_eq!(
+        game.audio
+            .heard
+            .get("minecraft:item.flintandsteel.use")
+            .copied()
+            .unwrap_or(0),
+        0,
+        "refused click plays no ignite sound"
+    );
 
     // A `can_break` naming TNT lets the same click prime it: the block goes,
     // the fuse event names the player, and the flint and steel wears by one.
@@ -110,6 +119,15 @@ fn an_adventure_click_primes_tnt_only_with_a_can_break_that_names_it() {
     assert_eq!(
         events,
         vec![("minecraft:prime_fuse", [2.5, 4.5, 2.5], Some(Who::Player))]
+    );
+    assert_eq!(
+        game.audio
+            .heard
+            .get("minecraft:item.flintandsteel.use")
+            .copied()
+            .unwrap_or(0),
+        1,
+        "accepted click plays flint-and-steel ignite sound"
     );
 }
 

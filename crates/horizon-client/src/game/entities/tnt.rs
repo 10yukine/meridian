@@ -403,7 +403,17 @@ impl Game<'_> {
         });
         self.process_level_events()?;
         self.swing_arm();
-        if item == "minecraft:flint_and_steel" {
+        let fire_charge = item != "minecraft:flint_and_steel";
+        let sound = horizon_client::items::fire_starter_sound(fire_charge);
+        let pitch =
+            horizon_client::items::fire_starter_pitch(fire_charge, &mut self.world.random);
+        let at = [
+            f64::from(pos.x) + 0.5,
+            f64::from(pos.y) + 0.5,
+            f64::from(pos.z) + 0.5,
+        ];
+        self.audio.play(sound, Some(at), 1.0, pitch);
+        if !fire_charge {
             self.damage_held(1);
         } else {
             self.consume_held();
