@@ -1463,6 +1463,37 @@ fn honey_block_is_sturdy_on_all_faces() {
     }
 }
 
+/// `BaseFireBlock.canBePlacedAt` (26.4): reject positions outside valid world bounds.
+#[test]
+fn fire_cannot_be_placed_outside_valid_bounds() {
+    let mut w = world!();
+    let stone = w.id("stone", &[]);
+    w.put(BlockPos::new(0, 0, 0), stone);
+    assert!(w.b().fire_can_be_placed_at(
+        &mut w.level,
+        &mut w.ticks,
+        BlockPos::new(0, 1, 0),
+        Direction::North,
+    ));
+
+    let top = w.level.max_y();
+    w.put(BlockPos::new(0, top - 1, 0), stone);
+    assert!(!w.b().fire_can_be_placed_at(
+        &mut w.level,
+        &mut w.ticks,
+        BlockPos::new(0, top, 0),
+        Direction::North,
+    ));
+
+    w.put(BlockPos::new(30_000_000, 0, 0), stone);
+    assert!(!w.b().fire_can_be_placed_at(
+        &mut w.level,
+        &mut w.ticks,
+        BlockPos::new(30_000_000, 1, 0),
+        Direction::North,
+    ));
+}
+
 #[test]
 fn stairs_form_corners() {
     let mut w = world!();
