@@ -952,7 +952,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             }
             Class::Path => {
                 if !self.can_survive(default, pos) {
-                    Some(b.default_of(n.dirt))
+                    Some(b.default_of(b.data(default).link.unwrap_or(n.dirt)))
                 } else {
                     sup!()
                 }
