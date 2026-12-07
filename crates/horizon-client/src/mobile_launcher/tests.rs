@@ -3909,3 +3909,25 @@ fn desktop_game_settings_hides_android_refresh_rate() {
         "Android Refresh Rate row must stay hidden on desktop"
     );
 }
+
+#[test]
+fn desktop_copy_avoids_phone_and_android_wording() {
+    assert!(super::settings::game_option_description(2, true).contains("one-click"));
+    assert!(!super::settings::game_option_description(2, true).contains("tap"));
+    assert!(super::settings::game_option_description(2, false).contains("one-tap"));
+
+    assert!(!super::settings::game_option_description(6, true).contains("battery"));
+    assert!(super::settings::game_option_description(6, false).contains("battery"));
+
+    assert_eq!(
+        super::settings::diagnostics_status_for(&Ok("diag.zip".into()), true),
+        ("Saved diag.zip".into(), true)
+    );
+    assert_eq!(
+        super::settings::diagnostics_status_for(&Ok("diag.zip".into()), false),
+        ("Shared diag.zip".into(), true)
+    );
+
+    assert!(!super::updates::no_release_message(true).contains("Android"));
+    assert!(super::updates::no_release_message(false).contains("Android"));
+}

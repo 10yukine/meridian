@@ -26,7 +26,7 @@ impl MobileLauncher {
                 action = None;
                 tr("Checking for updates…").to_owned()
             }
-            State::NoRelease => tr("There is no published Android release yet.").to_owned(),
+            State::NoRelease => tr(no_release_message(self.desktop)).to_owned(),
             State::UpToDate => tr("This launcher is up to date.").to_owned(),
             State::Unavailable(error) => tr(&error).to_owned(),
             State::Available(offer) => {
@@ -93,5 +93,13 @@ impl MobileLauncher {
                 label,
             );
         }
+    }
+}
+
+pub(super) fn no_release_message(desktop: bool) -> &'static str {
+    if desktop {
+        "There is no published release yet."
+    } else {
+        "There is no published Android release yet."
     }
 }

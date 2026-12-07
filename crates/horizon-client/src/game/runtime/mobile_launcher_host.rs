@@ -650,10 +650,12 @@ impl Host {
                 if path.to_str().is_some_and(android_runtime::share_file) {
                     Ok(name)
                 } else {
-                    Err(
-                        horizon_client::launcher_backend::i18n::tr("Couldn't open the share sheet")
-                            .into(),
-                    )
+                    Err(horizon_client::launcher_backend::i18n::tr(if cfg!(windows) {
+                        "Couldn't open the folder"
+                    } else {
+                        "Couldn't open the share sheet"
+                    })
+                    .into())
                 }
             }
             Err(error) => Err(error),
@@ -962,10 +964,12 @@ impl Host {
                 if android_runtime::share_file(&path_str) {
                     Ok(format!("Exported: {name}"))
                 } else {
-                    Err(
-                        horizon_client::launcher_backend::i18n::tr("Couldn't open the share sheet")
-                            .into(),
-                    )
+                    Err(horizon_client::launcher_backend::i18n::tr(if cfg!(windows) {
+                        "Couldn't open the folder"
+                    } else {
+                        "Couldn't open the share sheet"
+                    })
+                    .into())
                 }
             }
             Err(e) => Err(e),
