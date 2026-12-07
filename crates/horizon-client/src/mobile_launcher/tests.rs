@@ -3786,7 +3786,7 @@ fn desktop_shell_puts_things_where_pc_launchers_do() {
 }
 
 /// R1: Profiles > Packs, Profiles > Shaders and Settings > Files fit the PC's 1024x576 dp page, and
-/// a PC has no Native Build row (a `.mnbundle` swaps the Android library).
+/// a PC has neither Native Build (`.mnbundle` swaps the Android library) nor Import Touch Layout.
 #[test]
 fn desktop_pack_shader_and_file_pages_fit_without_overlap() {
     let root = tempfile::tempdir().unwrap();
@@ -3838,6 +3838,10 @@ fn desktop_pack_shader_and_file_pages_fit_without_overlap() {
     assert!(
         !ids.contains(&ButtonId::ImportFile(ImportKind::NativeBundle)),
         "no Native Build row on a PC"
+    );
+    assert!(
+        !ids.contains(&ButtonId::ImportFile(ImportKind::TouchLayout)),
+        "no Import Touch Layout row on a PC"
     );
 }
 
