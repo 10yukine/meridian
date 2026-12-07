@@ -66,7 +66,8 @@ impl FabricSkyLayer {
     }
 
     /// Parses one FabricSkyBoxes JSON file and its target dimension numbers (`0`, `-1`, `1`).
-    /// An empty world list means the layer applies to every dimension.
+    /// An empty or absent world list means the layer applies to every dimension; a non-empty list
+    /// naming only unsupported dimensions returns `None` so callers skip the layer.
     pub fn parse_with_worlds(file: &str, text: &str) -> Option<(Self, Vec<i32>)> {
         let root = Json::parse(text).ok()?;
         let schema = as_i32(root.get("schemaVersion")?)?;
@@ -144,11 +145,19 @@ impl FabricSkyLayer {
             .map_or(1.0, |ticks| ticks / 20.0);
 
         let conditions = root.get("conditions");
-        let worlds = conditions
+        let worlds = match conditions
             .and_then(|c| c.get("worlds"))
             .and_then(Json::as_array)
-            .map(parse_worlds)
-            .unwrap_or_default();
+        {
+            Some(arr) if !arr.is_empty() => {
+                let parsed = parse_worlds(arr);
+                if parsed.is_empty() {
+                    return None;
+                }
+                parsed
+            }
+            _ => Vec::new(),
+        };
         let weather = conditions
             .and_then(|c| c.get("weather"))
             .map(parse_weather)
@@ -613,5 +622,49 @@ mod tests {
         assert_eq!(overworld.len(), 2);
         assert_eq!(overworld[0].file, "assets/fabricskyboxes/sky/a.json");
         assert_eq!(overworld[1].file, "assets/fabricskyboxes/sky/b.json");
+    }
+
+    #[test]
+    fn modded_only_worlds_list_is_skipped_instead_of_all_dimensions() {
+        let modded_json = r#"{"schemaVersion":2,"type":"single-sprite-square-textured","textures":"fabricskyboxes:sky/m.png","conditions":{"worlds":["twilightforest:twilight_forest"]}}"#;
+        assert!(
+            FabricSkyLayer::parse_with_worlds("assets/fabricskyboxes/sky/modded.json", modded_json)
+                .is_none()
+        );
+
+        let mut files = BTreeMap::new();
+        files.insert(
+            "assets/fabricskyboxes/sky/modded.json".to_owned(),
+            Resource::bytes(modded_json.as_bytes().to_vec()),
+        );
+        files.insert(
+            "assets/fabricskyboxes/sky/mixed.json".to_owned(),
+            Resource::bytes(
+                br#"{"schemaVersion":2,"type":"single-sprite-square-textured","textures":"fabricskyboxes:sky/x.png","conditions":{"worlds":["twilightforest:twilight_forest","minecraft:the_end"]}}"#
+                    .to_vec(),
+            ),
+        );
+        files.insert(
+            "assets/fabricskyboxes/sky/empty.json".to_owned(),
+            Resource::bytes(
+                br#"{"schemaVersion":2,"type":"single-sprite-square-textured","textures":"fabricskyboxes:sky/e.png","conditions":{"worlds":[]}}"#
+                    .to_vec(),
+            ),
+        );
+        for png in ["m.png", "x.png", "e.png"] {
+            files.insert(
+                format!("assets/fabricskyboxes/sky/{png}"),
+                Resource::bytes(b"png".to_vec()),
+            );
+        }
+
+        let scanned = scan(&ResourceSource::indexed(files));
+        assert_eq!(scanned[&0].len(), 1);
+        assert_eq!(scanned[&0][0].file, "assets/fabricskyboxes/sky/empty.json");
+        assert_eq!(scanned[&-1].len(), 1);
+        assert_eq!(scanned[&-1][0].file, "assets/fabricskyboxes/sky/empty.json");
+        assert_eq!(scanned[&1].len(), 2);
+        assert_eq!(scanned[&1][0].file, "assets/fabricskyboxes/sky/empty.json");
+        assert_eq!(scanned[&1][1].file, "assets/fabricskyboxes/sky/mixed.json");
     }
 }
