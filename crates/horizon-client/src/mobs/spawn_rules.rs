@@ -499,12 +499,16 @@ fn placement_predicate<L: SpawnLevel>(
         }
         S::Slime => slime_rules(s, l, reason, random, x, y, z),
         S::Stray => {
-            let mut sky = y + 1;
-            while name(l, x, sky, z) == "minecraft:powder_snow" {
-                sky += 1;
+            let can_spawn = monster_rules(s, l, reason, random, x, y, z);
+            if l.biome_tag("minecraft:spawns_cold_variants_underground", x, y, z) {
+                can_spawn
+            } else {
+                let mut sky = y + 1;
+                while name(l, x, sky, z) == "minecraft:powder_snow" {
+                    sky += 1;
+                }
+                can_spawn && (is_spawner(reason) || can_see_sky(l, x, sky - 1, z))
             }
-            monster_rules(s, l, reason, random, x, y, z)
-                && (is_spawner(reason) || can_see_sky(l, x, sky - 1, z))
         }
         S::Strider => {
             let mut up = y + 1;
@@ -1071,6 +1075,38 @@ mod mod_spawn_rule_tests {
         assert_eq!(
             level.data.heightmap("ruby:undeclared"),
             "MOTION_BLOCKING_NO_LEAVES"
+        );
+    }
+
+    #[test]
+    fn stray_spawns_underground_only_in_cold_variants_underground_biome() {
+        let mut level = Flat::new(&[]);
+        level.sky = 0;
+        level.block = 0;
+        level.biome_tags.clear();
+        let check = |lvl: &Flat, reason: Reason| {
+            check_spawn_rules(
+                "minecraft:stray",
+                Species::Stray,
+                lvl,
+                reason,
+                &mut LegacyRandom::new(7),
+                [0, 1, 0],
+            )
+        };
+        assert!(!check(&level, Reason::Natural), "underground needs tag");
+        assert!(check(&level, Reason::Spawner), "spawner ignores sky");
+
+        level.biome_tags.push("minecraft:spawns_cold_variants_underground");
+        assert!(
+            check(&level, Reason::Natural),
+            "spawns_cold_variants_underground allows underground natural spawn"
+        );
+
+        level.block = 15;
+        assert!(
+            !check(&level, Reason::Natural),
+            "still respects monster light requirements"
         );
     }
 }
