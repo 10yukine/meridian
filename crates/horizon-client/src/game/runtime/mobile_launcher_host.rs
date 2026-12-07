@@ -1207,12 +1207,19 @@ impl ApplicationHandler for Host {
             self.started.elapsed().as_millis()
         );
         let attributes = Window::default_attributes().with_title("Meridian");
-        // A PC's window (R1): 1280x720, never smaller than 960x600.
+        // A PC's window (R1): 1280x720, never smaller than 960x600, with Meridian's icon from the
+        // embedded Windows resource (`packaging/windows/exe.rs`, ordinal 1).
         #[cfg(windows)]
-        let attributes = attributes
-            .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 720.0))
-            .with_min_inner_size(winit::dpi::LogicalSize::new(960.0, 600.0))
-            .with_resizable(true);
+        let attributes = {
+            use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
+            let icon = winit::window::Icon::from_resource(1, None).ok();
+            attributes
+                .with_window_icon(icon.clone())
+                .with_taskbar_icon(icon)
+                .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 720.0))
+                .with_min_inner_size(winit::dpi::LogicalSize::new(960.0, 600.0))
+                .with_resizable(true)
+        };
         let made = event_loop
             .create_window(attributes)
             .map_err(Into::into)
