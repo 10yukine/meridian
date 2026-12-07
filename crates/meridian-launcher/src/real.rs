@@ -69,6 +69,18 @@ struct Identity {
 }
 
 impl Identity {
+    /// A saved Microsoft account whose startup refresh failed (offline at launch) and that no one
+    /// has retried: Play and the capes page restart it instead of staying dead until a relaunch.
+    fn needs_restore_retry(&self) -> bool {
+        self.session.is_none()
+            && matches!(self.sign_in, SignIn::Failed(_))
+            && self
+                .shelf
+                .active
+                .and_then(|i| self.shelf.entries.get(i))
+                .is_some_and(|entry| matches!(entry, Remembered::Microsoft { .. }))
+    }
+
     fn commit(&mut self, shelf: Shelf, path: Option<&Path>) -> Result<(), String> {
         if let Some(path) = path {
             shelf.save(path).map_err(|_| remembered::SAVE_ERROR)?;
@@ -674,6 +686,14 @@ impl Backend for Real {
         }
     }
 
+    fn retry_sign_in(&mut self) -> bool {
+        let retry = self.identity.lock().unwrap().needs_restore_retry();
+        if retry {
+            self.restore_active();
+        }
+        retry
+    }
+
     fn setup(&self) -> Setup {
         self.setup.lock().unwrap().clone()
     }
@@ -924,18 +944,7 @@ impl Backend for Real {
     }
 
     fn load_capes(&mut self) {
-        let retry_restore = {
-            let identity = self.identity.lock().unwrap();
-            identity.session.is_none()
-                && matches!(identity.sign_in, SignIn::Failed(_))
-                && identity
-                    .shelf
-                    .active
-                    .and_then(|i| identity.shelf.entries.get(i))
-                    .is_some_and(|entry| matches!(entry, Remembered::Microsoft { .. }))
-        };
-        if retry_restore {
-            self.restore_active();
+        if self.retry_sign_in() {
             return;
         }
         if matches!(self.capes(), CapeState::Loading) {
@@ -1809,6 +1818,35 @@ mod account_tests {
         assert_eq!(backend.capes(), CapeState::Idle);
         drop(backend);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_a_failed_microsoft_restore_without_a_session_is_retried() {
+        let microsoft = Remembered::Microsoft {
+            refresh_token: "fixture".into(),
+            profile: None,
+        };
+        let mut identity = Identity::default();
+        identity.shelf.entries.push(microsoft);
+        identity.shelf.entries.push(Remembered::Offline {
+            name: "Steve".into(),
+        });
+        identity.shelf.active = Some(0);
+        identity.sign_in = SignIn::Failed("offline".into());
+        assert!(identity.needs_restore_retry());
+        identity.sign_in = SignIn::Starting;
+        assert!(!identity.needs_restore_retry());
+        identity.sign_in = SignIn::Failed("offline".into());
+        identity.shelf.active = Some(1);
+        assert!(!identity.needs_restore_retry());
+        identity.shelf.active = Some(0);
+        identity.session = Some(Session::Ely(
+            serde_json::from_str(
+                r#"{"name":"n","uuid":"u","token":"t","client":"c"}"#,
+            )
+            .unwrap(),
+        ));
+        assert!(!identity.needs_restore_retry());
     }
 
     #[test]

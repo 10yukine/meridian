@@ -1144,6 +1144,11 @@ impl MobileLauncher {
         }
     }
 
+    /// Restarts a sign-in that failed at launch; see [`Backend::retry_sign_in`].
+    pub fn retry_sign_in(&mut self) -> bool {
+        self.backend.retry_sign_in()
+    }
+
     pub fn play_appearance_sync(&self) -> AppearanceSync {
         if self.play_with_last_appearance {
             AppearanceSync::Idle

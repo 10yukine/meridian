@@ -41,6 +41,8 @@ const PAD_SPEED: f64 = 1100.0;
 const PAD_DEADZONE: f32 = 0.25;
 /// A brief grace for a nearly finished cache. A longer wait costs more than an uncached start.
 const MAX_FILE_WAIT: Duration = Duration::from_secs(1);
+/// How long Play waits for a sign-in it restarted before it says why it can't start.
+const PLAY_SIGN_IN_WAIT: Duration = Duration::from_secs(30);
 /// How far a finger moves, in UI pixels, before it scrolls instead of tapping (Android's touch
 /// slop is 8 dp).
 const DRAG: f64 = 8.0;
@@ -128,6 +130,9 @@ struct Host {
     staged_open: Option<(files::StagedFile, std::path::PathBuf)>,
     file_transfer: Option<FileTransferJob>,
     play_requested_at: Option<Instant>,
+    /// Play was pressed while the account's sign-in had failed (no network at launch): it was
+    /// restarted, and Play goes on when it's ready.
+    play_pending: Option<Instant>,
     /// The game, while it plays: the launcher's window is hidden until it ends (a PC).
     #[cfg(windows)]
     child: Option<std::process::Child>,
@@ -216,6 +221,7 @@ pub fn run(root: &std::path::Path) -> Result<bool> {
         staged_open: None,
         file_transfer: None,
         play_requested_at: None,
+        play_pending: None,
         #[cfg(windows)]
         child: None,
         #[cfg(windows)]
@@ -348,6 +354,8 @@ impl Host {
         if self.play_requested_at.is_some() {
             return;
         }
+        // Any click means the player moved on from the wait for sign-in.
+        self.play_pending = None;
         match self.with_ui(|screen, ui| screen.click(ui)) {
             Some(Action::Play) => {
                 if self.file_transfer.is_some()
@@ -984,9 +992,18 @@ impl Host {
         let backend = self.screen.backend();
         let session = match backend.game_session() {
             Ok(session) => session,
-            // The online account isn't ready yet: the launcher says so and stays.
+            // The online account isn't ready: a failed start-up sign-in is restarted and Play
+            // goes on when it's done (`poll_play_pending`); otherwise the note says why.
             Err(error) => {
                 eprintln!("Meridian: not playing yet: {error}");
+                let i18n = horizon_client::launcher_backend::i18n::tr;
+                if self.screen.retry_sign_in() {
+                    self.play_pending = Some(Instant::now());
+                    self.screen.note(i18n("Signing in… Play starts when it's ready."));
+                } else {
+                    self.screen.note(i18n(&error));
+                }
+                self.dirty = true;
                 return;
             }
         };
@@ -1016,6 +1033,31 @@ impl Host {
             }
             Err(error) => eprintln!("Meridian: could not hand the game its profile: {error}"),
         }
+    }
+
+    /// Play waiting on a restarted sign-in: goes on once there is a session, and says why if the
+    /// sign-in ends without one or takes over `PLAY_SIGN_IN_WAIT`.
+    fn poll_play_pending(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(at) = self.play_pending else { return };
+        let backend = self.screen.backend();
+        let Err(error) = backend.game_session() else {
+            self.play_pending = None;
+            self.hand_off(event_loop);
+            return;
+        };
+        let sign_in = backend.sign_in();
+        let starting = matches!(sign_in, horizon_client::launcher_backend::SignIn::Starting);
+        if starting && at.elapsed() < PLAY_SIGN_IN_WAIT {
+            return;
+        }
+        self.play_pending = None;
+        let reason = match sign_in {
+            horizon_client::launcher_backend::SignIn::Failed(reason) => reason,
+            _ => error,
+        };
+        self.screen
+            .note(horizon_client::launcher_backend::i18n::tr(&reason));
+        self.dirty = true;
     }
 
     /// Starts the game as this executable again (no arguments, `HORIZON_RESOURCES` set: it plays),
@@ -1410,6 +1452,7 @@ impl ApplicationHandler for Host {
         self.dirty |= self.screen.poll();
         self.poll_diagnostics_export();
         self.poll_file_transfer();
+        self.poll_play_pending(event_loop);
         self.pad_input(event_loop, seconds);
         self.prepare_game_files();
         if self.shown && !self.runtime_warmed {
@@ -1482,6 +1525,7 @@ impl ApplicationHandler for Host {
             .is_some_and(|at| at.elapsed() < Duration::from_secs(1));
         let working = self.screen.moving()
             || self.play_requested_at.is_some()
+            || self.play_pending.is_some()
             || matches!(self.game_files, GameFiles::Writing(_))
             || self.diagnostics_export.is_some()
             || self.pending_import.is_some()

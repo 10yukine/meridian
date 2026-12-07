@@ -435,6 +435,11 @@ pub trait Backend: Send {
     fn game_session(&self) -> Result<Option<GameSession>, String> {
         Ok(None)
     }
+    /// Restarts a sign-in that failed at launch (no network then): true when one was started, so
+    /// `sign_in` is `Starting` again. Backends without one keep this.
+    fn retry_sign_in(&mut self) -> bool {
+        false
+    }
     fn setup(&self) -> Setup;
     /// Starts warming the platform runtime (for example, Android OpenJDK) in the background
     /// before Install is tapped.
