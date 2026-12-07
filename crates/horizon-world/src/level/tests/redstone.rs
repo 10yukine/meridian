@@ -1612,6 +1612,50 @@ fn leaves_count_their_distance_from_a_log_and_decay_only_at_seven() {
     }
 }
 
+/// `LeavesBlock.updateShape` & `LeavesBlock.tick` (26.4): do not schedule a
+/// distance tick when `DISTANCE` already matches, and skip `setBlockAndUpdate`
+/// when `updateDistance` produces an unchanged state.
+#[test]
+fn leaves_skip_redundant_distance_tick_and_update() {
+    use horizon_core::ticks::TickPriority;
+
+    let mut w = world!();
+    let log = w.id("oak_log", &[]);
+    let leaf = w.id("oak_leaves", &[("distance", "1"), ("persistent", "false")]);
+    let observer = w.id("observer", &[("facing", "west")]);
+    let leaf_pos = BlockPos::new(1, 5, 0);
+    let observer_pos = BlockPos::new(2, 5, 0);
+    w.put(BlockPos::new(0, 5, 0), log);
+    w.put(leaf_pos, leaf);
+    w.put(observer_pos, observer);
+
+    let leaf_block = w.b().block(leaf);
+    let observer_block = w.b().block(observer);
+    w.set(BlockPos::new(1, 6, 0), log);
+    assert!(
+        !w.ticks.has_block_tick(leaf_pos, leaf_block),
+        "already at distance 1; updateShape must not schedule a distance tick"
+    );
+
+    w.ticks
+        .schedule_block(w.level.time, leaf_pos, leaf_block, 1, TickPriority::Normal);
+    w.tick();
+    assert!(
+        !w.ticks.has_block_tick(observer_pos, observer_block),
+        "unchanged leaves tick must skip setBlockAndUpdate"
+    );
+
+    w.put(BlockPos::new(0, 5, 0), w.b().air());
+    w.put(BlockPos::new(1, 6, 0), w.b().air());
+    w.ticks
+        .schedule_block(w.level.time, leaf_pos, leaf_block, 1, TickPriority::Normal);
+    w.tick();
+    assert!(
+        w.ticks.has_block_tick(observer_pos, observer_block),
+        "changing distance still triggers setBlockAndUpdate"
+    );
+}
+
 /// `BaseRailBlock.updateDir` and `BaseRailBlock.neighborChanged` return before
 /// touching the rail on a client: a client shows the shape and existence the
 /// server sent, and only the server bends, drops or powers a rail.

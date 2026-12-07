@@ -219,7 +219,9 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 Class::FrostedIce => self.frosted_ice_tick(pos, state),
                 Class::Leaves => {
                     let next = self.leaves_update_distance(state, pos);
-                    self.set_block_and_update(pos, next);
+                    if next != state {
+                        self.set_block_and_update(pos, next);
+                    }
                 }
                 // LecternBlock.tick: the page-turn pulse ends.
                 Class::Lectern => {
