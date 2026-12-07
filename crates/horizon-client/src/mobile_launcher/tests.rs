@@ -3874,3 +3874,303 @@ fn shader_empty_labels_name_shader_packs() {
         "No packs matched."
     );
 }
+
+#[test]
+fn desktop_game_settings_hides_android_refresh_rate() {
+    let size = [1024, 576];
+    let mut l = MobileLauncher::new(Box::new(StubBackend {
+        accounts: vec![Account::Offline {
+            name: "Steve".into(),
+        }],
+        active: Some(0),
+        setup: Setup::Ready,
+        ..StubBackend::default()
+    }));
+    click_button(&mut l, size, ButtonId::OpenSettings);
+    click_button(&mut l, size, ButtonId::SelectSettingsTab(SettingsTab::Game));
+    let ids = |l: &MobileLauncher| -> Vec<ButtonId> {
+        with_ui(size, (0.0, 0.0), |ui| {
+            l.layout(&mut Canvas::Hit(ui))
+                .into_iter()
+                .map(|h| h.id)
+                .collect()
+        })
+    };
+    let mobile_ids = ids(&l);
+    assert!(mobile_ids.contains(&ButtonId::ToggleGameOption(6)));
+    assert!(mobile_ids.contains(&ButtonId::ToggleGameOption(7)));
+
+    l.set_desktop(true);
+    assert_hits_fit_without_overlap(&l, size, "desktop settings game");
+    let desktop_ids = ids(&l);
+    assert!(desktop_ids.contains(&ButtonId::ToggleGameOption(6)));
+    assert!(
+        !desktop_ids.contains(&ButtonId::ToggleGameOption(7)),
+        "Android Refresh Rate row must stay hidden on desktop"
+    );
+}
+
+#[test]
+fn desktop_copy_avoids_phone_and_android_wording() {
+    assert!(super::settings::game_option_description(2, true).contains("one-click"));
+    assert!(!super::settings::game_option_description(2, true).contains("tap"));
+    assert!(super::settings::game_option_description(2, false).contains("one-tap"));
+
+    assert!(!super::settings::game_option_description(6, true).contains("battery"));
+    assert!(super::settings::game_option_description(6, false).contains("battery"));
+
+    assert_eq!(
+        super::settings::diagnostics_status_for(&Ok("diag.zip".into()), true),
+        ("Saved diag.zip".into(), true)
+    );
+    assert_eq!(
+        super::settings::diagnostics_status_for(&Ok("diag.zip".into()), false),
+        ("Shared diag.zip".into(), true)
+    );
+
+    assert!(!super::updates::no_release_message(true).contains("Android"));
+    assert!(super::updates::no_release_message(false).contains("Android"));
+}
+
+#[test]
+fn profiles_tab_bar_keeps_active_tools_visible_on_shrink_and_avoids_squished_selector() {
+    let profiles: Vec<Profile> = std::iter::once(Profile {
+        id: VANILLA.into(),
+        name: "Vanilla".into(),
+        description: String::new(),
+        mods: 0,
+        size: 0,
+        worlds: 0,
+        state: ProfileState::Installed,
+    })
+    .chain((1..=5).map(|n| Profile {
+        id: format!("profile-{n}"),
+        name: format!("Profile {n}"),
+        description: String::new(),
+        mods: 0,
+        size: 0,
+        worlds: 0,
+        state: ProfileState::Installed,
+    }))
+    .collect();
+    let mut l = MobileLauncher::new(Box::new(StubBackend {
+        accounts: vec![Account::Offline {
+            name: "Steve".into(),
+        }],
+        active: Some(0),
+        setup: Setup::Ready,
+        profiles,
+        selected_profile: "profile-5".into(),
+        ..StubBackend::default()
+    }));
+    l.set_desktop(true);
+
+    let wide = [1400, 720];
+    click_button(&mut l, wide, ButtonId::OpenMods);
+    shown(&l, wide);
+
+    let narrow = [819, 460];
+    assert_hits_fit_without_overlap(&l, narrow, "desktop profiles shrunk");
+    let hits = with_ui(narrow, (0.0, 0.0), |ui| l.layout(&mut Canvas::Hit(ui)));
+    let del = hits
+        .iter()
+        .find(|h| h.id == ButtonId::DeleteTabProfile)
+        .expect("active profile Delete button must remain visible when shrunk");
+    assert!(
+        del.w >= 29.0,
+        "Delete button should not be clipped off after window shrink (got w={})",
+        del.w
+    );
+
+    let mods_tab = hits
+        .iter()
+        .find(|h| h.id == ButtonId::SelectProfileContent(ProfileContent::Mods))
+        .unwrap();
+    let shaders_tab = hits
+        .iter()
+        .find(|h| h.id == ButtonId::SelectProfileContent(ProfileContent::Shaders))
+        .unwrap();
+    assert!(
+        (shaders_tab.x + shaders_tab.w) - mods_tab.x >= 170.0,
+        "Mods/Packs/Shaders selector should wrap to full width rather than squishing Shaders"
+    );
+}
+
+#[test]
+fn desktop_density_fits_1024x576_page() {
+    assert_eq!(super::desktop_density(1024, 576), 1.0);
+    assert_eq!(super::desktop_density(1280, 720), 1.25);
+    assert!((super::desktop_density(1920, 1009) - (1009.0 / 576.0)).abs() < 1e-6);
+    assert_eq!(super::desktop_density(1920, 1080), 1.875);
+}
+
+#[test]
+fn desktop_drag_rotates_skin_and_scrolls_cape_strip_and_profile_tabs() {
+    let profiles: Vec<Profile> = std::iter::once(Profile {
+        id: VANILLA.into(),
+        name: "Vanilla".into(),
+        description: String::new(),
+        mods: 0,
+        size: 0,
+        worlds: 0,
+        state: ProfileState::Installed,
+    })
+    .chain((1..=20).map(|n| Profile {
+        id: format!("profile-{n}"),
+        name: format!("Long Profile Name {n}"),
+        description: String::new(),
+        mods: 0,
+        size: 0,
+        worlds: 0,
+        state: ProfileState::Installed,
+    }))
+    .collect();
+    let mut l = MobileLauncher::new(Box::new(StubBackend {
+        accounts: vec![Account::Microsoft {
+            name: "Player".into(),
+        }],
+        active: Some(0),
+        setup: Setup::Ready,
+        profiles,
+        capes: (0..12)
+            .map(|n| Cape {
+                id: format!("cape-{n}"),
+                name: format!("Cape {n}"),
+                url: None,
+                active: false,
+            })
+            .collect(),
+        ..StubBackend::default()
+    }));
+    l.set_desktop(true);
+    let size = [1280, 720];
+
+    click_button(&mut l, size, ButtonId::OpenSkins);
+    shown(&l, size);
+    let (sx, sy, sw, sh) = l.skin_drag_bounds.get().unwrap();
+    let yaw0 = l.skin_yaw;
+    let pitch0 = l.skin_pitch;
+    l.drag_from((sx + sw * 0.5, sy + sh * 0.5));
+    l.scroll(60.0, 20.0);
+    assert!(l.skin_yaw > yaw0);
+    assert!(l.skin_pitch > pitch0);
+
+    let ((cx, cy, cw, ch), cape_max) = l.cape_strip_bounds.get().unwrap();
+    assert!(cape_max > 0.0);
+    let yaw1 = l.skin_yaw;
+    l.drag_from((cx + cw * 0.5, cy + ch * 0.5));
+    l.scroll(-80.0, 0.0);
+    assert!(l.cape_scroll.get() > 0.0);
+    assert_eq!(l.skin_yaw, yaw1);
+
+    click_button(&mut l, size, ButtonId::OpenMods);
+    let tab_pt = with_ui(size, (0.0, 0.0), |ui| {
+        let hits = l.layout(&mut Canvas::Hit(ui));
+        let tab = hits
+            .iter()
+            .find(|h| h.id == ButtonId::ModManagerPickProfile(0))
+            .unwrap();
+        (tab.x + tab.w * 0.5, tab.y + tab.h * 0.5)
+    });
+    assert!(l.scroll_max.get() > 0);
+    l.drag_from(tab_pt);
+    l.scroll(-80.0, 0.0);
+    assert!(l.tab_scroll.get() > 0.0);
+}
+
+#[test]
+fn desktop_pagination_shows_prev_next_arrows_and_wheel_pages_accounts() {
+    let info = |i: usize| ModInfo {
+        id: format!("mod-{i}"),
+        name: format!("Mod {i}"),
+        description: String::new(),
+        version: "1.0.0".into(),
+        size: 1_000,
+    };
+    let mut profiles = StubBackend::default().profiles;
+    profiles.push(Profile {
+        id: "pack".into(),
+        name: "Pack".into(),
+        description: String::new(),
+        mods: 25,
+        size: 1_000_000,
+        worlds: 0,
+        state: ProfileState::Installed,
+    });
+    let accounts: Vec<Account> = (0..20)
+        .map(|i| Account::Offline {
+            name: format!("Player{i}"),
+        })
+        .collect();
+    let mut l = MobileLauncher::new(Box::new(StubBackend {
+        accounts,
+        active: Some(0),
+        setup: Setup::Ready,
+        profiles,
+        selected_profile: "pack".into(),
+        mods: (100..125)
+            .map(|i| ProfileMod {
+                info: info(i),
+                enabled: true,
+                local: false,
+                builtin: false,
+            })
+            .collect(),
+        search: ModSearch::Done((0..25).map(info).collect()),
+        ..StubBackend::default()
+    }));
+    l.set_desktop(true);
+    let size = [1280, 720];
+
+    click_button(&mut l, size, ButtonId::OpenAccountSwitcher);
+    let account_ids = |l: &MobileLauncher| -> Vec<usize> {
+        shown(l, size)
+            .into_iter()
+            .filter_map(|id| match id {
+                ButtonId::RemoveAccount(i) => Some(i),
+                _ => None,
+            })
+            .collect()
+    };
+    let first_page = account_ids(&l);
+    assert!(!first_page.is_empty());
+    let ids = shown(&l, size);
+    assert!(ids.contains(&ButtonId::AccountsNext));
+    assert!(!ids.contains(&ButtonId::AccountsPrev));
+    assert_hits_fit_without_overlap(&l, size, "desktop accounts page 0");
+
+    let list_top = l.account_list_top.get().unwrap();
+    l.wheel((640.0, 20.0), -40.0);
+    assert_eq!(account_ids(&l), first_page);
+    l.wheel((640.0, list_top + 20.0), -40.0);
+    assert_ne!(account_ids(&l), first_page);
+    let ids = shown(&l, size);
+    assert!(ids.contains(&ButtonId::AccountsPrev));
+    assert_hits_fit_without_overlap(&l, size, "desktop accounts page 1");
+    while shown(&l, size).contains(&ButtonId::AccountsNext) {
+        click_button(&mut l, size, ButtonId::AccountsNext);
+    }
+    assert!(shown(&l, size).contains(&ButtonId::AccountsPrev));
+    l.wheel((640.0, list_top + 20.0), -40.0);
+    assert!(!shown(&l, size).contains(&ButtonId::AccountsNext));
+    while shown(&l, size).contains(&ButtonId::AccountsPrev) {
+        l.wheel((640.0, list_top + 20.0), 40.0);
+    }
+    assert_eq!(account_ids(&l), first_page);
+
+    click_button(&mut l, size, ButtonId::OpenMods);
+    let ids = shown(&l, size);
+    assert!(ids.contains(&ButtonId::ProfileModsNext) && ids.contains(&ButtonId::RegistryModsNext));
+    assert!(!ids.contains(&ButtonId::ProfileModsPrev) && !ids.contains(&ButtonId::RegistryModsPrev));
+    assert_hits_fit_without_overlap(&l, size, "desktop mods page 0");
+
+    click_button(&mut l, size, ButtonId::ProfileModsNext);
+    click_button(&mut l, size, ButtonId::RegistryModsNext);
+    let ids = shown(&l, size);
+    assert!(ids.contains(&ButtonId::ProfileModsPrev) && ids.contains(&ButtonId::RegistryModsPrev));
+    assert_hits_fit_without_overlap(&l, size, "desktop mods page 1");
+    click_button(&mut l, size, ButtonId::ProfileModsPrev);
+    click_button(&mut l, size, ButtonId::RegistryModsPrev);
+    let ids = shown(&l, size);
+    assert!(!ids.contains(&ButtonId::ProfileModsPrev) && !ids.contains(&ButtonId::RegistryModsPrev));
+}

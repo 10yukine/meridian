@@ -1182,11 +1182,19 @@ fn newest<'a>(index: &Index, project: &'a Project) -> Option<&'a Version> {
     index.installable(project, GAME)
 }
 
+fn missing_registry_project_error(id: &str, windows: bool) -> String {
+    if windows {
+        format!("{id} is not in the Meridian registry.")
+    } else {
+        format!("{id} is not in the Android-compatible registry.")
+    }
+}
+
 fn project<'a>(index: &'a Index, id: &str, kind: Kind) -> Result<&'a Project, String> {
     index
         .project(id)
         .filter(|p| p.kind == kind)
-        .ok_or_else(|| format!("{id} is not in the Android-compatible registry."))
+        .ok_or_else(|| missing_registry_project_error(id, cfg!(windows)))
 }
 
 fn resolve<'a>(
@@ -1747,5 +1755,14 @@ capabilities = [\"registries\"]
         let listed = store.list(true, Setup::Ready);
         assert_eq!(listed.iter().find(|p| p.id == id).unwrap().mods, 1);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn missing_registry_project_error_matches_platform() {
+        let win = missing_registry_project_error("sodium", true);
+        assert!(!win.contains("Android"));
+        assert!(win.contains("Meridian registry"));
+        let android = missing_registry_project_error("sodium", false);
+        assert_eq!(android, "sodium is not in the Android-compatible registry.");
     }
 }

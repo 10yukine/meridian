@@ -43,9 +43,12 @@ const PAD_DEADZONE: f32 = 0.25;
 const MAX_FILE_WAIT: Duration = Duration::from_secs(1);
 /// How long Play waits for a sign-in it restarted before it says why it can't start.
 const PLAY_SIGN_IN_WAIT: Duration = Duration::from_secs(30);
-/// How far a finger moves, in UI pixels, before it scrolls instead of tapping (Android's touch
-/// slop is 8 dp).
+/// How far a finger or mouse drag moves, in UI pixels, before it scrolls instead of tapping
+/// (Android's touch slop is 8 dp).
 const DRAG: f64 = 8.0;
+/// Synthetic [`Finger::id`] used while dragging with the left mouse button on Windows.
+#[cfg(windows)]
+const MOUSE_DRAG_ID: u64 = u64::MAX;
 
 /// The finger followed: where it went down and last was (physical pixels), and whether it has
 /// started scrolling, so it doesn't tap where it lifts.
@@ -242,13 +245,14 @@ pub fn run(root: &std::path::Path) -> Result<bool> {
     host.error.map_or(Ok(host.play), Err)
 }
 
-/// A PC lays the launcher out at 1024x576 dp and scales it to the window (1280x720 is 1.25, 1920x1080
-/// is 1.875), never below 1.25 of the display's own scale: the same page at any 16:9 size.
+/// A PC lays the launcher out at 1024x576 dp and scales it to the window (1024x576 is 1.0,
+/// 1280x720 is 1.25, 1920x1080 is 1.875): the same page at any 16:9 size.
 #[cfg(windows)]
-fn desktop_density(size: winit::dpi::PhysicalSize<u32>, scale: f64) {
-    let density = (size.width as f32 / 1024.0)
-        .min(size.height as f32 / 576.0)
-        .max(1.25 * scale as f32);
+fn desktop_density(size: winit::dpi::PhysicalSize<u32>) {
+    if size.width == 0 || size.height == 0 {
+        return;
+    }
+    let density = horizon_client::mobile_launcher::desktop_density(size.width, size.height);
     horizon_client::ui_theme::set_min_density(density);
     horizon_client::ui_theme::set_max_density(density);
 }
@@ -658,10 +662,12 @@ impl Host {
                 if path.to_str().is_some_and(android_runtime::share_file) {
                     Ok(name)
                 } else {
-                    Err(
-                        horizon_client::launcher_backend::i18n::tr("Couldn't open the share sheet")
-                            .into(),
-                    )
+                    Err(horizon_client::launcher_backend::i18n::tr(if cfg!(windows) {
+                        "Couldn't open the folder"
+                    } else {
+                        "Couldn't open the share sheet"
+                    })
+                    .into())
                 }
             }
             Err(error) => Err(error),
@@ -970,10 +976,12 @@ impl Host {
                 if android_runtime::share_file(&path_str) {
                     Ok(format!("Exported: {name}"))
                 } else {
-                    Err(
-                        horizon_client::launcher_backend::i18n::tr("Couldn't open the share sheet")
-                            .into(),
-                    )
+                    Err(horizon_client::launcher_backend::i18n::tr(if cfg!(windows) {
+                        "Couldn't open the folder"
+                    } else {
+                        "Couldn't open the share sheet"
+                    })
+                    .into())
                 }
             }
             Err(e) => Err(e),
@@ -1144,8 +1152,17 @@ impl Host {
         }
     }
 
-    /// A finger past [`DRAG`] scrolls the page by as much as it moves; one that didn't taps.
-    fn touch(&mut self, event_loop: &ActiveEventLoop, phase: TouchPhase, id: u64, at: (f64, f64)) {
+    /// A finger or mouse drag past [`DRAG`] scrolls the page by as much as it moves; one that
+    /// didn't clicks where it lifted. `clear_pointer` hides touch hover on lift while mouse release
+    /// keeps cursor hover at the pointer.
+    fn pointer_drag(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        phase: TouchPhase,
+        id: u64,
+        at: (f64, f64),
+        clear_pointer: bool,
+    ) {
         // The page follows the finger in the launcher's own units (dp).
         let density = f64::from(self.with_ui(|_, ui| ui.density));
         match (phase, &mut self.finger) {
@@ -1180,12 +1197,16 @@ impl Host {
                 if tapped {
                     self.click(event_loop);
                 }
-                // A lifted finger points at nothing, so nothing stays highlighted where it was.
-                self.pointer = (-1.0, -1.0);
+                if clear_pointer {
+                    // A lifted finger points at nothing, so nothing stays highlighted where it was.
+                    self.pointer = (-1.0, -1.0);
+                }
             }
             (TouchPhase::Cancelled, _) => {
                 self.finger = None;
-                self.pointer = (-1.0, -1.0);
+                if clear_pointer {
+                    self.pointer = (-1.0, -1.0);
+                }
             }
             _ => {}
         }
@@ -1226,6 +1247,24 @@ impl Host {
             self.click(event_loop);
         }
     }
+
+    /// Keeps a PC's pointer icon in step with what sits under it, including when a click, Esc,
+    /// wheel scroll or resize moves controls under a stationary mouse.
+    #[cfg(windows)]
+    fn sync_cursor(&mut self) {
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        let hand = self.with_ui(|screen, ui| screen.hovering(ui));
+        if hand != self.hand {
+            self.hand = hand;
+            window.set_cursor(if hand {
+                winit::window::CursorIcon::Pointer
+            } else {
+                winit::window::CursorIcon::Default
+            });
+        }
+    }
 }
 
 impl ApplicationHandler for Host {
@@ -1245,12 +1284,19 @@ impl ApplicationHandler for Host {
             self.started.elapsed().as_millis()
         );
         let attributes = Window::default_attributes().with_title("Meridian");
-        // A PC's window (R1): 1280x720, never smaller than 960x600.
+        // A PC's window (R1): 1280x720, never smaller than 960x600, with Meridian's icon from the
+        // embedded Windows resource (`packaging/windows/exe.rs`, ordinal 1).
         #[cfg(windows)]
-        let attributes = attributes
-            .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 720.0))
-            .with_min_inner_size(winit::dpi::LogicalSize::new(960.0, 600.0))
-            .with_resizable(true);
+        let attributes = {
+            use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
+            let icon = winit::window::Icon::from_resource(1, None).ok();
+            attributes
+                .with_window_icon(icon.clone())
+                .with_taskbar_icon(icon)
+                .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 720.0))
+                .with_min_inner_size(winit::dpi::LogicalSize::new(960.0, 600.0))
+                .with_resizable(true)
+        };
         let made = event_loop
             .create_window(attributes)
             .map_err(Into::into)
@@ -1277,7 +1323,7 @@ impl ApplicationHandler for Host {
                 #[cfg(not(windows))]
                 horizon_client::ui_theme::set_min_density(window.scale_factor() as f32);
                 #[cfg(windows)]
-                desktop_density(window.inner_size(), window.scale_factor());
+                desktop_density(window.inner_size());
                 window.request_redraw();
                 self.window = Some(window);
                 self.renderer = Some(renderer);
@@ -1309,12 +1355,16 @@ impl ApplicationHandler for Host {
                     r.resize(size.width, size.height);
                 }
                 #[cfg(windows)]
-                desktop_density(size, window.scale_factor());
+                {
+                    desktop_density(size);
+                    self.sync_cursor();
+                }
                 window.request_redraw();
             }
             #[cfg(windows)]
-            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                desktop_density(window.inner_size(), scale_factor);
+            WindowEvent::ScaleFactorChanged { .. } => {
+                desktop_density(window.inner_size());
+                self.sync_cursor();
                 window.request_redraw();
             }
             #[cfg(windows)]
@@ -1333,6 +1383,7 @@ impl ApplicationHandler for Host {
                     };
                     screen.wheel(ui.cursor, dy);
                 });
+                self.sync_cursor();
             }
             #[cfg(windows)]
             WindowEvent::DroppedFile(path) => {
@@ -1347,25 +1398,86 @@ impl ApplicationHandler for Host {
             WindowEvent::RedrawRequested => self.draw(),
             WindowEvent::CursorMoved { position, .. } => {
                 self.pointer = (position.x, position.y);
-                // A PC's pointer is a hand over what takes a click.
                 #[cfg(windows)]
                 {
-                    let hand = self.with_ui(|screen, ui| screen.hovering(ui));
-                    if hand != self.hand {
-                        self.hand = hand;
-                        window.set_cursor(if hand {
-                            winit::window::CursorIcon::Pointer
-                        } else {
-                            winit::window::CursorIcon::Default
-                        });
+                    if self
+                        .finger
+                        .as_ref()
+                        .is_some_and(|f| f.id == MOUSE_DRAG_ID)
+                    {
+                        self.pointer_drag(
+                            event_loop,
+                            TouchPhase::Moved,
+                            MOUSE_DRAG_ID,
+                            self.pointer,
+                            false,
+                        );
                     }
+                    // A PC's pointer is a hand over what takes a click.
+                    self.sync_cursor();
                 }
             }
+            #[cfg(windows)]
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                self.pointer_drag(
+                    event_loop,
+                    TouchPhase::Started,
+                    MOUSE_DRAG_ID,
+                    self.pointer,
+                    false,
+                );
+            }
+            #[cfg(windows)]
             WindowEvent::MouseInput {
                 state: ElementState::Released,
                 button: MouseButton::Left,
                 ..
-            } => self.click(event_loop),
+            } => {
+                if self
+                    .finger
+                    .as_ref()
+                    .is_some_and(|f| f.id == MOUSE_DRAG_ID)
+                {
+                    self.pointer_drag(
+                        event_loop,
+                        TouchPhase::Ended,
+                        MOUSE_DRAG_ID,
+                        self.pointer,
+                        false,
+                    );
+                } else {
+                    self.click(event_loop);
+                }
+                self.sync_cursor();
+            }
+            #[cfg(not(windows))]
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => {
+                self.click(event_loop);
+            }
+            #[cfg(windows)]
+            WindowEvent::Focused(false) => {
+                if self
+                    .finger
+                    .as_ref()
+                    .is_some_and(|f| f.id == MOUSE_DRAG_ID)
+                {
+                    self.pointer_drag(
+                        event_loop,
+                        TouchPhase::Cancelled,
+                        MOUSE_DRAG_ID,
+                        self.pointer,
+                        false,
+                    );
+                }
+            }
             // A finger is the pointer while it's down, and taps where it lifts unless it dragged.
             WindowEvent::Touch(Touch {
                 phase,
@@ -1375,7 +1487,7 @@ impl ApplicationHandler for Host {
             }) => {
                 self.pad_used = None;
                 self.pointer = (location.x, location.y);
-                self.touch(event_loop, phase, id, (location.x, location.y));
+                self.pointer_drag(event_loop, phase, id, (location.x, location.y), true);
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 // A PC's shortcuts: Esc closes what is open, Ctrl+V pastes (one line); no
@@ -1401,6 +1513,7 @@ impl ApplicationHandler for Host {
                 #[cfg(windows)]
                 if event.physical_key == PhysicalKey::Code(KeyCode::Escape) {
                     self.screen.escape();
+                    self.sync_cursor();
                     return;
                 }
                 match event.physical_key {

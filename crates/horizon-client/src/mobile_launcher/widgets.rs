@@ -78,6 +78,7 @@ pub(super) enum RailIcon {
     Settings,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct HitRect {
     pub id: ButtonId,
     pub x: f32,
@@ -845,6 +846,17 @@ pub(super) fn draw_icon_chevron(p: &mut Ui, cx: f32, cy: f32, sz: f32, col: u32,
             [cx + half_w, cy - half_h],
         ]
     };
+    let t = (sz * 0.20).clamp(1.3, 1.8);
+    stroke(p, pts[0], pts[1], t, col);
+    stroke(p, pts[1], pts[2], t, col);
+}
+
+pub(super) fn draw_icon_chevron_x(p: &mut Ui, cx: f32, cy: f32, sz: f32, col: u32, left: bool) {
+    let half_w = sz * 0.30;
+    let half_h = sz * 0.55;
+    let tip = if left { cx - half_w } else { cx + half_w };
+    let tail = if left { cx + half_w } else { cx - half_w };
+    let pts = [[tail, cy - half_h], [tip, cy], [tail, cy + half_h]];
     let t = (sz * 0.20).clamp(1.3, 1.8);
     stroke(p, pts[0], pts[1], t, col);
     stroke(p, pts[1], pts[2], t, col);

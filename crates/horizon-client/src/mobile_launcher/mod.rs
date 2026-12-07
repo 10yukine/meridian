@@ -23,6 +23,8 @@ mod tests;
 mod updates;
 mod widgets;
 
+pub use desktop::density as desktop_density;
+
 use crate::launcher_backend::update::{Checker as UpdateChecker, State as UpdateState};
 use crate::launcher_backend::{
     Account, AppearanceSync, Backend, CapeState, ELY_SKINS, GameOptions, ImportKind, Language,
@@ -234,7 +236,9 @@ enum ButtonId {
     // Account switcher
     SwitchAccount(usize),
     RemoveAccount(usize),
-    /// The page dots under Accounts: the next page, then the first again.
+    /// Previous / next page controls under Accounts.
+    AccountsPrev,
+    /// The page dots under Accounts: the next page, then the first again (or Next on a PC).
     AccountsNext,
     AddAccount,
     // New Profile makes one at once; its tab renames it in place and deletes it.
@@ -244,7 +248,9 @@ enum ButtonId {
     ModManagerPickProfile(usize),
     ToggleProfileMod(usize),
     RemoveProfileMod(usize),
-    /// The page dots under a list: the next page, then the first again.
+    /// Previous / next page controls under a list.
+    ProfileModsPrev,
+    /// The page dots under a list: the next page, then the first again (or Next on a PC).
     ProfileModsNext,
     FocusModSearch,
     SubmitModSearch,
@@ -254,6 +260,7 @@ enum ButtonId {
     OpenRegistryModDetails(usize),
     CloseModDetails,
     SelectProfileContent(ProfileContent),
+    RegistryModsPrev,
     RegistryModsNext,
     // Overlays
     CloseProfilePopup,
@@ -367,9 +374,9 @@ pub struct MobileLauncher {
     /// How far the list a drag scrolls can go, from the last layout.
     scroll_max: Cell<usize>,
     /// How far Mods' profile tabs are scrolled sideways (UI px), and the tab last scrolled into
-    /// view (and whether it was being renamed), as laid out.
+    /// view (with whether it was being renamed and the strip width), as laid out.
     tab_scroll: Cell<f32>,
-    tab_revealed: Cell<Option<(String, bool)>>,
+    tab_revealed: Cell<Option<(String, bool, u32)>>,
     /// Mods' two lists as laid out: where they start and the line between them (dp), and how
     /// many pages each has (the profile's, then the registry's). None without them.
     mod_lists: Cell<Option<(f32, f32)>>,
@@ -1006,28 +1013,48 @@ impl MobileLauncher {
     }
 
     /// A mouse wheel on a PC, `delta_y` UI pixels (positive: toward earlier rows) with the pointer
-    /// at `at` (dp): over one of Profiles' lists it turns that list's page, one a notch; anywhere
-    /// else it scrolls as a drag does.
+    /// at `at` (dp): over Profiles' lists or Accounts' list it turns that list's page, one a
+    /// notch; anywhere else it scrolls as a drag does.
     pub fn wheel(&mut self, at: (f32, f32), delta_y: f32) {
-        if self.route == Route::Mods
+        let no_modal = !self.confirm_free_space
+            && self.confirm_remove_profile.is_none()
+            && !self.language_popup_open
+            && !self.health_modal_open
+            && !self.updates_open
+            && !self.cape_modal_open
+            && self.mod_details.is_none()
+            && !self.install_modal_open
             && !self.profile_popup_open
-            && delta_y != 0.0
-            && let Some((_, split)) = self.mod_lists.get().filter(|&(top, _)| at.1 >= top)
-        {
-            let list = usize::from(at.0 >= split);
-            let last = self.mod_pages.get()[list].saturating_sub(1);
-            let page = if list == 0 {
-                &mut self.mods_list_page
-            } else {
-                &mut self.mod_registry_page
-            };
-            let now = (*page).min(last);
-            *page = if delta_y < 0.0 {
-                (now + 1).min(last)
-            } else {
-                now.saturating_sub(1)
-            };
-            return;
+            && self.profile_rename.is_none();
+        if delta_y != 0.0 && no_modal {
+            match self.route {
+                Route::Mods => {
+                    if let Some((_, split)) = self.mod_lists.get().filter(|&(top, _)| at.1 >= top)
+                    {
+                        let list = usize::from(at.0 >= split);
+                        let total = self.mod_pages.get()[list];
+                        let page = if list == 0 {
+                            &mut self.mods_list_page
+                        } else {
+                            &mut self.mod_registry_page
+                        };
+                        turn_page(page, total, false, delta_y < 0.0);
+                        return;
+                    }
+                }
+                Route::AccountSwitcher => {
+                    if self.account_list_top.get().is_some_and(|top| at.1 >= top) {
+                        turn_page(
+                            &mut self.account_page,
+                            self.account_pages.get(),
+                            false,
+                            delta_y < 0.0,
+                        );
+                        return;
+                    }
+                }
+                _ => {}
+            }
         }
         self.scroll(0.0, delta_y);
     }
@@ -1827,8 +1854,13 @@ impl MobileLauncher {
                     }
                 }
             }
-            ButtonId::AccountsNext => {
-                self.account_page = (self.account_page + 1) % self.account_pages.get().max(1);
+            ButtonId::AccountsPrev | ButtonId::AccountsNext => {
+                turn_page(
+                    &mut self.account_page,
+                    self.account_pages.get(),
+                    !self.desktop,
+                    id == ButtonId::AccountsNext,
+                );
             }
             ButtonId::AddAccount => {
                 self.accounts_before_add = self.backend.accounts().len();
@@ -1936,8 +1968,13 @@ impl MobileLauncher {
                     self.mods_error = Some(err);
                 }
             }
-            ButtonId::ProfileModsNext => {
-                self.mods_list_page = (self.mods_list_page + 1) % self.mod_pages.get()[0].max(1);
+            ButtonId::ProfileModsPrev | ButtonId::ProfileModsNext => {
+                turn_page(
+                    &mut self.mods_list_page,
+                    self.mod_pages.get()[0],
+                    !self.desktop,
+                    id == ButtonId::ProfileModsNext,
+                );
             }
             ButtonId::FocusModSearch => {
                 self.mod_search_focused = true;
@@ -1973,9 +2010,13 @@ impl MobileLauncher {
                     }
                 }
             }
-            ButtonId::RegistryModsNext => {
-                self.mod_registry_page =
-                    (self.mod_registry_page + 1) % self.mod_pages.get()[1].max(1);
+            ButtonId::RegistryModsPrev | ButtonId::RegistryModsNext => {
+                turn_page(
+                    &mut self.mod_registry_page,
+                    self.mod_pages.get()[1],
+                    !self.desktop,
+                    id == ButtonId::RegistryModsNext,
+                );
             }
             ButtonId::RenameTabProfile => {
                 let pid = self.effective_mods_profile_id(&self.backend.profiles());
@@ -3736,4 +3777,14 @@ fn draw_setup_chip(
         hits.push(chip_hit);
     }
     chip_x
+}
+
+fn turn_page(page: &mut usize, total: usize, wrap_at_end: bool, next: bool) {
+    let last = total.saturating_sub(1);
+    let at = (*page).min(last);
+    *page = match (wrap_at_end, next) {
+        (_, false) => at.saturating_sub(1),
+        (true, true) => (*page + 1) % total.max(1),
+        (false, true) => (at + 1).min(last),
+    };
 }

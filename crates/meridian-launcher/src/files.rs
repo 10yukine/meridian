@@ -647,11 +647,26 @@ pub fn export_world(
     Ok(dest)
 }
 
+const fn jar_error(windows: bool) -> &'static str {
+    if windows {
+        "Java mods (.jar) aren't supported. Use WebAssembly or content .hmod / .smod mods, or a .mnbundle mod."
+    } else {
+        "Java mods (.jar) aren't supported. On Android, use WebAssembly or content .hmod / .smod mods, or .mnbundle mods compiled on a PC."
+    }
+}
+
+const fn native_unbuilt_error(windows: bool) -> &'static str {
+    if windows {
+        "Unbuilt native Rust mods (.hmod / .smod with [native]) can't be imported directly here. Build them into a .mnbundle first."
+    } else {
+        "Native Rust mods (.hmod / .smod with [native]) cannot be compiled on a phone due to Android, memory, and storage limitations. Compile them on a PC into a .mnbundle first."
+    }
+}
+
 const ERR_HNMOD: &str = "The .hnmod format is retired. Use a compatible Horizon .hmod or Sunrise .smod instead.";
-const ERR_JAR: &str =
-    "Java mods (.jar) aren't supported. On Android, use WebAssembly or content .hmod / .smod mods, or .mnbundle mods compiled on a PC.";
+const ERR_JAR: &str = jar_error(cfg!(windows));
 const ERR_NESTED_MANIFEST: &str = "Invalid .hmod layout: horizon-mod.toml must be at the root of the archive, not inside a subfolder.";
-const ERR_NATIVE_UNBUILT: &str = "Native Rust mods (.hmod / .smod with [native]) cannot be compiled on a phone due to Android, memory, and storage limitations. Compile them on a PC into a .mnbundle first.";
+const ERR_NATIVE_UNBUILT: &str = native_unbuilt_error(cfg!(windows));
 
 /// Identity of a locally imported `.hmod` (for syncing launcher profile state and UI).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1833,5 +1848,17 @@ helper = "src/hook.rs"
         assert!(import_resource_pack(&multi_rp, &profile, "multi.zip").is_err());
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn platform_mod_errors_match_target() {
+        for windows_msg in [jar_error(true), native_unbuilt_error(true)] {
+            assert!(!windows_msg.contains("Android"));
+            assert!(!windows_msg.contains("phone"));
+        }
+        assert!(jar_error(false).contains("Android"));
+        assert!(native_unbuilt_error(false).contains("Android"));
+        assert_eq!(ERR_JAR, jar_error(cfg!(windows)));
+        assert_eq!(ERR_NATIVE_UNBUILT, native_unbuilt_error(cfg!(windows)));
     }
 }

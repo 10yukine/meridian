@@ -600,8 +600,9 @@ impl MobileLauncher {
         let status_shown = self.file_busy || self.file_status.is_some();
         let content_h = match active_tab {
             SettingsTab::Game => {
-                // Six switches and two value buttons (Performance Mode, Refresh Rate).
-                let content_h = 8.0 * g_row_h
+                // Six switches and up to two value buttons (Performance Mode, and Android-only Refresh Rate).
+                let rows = if self.desktop { 7.0 } else { 8.0 };
+                let content_h = rows * g_row_h
                     + if self.game_options_error.is_some() {
                         22.0
                     } else {
@@ -739,7 +740,7 @@ impl MobileLauncher {
                 (
                     2,
                     tr("Inventory Sort"),
-                    tr("Adds a one-tap sort button to inventories and chests."),
+                    tr(game_option_description(2, self.desktop)),
                     opts.sort,
                 ),
                 (
@@ -765,7 +766,7 @@ impl MobileLauncher {
                 (
                     6,
                     tr("Performance Mode"),
-                    tr("Balances battery life against target frame rate."),
+                    tr(game_option_description(6, self.desktop)),
                     tr(opts.perf_mode.label()),
                 ),
                 (
@@ -831,6 +832,9 @@ impl MobileLauncher {
             }
             // The same rows with a value button that cycles the choice, in the list's 28dp style.
             for (idx, title, desc, val_label) in selectors {
+                if self.desktop && idx == 7 {
+                    continue;
+                }
                 if let Some(ry) = rows.next(g_row_h, g_row_h) {
                     let bx = buttons(
                         ui,
@@ -1284,7 +1288,7 @@ impl MobileLauncher {
                     if let Some(result) = &self.diagnostics
                         && let Some(p) = ui.paint()
                     {
-                        let (text, ok) = diagnostics_status(result);
+                        let (text, ok) = diagnostics_status_for(result, self.desktop);
                         let ink = if ok { col_success } else { col_danger };
                         let left =
                             inner_x + p.measure(Face::Medium, ui_size, tr("Diagnostics")) + 16.0;
@@ -1906,7 +1910,7 @@ impl MobileLauncher {
         let (left_text, left_col) = if self.diagnostics_exporting {
             (tr("Exporting…").to_owned(), palette::muted())
         } else if let Some(result) = &self.diagnostics {
-            let (text, ok) = diagnostics_status(result);
+            let (text, ok) = diagnostics_status_for(result, self.desktop);
             (text, if ok { col_success } else { col_danger })
         } else {
             (format!("{version_val} · {ui_val}"), palette::muted())
@@ -1936,10 +1940,36 @@ impl MobileLauncher {
     }
 }
 
+/// Description for a Settings -> Game row (`idx`), adapted for desktop copy when needed.
+pub(super) fn game_option_description(idx: u8, desktop: bool) -> &'static str {
+    match idx {
+        0 => "Held torches and glowing items light nearby blocks.",
+        1 => "Shows your X, Y, Z position in the corner.",
+        2 if desktop => "Adds a one-click sort button to inventories and chests.",
+        2 => "Adds a one-tap sort button to inventories and chests.",
+        3 => "Renders distant terrain beyond your render distance.",
+        4 => "Automatically jumps over one-block ledges while walking.",
+        5 => "Pauses sound and saves when switching away from Meridian.",
+        6 if desktop => "Balances power use against target frame rate.",
+        6 => "Balances battery life against target frame rate.",
+        7 => "Preferred display refresh rate on Android.",
+        _ => "",
+    }
+}
+
 /// Status text for Settings' Diagnostics row: `(text, ok)` where `ok` uses the success colour
 /// and `false` uses the danger colour.
+#[cfg(test)]
 pub(super) fn diagnostics_status(result: &Result<String, String>) -> (String, bool) {
+    diagnostics_status_for(result, false)
+}
+
+pub(super) fn diagnostics_status_for(
+    result: &Result<String, String>,
+    desktop: bool,
+) -> (String, bool) {
     match result {
+        Ok(file) if desktop => (trf("Saved {file}", &[("file", file)]), true),
         Ok(file) => (trf("Shared {file}", &[("file", file)]), true),
         Err(err) => (err.clone(), false),
     }
