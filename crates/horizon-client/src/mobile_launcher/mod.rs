@@ -181,6 +181,15 @@ enum SignInProvider {
     Ely,
 }
 
+/// What icon a PC's pointer shows where it sits (`sync_cursor`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CursorKind {
+    #[default]
+    Default,
+    Pointer,
+    Text,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ButtonId {
     // Persistent shell (top, sidebar, bottom)
@@ -305,6 +314,22 @@ enum ButtonId {
     CancelPendingOpen,
     CycleExportWorld,
     ExportWorld,
+}
+
+impl ButtonId {
+    fn is_text_input(self) -> bool {
+        matches!(
+            self,
+            Self::FocusOfflineName
+                | Self::FocusElyUsername
+                | Self::FocusElyPassword
+                | Self::FocusElyOtp
+                | Self::FocusModSearch
+                | Self::FocusRenameInput
+                | Self::FocusLogSearch
+                | Self::FocusGameArgs
+        )
+    }
 }
 
 /// The last question shown over the page, kept so it can draw while fading out (0.14 s).
@@ -1150,11 +1175,20 @@ impl MobileLauncher {
         self.route == Route::Skins
     }
 
+    /// What icon a PC's pointer should show over `ui.cursor` (I-beam over text fields, hand over
+    /// buttons and rows, arrow elsewhere).
+    pub fn cursor_kind(&self, ui: &Ui) -> CursorKind {
+        let hits = self.layout(&mut Canvas::Hit(ui));
+        match hits.iter().rev().find(|h| h.contains(ui.cursor)) {
+            Some(hit) if hit.id.is_text_input() => CursorKind::Text,
+            Some(_) => CursorKind::Pointer,
+            None => CursorKind::Default,
+        }
+    }
+
     /// Whether the pointer is over something that takes a click (a PC shows a hand there).
     pub fn hovering(&self, ui: &Ui) -> bool {
-        self.layout(&mut Canvas::Hit(ui))
-            .iter()
-            .any(|h| h.contains(ui.cursor))
+        self.cursor_kind(ui) != CursorKind::Default
     }
 
     fn is_onboarding(&self, accounts: &[Account]) -> bool {

@@ -613,14 +613,25 @@ impl MobileLauncher {
             }
             let row_start = super::motion::mark(ui);
             let fixed = pm.local || pm.builtin;
-            hits.push(HitRect {
+            let row_hit = HitRect {
                 id: ButtonId::OpenProfileModDetails(i),
                 x: px,
                 y: py,
                 w: (pw - switch_w - if fixed { 16.0 } else { trash_sz + 24.0 }).max(0.0),
                 h: row_h,
-            });
+            };
+            hits.push(row_hit);
             if let Some(p) = ui.paint() {
+                if row_hit.contains(p.cursor) {
+                    p.rounded(
+                        px,
+                        py + 1.0,
+                        pw,
+                        (row_h - 2.0).max(0.0),
+                        8.0,
+                        palette::surface_hover(),
+                    );
+                }
                 p.rounded(px, py + row_h - 1.0, pw, 1.0, 0.0, palette::border_subtle());
                 // A built-in or local mod has no Remove: its file can't be fetched from the registry.
                 let max_nw =
@@ -1203,14 +1214,25 @@ impl MobileLauncher {
                         break;
                     }
                     let already = profile_mods.iter().any(|pm| pm.info.id == m.id);
-                    hits.push(HitRect {
+                    let row_hit = HitRect {
                         id: ButtonId::OpenRegistryModDetails(i),
                         x: px,
                         y: py,
                         w: (pw - if already { 0.0 } else { 72.0 }).max(0.0),
                         h: row_h,
-                    });
+                    };
+                    hits.push(row_hit);
                     if let Some(p) = ui.paint() {
+                        if row_hit.contains(p.cursor) {
+                            p.rounded(
+                                px,
+                                py + 1.0,
+                                pw,
+                                (row_h - 2.0).max(0.0),
+                                8.0,
+                                palette::surface_hover(),
+                            );
+                        }
                         p.rounded(px, py + row_h - 1.0, pw, 1.0, 0.0, palette::border_subtle());
                         let max_nw = (pw - 82.0).max(46.0);
                         let fit_n = truncate_to_fit(p, Face::Medium, 14.0, &m.name, max_nw);
@@ -1398,6 +1420,13 @@ pub(super) fn draw_page_dots(
     let can_prev = page > 0;
     let can_next = page + 1 < pages;
 
+    let dots_hit = HitRect {
+        id,
+        x,
+        y,
+        w,
+        h: DOTS_H,
+    };
     if let Some(prev_hit) = prev_hit {
         if can_prev {
             hits.push(prev_hit);
@@ -1406,28 +1435,28 @@ pub(super) fn draw_page_dots(
             hits.push(next_hit);
         }
     } else {
-        hits.push(HitRect {
-            id,
-            x,
-            y,
-            w,
-            h: DOTS_H,
-        });
+        hits.push(dots_hit);
     }
 
     let Some(p) = ui.paint() else { return };
     if let Some(prev_hit) = prev_hit {
         for (hit, enabled, is_left) in [(prev_hit, can_prev, true), (next_hit, can_next, false)] {
-            if enabled && hit.contains(p.cursor) {
+            let hovered = enabled && hit.contains(p.cursor);
+            if hovered {
                 p.rounded(hit.x, hit.y, hit.w, hit.h, 5.0, palette::surface_hover());
+                p.border(hit.x, hit.y, hit.w, hit.h, 5.0, palette::border_subtle());
             }
-            let col = if enabled {
+            let col = if hovered {
+                palette::accent_star()
+            } else if enabled {
                 palette::text()
             } else {
                 color::with_alpha(palette::muted(), 0.28)
             };
             draw_icon_chevron_x(p, hit.x + hit.w * 0.5, mid, 9.0, col, is_left);
         }
+    } else if dots_hit.contains(p.cursor) {
+        p.rounded(x, y, w, DOTS_H, 5.0, palette::surface_hover());
     }
     for (_, at, size, lit) in dot_row(shown, pages) {
         let (d, cx) = (dot * size, left + at * step);

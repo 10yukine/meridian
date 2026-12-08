@@ -4304,3 +4304,89 @@ fn home_log_scrollbar_thumb_tracks_bottom_anchored_scroll() {
     assert_eq!(h_tiny, 20.0);
     assert_eq!(y_tiny, 130.0);
 }
+
+#[test]
+fn desktop_cursor_kind_distinguishes_text_inputs_buttons_and_empty_space() {
+    use super::CursorKind;
+    let info = |i: usize| ModInfo {
+        id: format!("mod-{i}"),
+        name: format!("Mod {i}"),
+        description: String::new(),
+        version: "1.0.0".into(),
+        size: 1_000,
+    };
+    let mut profiles = StubBackend::default().profiles;
+    profiles.push(Profile {
+        id: "pack".into(),
+        name: "Pack".into(),
+        description: String::new(),
+        mods: 15,
+        size: 1_000_000,
+        worlds: 0,
+        state: ProfileState::Installed,
+    });
+    let mut l = MobileLauncher::new(Box::new(StubBackend {
+        accounts: vec![Account::Offline {
+            name: "Steve".into(),
+        }],
+        active: Some(0),
+        setup: Setup::Ready,
+        profiles,
+        selected_profile: "pack".into(),
+        mods: (100..115)
+            .map(|i| ProfileMod {
+                info: info(i),
+                enabled: true,
+                local: false,
+                builtin: false,
+            })
+            .collect(),
+        search: ModSearch::Done((0..15).map(info).collect()),
+        ..StubBackend::default()
+    }));
+    l.set_desktop(true);
+    let size = [1280, 720];
+
+    assert_eq!(
+        with_ui(size, (300.0, 400.0), |ui| l.cursor_kind(ui)),
+        CursorKind::Default
+    );
+    click_button(&mut l, size, ButtonId::ToggleLogSearch);
+    let log_search_pt = with_ui(size, (0.0, 0.0), |ui| {
+        let hits = l.layout(&mut Canvas::Hit(ui));
+        let h = hits.iter().find(|h| h.id == ButtonId::FocusLogSearch).unwrap();
+        (h.x + h.w * 0.5, h.y + h.h * 0.5)
+    });
+    assert_eq!(
+        with_ui(size, log_search_pt, |ui| l.cursor_kind(ui)),
+        CursorKind::Text
+    );
+
+    click_button(&mut l, size, ButtonId::OpenMods);
+    let (search_pt, row_pt, next_pt) = with_ui(size, (0.0, 0.0), |ui| {
+        let hits = l.layout(&mut Canvas::Hit(ui));
+        let search = hits.iter().find(|h| h.id == ButtonId::FocusModSearch).unwrap();
+        let row = hits
+            .iter()
+            .find(|h| h.id == ButtonId::OpenRegistryModDetails(0))
+            .unwrap();
+        let next = hits.iter().find(|h| h.id == ButtonId::RegistryModsNext).unwrap();
+        (
+            (search.x + search.w * 0.5, search.y + search.h * 0.5),
+            (row.x + row.w * 0.5, row.y + row.h * 0.5),
+            (next.x + next.w * 0.5, next.y + next.h * 0.5),
+        )
+    });
+    assert_eq!(with_ui(size, search_pt, |ui| l.cursor_kind(ui)), CursorKind::Text);
+    assert_eq!(with_ui(size, row_pt, |ui| l.cursor_kind(ui)), CursorKind::Pointer);
+    assert_eq!(with_ui(size, next_pt, |ui| l.cursor_kind(ui)), CursorKind::Pointer);
+    assert!(with_ui(size, next_pt, |ui| l.hovering(ui)));
+
+    click_button(&mut l, size, ButtonId::OpenSettings);
+    let args_pt = with_ui(size, (0.0, 0.0), |ui| {
+        let hits = l.layout(&mut Canvas::Hit(ui));
+        let args = hits.iter().find(|h| h.id == ButtonId::FocusGameArgs).unwrap();
+        (args.x + args.w * 0.5, args.y + args.h * 0.5)
+    });
+    assert_eq!(with_ui(size, args_pt, |ui| l.cursor_kind(ui)), CursorKind::Text);
+}

@@ -14,6 +14,8 @@ use horizon_client::launcher_backend::{
 };
 #[cfg(target_os = "android")]
 use horizon_client::mobile_launcher::SafeInsets;
+#[cfg(windows)]
+use horizon_client::mobile_launcher::CursorKind;
 use horizon_client::mobile_launcher::{Action, MobileLauncher, PendingOpenPrompt};
 use horizon_client::ui_theme::Ui;
 use horizon_client_render::android_runtime;
@@ -142,9 +144,9 @@ struct Host {
     /// Ctrl is held, without Alt (a PC's shortcuts).
     #[cfg(windows)]
     ctrl: bool,
-    /// The pointer is a hand, over something that takes a click.
+    /// Last PC pointer icon applied to the window (`Default`, `Pointer`, or `Text`).
     #[cfg(windows)]
-    hand: bool,
+    cursor: CursorKind,
     started: Instant,
     shown: bool,
     runtime_warmed: bool,
@@ -230,7 +232,7 @@ pub fn run(root: &std::path::Path) -> Result<bool> {
         #[cfg(windows)]
         ctrl: false,
         #[cfg(windows)]
-        hand: false,
+        cursor: CursorKind::Default,
         started,
         shown: false,
         runtime_warmed: false,
@@ -1255,13 +1257,13 @@ impl Host {
         let Some(window) = self.window.clone() else {
             return;
         };
-        let hand = self.with_ui(|screen, ui| screen.hovering(ui));
-        if hand != self.hand {
-            self.hand = hand;
-            window.set_cursor(if hand {
-                winit::window::CursorIcon::Pointer
-            } else {
-                winit::window::CursorIcon::Default
+        let cursor = self.with_ui(|screen, ui| screen.cursor_kind(ui));
+        if cursor != self.cursor {
+            self.cursor = cursor;
+            window.set_cursor(match cursor {
+                CursorKind::Default => winit::window::CursorIcon::Default,
+                CursorKind::Pointer => winit::window::CursorIcon::Pointer,
+                CursorKind::Text => winit::window::CursorIcon::Text,
             });
         }
     }
