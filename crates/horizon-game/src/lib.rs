@@ -28,9 +28,17 @@ pub const GAME_IDENTITY: [u8; horizon_mod_package::game_identity::MARK.len()] =
 pub fn main() {
     horizon_guest_stack::prepare_main();
     horizon_mod_host::exit_if_compile_child();
+    // The iPhone: the launcher's Play starts the game in the launcher's own process.
+    #[cfg(target_os = "ios")]
+    horizon_client::entry::set_ios_game(run);
     let startup = horizon_client::entry::prepare();
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     std::hint::black_box(&horizon_mod_package::holder::CAPABILITY);
+    run(startup);
+}
+
+/// The game from a validated start: the engine with the native mods installed beside it, if any.
+fn run(startup: horizon_client::entry::Startup) {
     if let Some(dir) = std::env::var_os("HORIZON_NATIVE_MODS_DIR").map(std::path::PathBuf::from)
         && dir.join("native-mods.json").is_file()
     {

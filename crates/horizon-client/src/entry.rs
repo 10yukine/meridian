@@ -39,15 +39,19 @@ pub fn prepare() -> Startup {
         // The iPhone: its folders, and the launcher or the game (ios.rs).
         #[cfg(target_os = "ios")]
         ios::start(&mut command)?;
-        let launch = LaunchArguments::for_command(&command)?;
-        let options = game::Options::validate(launch.clone())?;
-        Ok((launch, options))
+        startup_from(&command)
     })();
-    let (launch, options) = result.unwrap_or_else(|error| {
+    result.unwrap_or_else(|error| {
         eprintln!("Horizon: {error}");
         std::process::exit(game::exit_code::USAGE);
-    });
-    let Some(options) = options else {
+    })
+}
+
+/// The validated start for the arguments of `command` (`prepare`'s, and on the iPhone also the
+/// launcher's Play in this process).
+fn startup_from(command: &std::process::Command) -> crate::Result<Startup> {
+    let launch = LaunchArguments::for_command(command)?;
+    let Some(options) = game::Options::validate(launch.clone())? else {
         std::process::exit(0);
     };
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -56,10 +60,39 @@ pub fn prepare() -> Startup {
     // (Android, iOS) the game starts without its output capture.
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let capture = None;
-    Startup {
+    Ok(Startup {
         launch,
         options,
         _capture: capture,
+    })
+}
+
+/// The iPhone: what starts the game from a `Startup` (`horizon_game::main` gives it before
+/// `prepare`: this crate cannot name the crates above it).
+#[cfg(target_os = "ios")]
+static IOS_GAME: std::sync::OnceLock<fn(Startup)> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "ios")]
+pub fn set_ios_game(run: fn(Startup)) {
+    let _ = IOS_GAME.set(run);
+}
+
+/// The iPhone, Play in the launcher's process: the start for `launch`, checked while the launcher
+/// is still up (an error stays on its screen).
+#[cfg(target_os = "ios")]
+pub(crate) fn ios_startup(
+    launch: &horizon_client::launcher_backend::launch::Launch,
+) -> crate::Result<Startup> {
+    ios::game_startup(launch)
+}
+
+/// The iPhone: runs the game's start-up (`set_ios_game`), from the launcher's event loop. It
+/// returns once the game's loop is handed over (`game::ios_app`).
+#[cfg(target_os = "ios")]
+pub(crate) fn ios_run(startup: Startup) {
+    match IOS_GAME.get() {
+        Some(run) => run(startup),
+        None => eprintln!("Meridian: no game start was registered"),
     }
 }
 
@@ -260,6 +293,14 @@ pub fn start<G>(
         } else {
             game::exit_code::ERROR
         });
+    }
+    // The iPhone: a game that started in the launcher's loop has handed its loop over and is
+    // still to run; its mods' code stays loaded, and what follows runs when it ends
+    // (`game::ios_app`).
+    #[cfg(target_os = "ios")]
+    if game::ios_app::handed_over() {
+        std::mem::forget(_loaded_code);
+        return;
     }
     horizon_hooks::engine::shutdown();
     logging::flush();

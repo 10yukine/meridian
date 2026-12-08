@@ -210,6 +210,14 @@ thread_local! {
 pub fn set_min_density(density: f32) {
     MIN_DENSITY.with(|d| d.set(density));
 }
+/// Meridian (iPhone): the launcher and the game run in one process, on this thread. What the
+/// launcher set here (its density, its font, its glyphs) ends with it, so the game starts from the
+/// defaults a process of its own would.
+pub fn leave_launcher() {
+    MIN_DENSITY.with(|d| d.set(1.0));
+    PIXEL_FONT.with(|flag| flag.set(false));
+    reset_atlas();
+}
 /// Whether `Ui` draws text with the resource pack's pixel bitmap font instead of the modern
 /// TrueType faces (default: `false`, modern font).
 pub fn pixel_font() -> bool {

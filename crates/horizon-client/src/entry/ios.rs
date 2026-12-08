@@ -1,11 +1,12 @@
 //! The iPhone's start (`docs/plans/ios-on-phone-prepare-2026-12-08.md`), as `meridian-android`'s
 //! `android_main` is Android's: where the game's files are, and whether this start plays or shows
-//! the launcher. iOS cannot start the app again, so the launcher ends by asking the player to
-//! close it (`mobile_launcher_host`), and the next start plays.
+//! the launcher. iOS cannot start the app again, so the game starts in the launcher's own process
+//! (`game::ios_app`), except after a preparation (see `mobile_launcher_host`).
 //!
-//! 1. A pending launch (the launcher's Play): the game, in that profile's folder, as Android enters it.
-//! 2. Else the game's files are prepared: the game as it always was here, in Documents.
-//! 3. Else the launcher, which prepares them.
+//! 1. A pending launch (written by a launcher that prepared, whose Play asked the player to open
+//!    the app again) with the files prepared: the game, in that profile's folder, as Android
+//!    enters it.
+//! 2. Else the launcher: every open shows it.
 use horizon_client::launcher_backend::{
     launch::{self, Launch},
     profile_dir,
@@ -13,14 +14,20 @@ use horizon_client::launcher_backend::{
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// The app's Documents folder, where the Files app looks and the launcher and the game keep their
+/// files (an iOS app starts in `/`, which it cannot write).
+fn documents() -> crate::Result<PathBuf> {
+    let home = std::env::var_os("HOME").ok_or("iOS gave the app no HOME")?;
+    Ok(Path::new(&home).join("Documents"))
+}
+
 /// Runs first in `entry::prepare`. Returns when the game is to start, with `command` holding its
 /// arguments; the launcher never returns (it ends the process).
 pub(super) fn start(command: &mut Command) -> crate::Result<()> {
-    // An iOS app starts in `/`, which it cannot write; the Files app shows Documents. The launcher's
-    // relative paths and the game's saves, logs and options all start there. (Java's own working
-    // folder is `<root>/.local`, which horizon-prepare gives the JVM: vanilla's `logs/` land there.)
-    let home = std::env::var_os("HOME").ok_or("iOS gave the app no HOME")?;
-    let documents = Path::new(&home).join("Documents");
+    // The launcher's relative paths and the game's saves, logs and options all start in
+    // Documents. (Java's own working folder is `<root>/.local`, which horizon-prepare gives the
+    // JVM: vanilla's `logs/` land there.)
+    let documents = documents()?;
     std::fs::create_dir_all(&documents)?;
     std::env::set_current_dir(&documents)?;
     // iOS starts an app at 256 open files; a JVM over jars and the game's resources need more.
@@ -34,10 +41,8 @@ pub(super) fn start(command: &mut Command) -> crate::Result<()> {
     horizon_client_render::android_runtime::set_keep_awake(meridian_ios::keep_awake);
     carry_exporters(&documents);
 
-    let resources = prepared(&documents);
     // A launch with no files to play (deleted since) shows the launcher instead.
-    let launch = launch::take(&documents).filter(|_| resources.is_some());
-    let Some(resources) = resources else {
+    let Some(launch) = launch::take(&documents).filter(|_| launch::prepared(&documents)) else {
         match crate::game::mobile_launcher_host::run(&documents) {
             Ok(_) => {}
             Err(error) => eprintln!("Meridian: the launcher stopped: {error}"),
@@ -45,26 +50,28 @@ pub(super) fn start(command: &mut Command) -> crate::Result<()> {
         // iOS never leaves the event loop; this is a launcher that failed to show.
         meridian_ios::exit_now();
     };
-    command.arg("--home").arg(&documents);
-    command.arg("--resources").arg(&resources);
-    match launch {
-        Some(launch) => enter(command, &documents, &launch)?,
-        None => {
-            command.arg("--game-dir").arg(&documents);
-        }
-    }
-    Ok(())
+    game_command(command, &documents, &launch)
 }
 
-/// The folder with the prepared game files: the launcher's, or the `resources` folder of a phone
-/// whose files were prepared on a computer and put in Documents (what this start played before
-/// there was a launcher).
-fn prepared(documents: &Path) -> Option<PathBuf> {
-    if launch::prepared(documents) {
-        return Some(launch::resources_dir(documents));
+/// The game's arguments for `launch`.
+fn game_command(command: &mut Command, documents: &Path, launch: &Launch) -> crate::Result<()> {
+    command.arg("--home").arg(documents);
+    command.arg("--resources").arg(launch::resources_dir(documents));
+    enter(command, documents, launch)
+}
+
+/// Play in the launcher's process: the game's start for `launch`, as a start that found its
+/// launch would make it (`start`).
+pub(super) fn game_startup(launch: &Launch) -> crate::Result<super::Startup> {
+    let documents = documents()?;
+    let mut command = Command::new(std::env::current_exe()?);
+    let startup = game_command(&mut command, &documents, launch)
+        .and_then(|()| super::startup_from(&command));
+    if startup.is_err() {
+        // `enter` moved into the profile's folder; the launcher stays and works from Documents.
+        let _ = std::env::set_current_dir(&documents);
     }
-    let legacy = documents.join("resources");
-    legacy.join("horizon-resources.json").is_file().then_some(legacy)
+    startup
 }
 
 /// The game folder and account the launcher chose, as `--game-dir`, `--name` and `--session-file`

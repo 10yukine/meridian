@@ -300,6 +300,16 @@ pub(super) fn run_loading(
         error: None,
     };
     let mut app = App::Loading(Box::new(loading));
+    // The iPhone has one event loop, and the launcher's may be the one running: it runs this `App`
+    // (`ios_app`), and this start-up returns to it.
+    #[cfg(target_os = "ios")]
+    if super::ios_app::hosted() {
+        super::ios_app::hand_over(app);
+        return Ok(());
+    }
+    #[cfg(target_os = "ios")]
+    let result = super::ios_app::run_game(&mut app);
+    #[cfg(not(target_os = "ios"))]
     let result = super::event_loop::new_event_loop()?.run_app(&mut app);
     narrator::stop();
     match &mut app {

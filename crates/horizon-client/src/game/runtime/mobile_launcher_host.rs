@@ -79,7 +79,7 @@ struct FileTransferJob {
     job: std::thread::JoinHandle<std::result::Result<FileTransferOutcome, String>>,
 }
 
-struct Host {
+pub(super) struct Host {
     root: std::path::PathBuf,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
@@ -108,6 +108,10 @@ struct Host {
     settings: Settings,
     /// Play was pressed and the hand-off written.
     play: bool,
+    /// iPhone: Play in this process, no JVM beside it: the launch for the game to start here
+    /// (`game::ios_app` takes it).
+    #[cfg(target_os = "ios")]
+    handover: Option<Launch>,
     game_files: GameFiles,
     mod_compile: Option<std::thread::JoinHandle<()>>,
     mod_warmed_profile: Option<String>,
@@ -174,7 +178,7 @@ pub fn run(root: &std::path::Path) -> Result<bool> {
         "Meridian: launcher atlas after {} ms",
         started.elapsed().as_millis()
     );
-    let mut host = Host {
+    let host = Host {
         root: root.to_path_buf(),
         window: None,
         renderer: None,
@@ -192,6 +196,8 @@ pub fn run(root: &std::path::Path) -> Result<bool> {
         next_frame: Instant::now(),
         settings,
         play: false,
+        #[cfg(target_os = "ios")]
+        handover: None,
         game_files: GameFiles::Pending,
         mod_compile: None,
         mod_warmed_profile: None,
@@ -208,6 +214,19 @@ pub fn run(root: &std::path::Path) -> Result<bool> {
         runtime_warmed: false,
         error: None,
     };
+    // iPhone: the loop never ends here, and the game may start in it (`game::ios_app`).
+    #[cfg(target_os = "ios")]
+    {
+        super::ios_app::run_launcher(host)
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        run_host(host)
+    }
+}
+
+#[cfg(not(target_os = "ios"))]
+fn run_host(mut host: Host) -> Result<bool> {
     let result = super::event_loop::new_event_loop()?.run_app(&mut host);
     // Do not let a normal launcher exit interrupt an import transaction.
     if let Some(transfer) = host.file_transfer.take() {
@@ -978,13 +997,23 @@ impl Host {
         match launch::write(&self.root, &launch, session.as_ref()) {
             Ok(()) => {
                 self.play = true;
-                if cfg!(target_os = "ios") {
-                    // winit never leaves the event loop on iOS: the player is asked to close the app.
-                    self.screen.show_ready_to_close();
+                // winit never leaves the event loop on iOS. A process that ran the JVM (it
+                // just prepared) asks the player to open the app again: the JVM's heap stays
+                // as long as the process does. Any other process plays here.
+                #[cfg(target_os = "ios")]
+                {
+                    let _ = event_loop;
+                    if horizon_client::launcher_backend::jvm_started() {
+                        self.screen.show_ready_to_close();
+                    } else if let Some(launch) = launch::take(&self.root) {
+                        self.handover = Some(launch);
+                    } else {
+                        eprintln!("Meridian: the launch just written does not hold up");
+                    }
                     self.dirty = true;
-                } else {
-                    event_loop.exit();
                 }
+                #[cfg(not(target_os = "ios"))]
+                event_loop.exit();
             }
             Err(error) => eprintln!("Meridian: could not hand the game its profile: {error}"),
         }
@@ -1082,6 +1111,41 @@ impl Host {
         if released {
             self.click(event_loop);
         }
+    }
+}
+
+#[cfg(target_os = "ios")]
+impl Host {
+    /// The launch Play handed over for the game to start in this process, once.
+    pub(super) fn take_handover(&mut self) -> Option<Launch> {
+        self.handover.take()
+    }
+
+    /// The launcher stays and says why the game did not start.
+    pub(super) fn refuse(&mut self, error: String) {
+        self.screen.note(error);
+        self.dirty = true;
+    }
+
+    /// The launcher is leaving: its surface and its window go first (a window takes one surface at
+    /// a time, and the game makes its own), then the rest with the `Host`.
+    pub(super) fn leave(&mut self) {
+        if let Some(renderer) = &mut self.renderer {
+            renderer.release_surface();
+        }
+        self.renderer = None;
+        if let Some(window) = self.window.take() {
+            window.set_visible(false);
+        }
+        if self.awake {
+            self.awake = false;
+            android_runtime::keep_awake(false);
+        }
+    }
+
+    /// Why the launcher could not show, if it could not.
+    pub(super) fn failure(&mut self) -> Option<Box<dyn std::error::Error>> {
+        self.error.take()
     }
 }
 
