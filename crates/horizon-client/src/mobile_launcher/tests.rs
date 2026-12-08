@@ -4248,3 +4248,36 @@ fn desktop_pack_and_shader_panes_align_with_mods_headings() {
         }
     }
 }
+
+#[test]
+fn desktop_settings_column_centers_within_740_dp() {
+    assert_eq!(super::settings::column(220.0, 780.0), (240.0, 740.0));
+    assert_eq!(super::settings::column(220.0, 852.0), (276.0, 740.0));
+    assert_eq!(super::settings::column(220.0, 600.0), (220.0, 600.0));
+
+    let mut l = MobileLauncher::new(Box::new(StubBackend {
+        accounts: vec![Account::Offline {
+            name: "Steve".into(),
+        }],
+        active: Some(0),
+        setup: Setup::Ready,
+        ..StubBackend::default()
+    }));
+    l.set_desktop(true);
+    click_button(&mut l, [1280, 720], ButtonId::OpenSettings);
+
+    for size in [[1024, 576], [1280, 720], [1920, 1009]] {
+        assert_hits_fit_without_overlap(&l, size, "desktop settings column");
+        let (tab_x, col_x) = with_ui(size, (0.0, 0.0), |ui| {
+            let (fx, _, fw, _) = super::desktop::frame(ui.w, ui.h);
+            let (col_x, _) = super::settings::column(fx, fw);
+            let hits = l.layout(&mut Canvas::Hit(ui));
+            let tab = hits
+                .iter()
+                .find(|h| h.id == ButtonId::SelectSettingsTab(SettingsTab::Launcher))
+                .unwrap();
+            (tab.x, col_x)
+        });
+        assert_eq!(tab_x, col_x);
+    }
+}

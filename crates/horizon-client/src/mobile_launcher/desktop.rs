@@ -114,9 +114,20 @@ impl MobileLauncher {
             .max(ui.ro().measure(Face::Regular, 10.5, sub));
         let acct_w = (head + 42.0 + text_w).ceil().min(260.0);
         let acct_x = x + w - acct_w;
+        let title_x = if self.route == Route::Settings {
+            super::settings::column(x, w).0
+        } else {
+            x
+        };
         if let (Some(title), Some(p)) = (title, ui.paint()) {
-            let fit = truncate_to_fit(p, Face::SemiBold, 19.0, title, (acct_x - x - 160.0).max(80.0));
-            p.text_line(Face::SemiBold, 19.0, h, x, y, palette::text(), &fit);
+            let fit = truncate_to_fit(
+                p,
+                Face::SemiBold,
+                19.0,
+                title,
+                (acct_x - title_x - 160.0).max(80.0),
+            );
+            p.text_line(Face::SemiBold, 19.0, h, title_x, y, palette::text(), &fit);
         }
         draw_setup_chip(ui, hits, acct_x - 12.0, y + 7.0, 26.0, setup, col_success, col_danger);
         self.draw_account_button(ui, hits, acct_x, y, acct_w, h, account, turn);

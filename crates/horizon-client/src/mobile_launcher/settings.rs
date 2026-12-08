@@ -14,6 +14,12 @@ use crate::launcher_backend::{
 };
 use crate::ui_theme::{self, Face, color};
 
+/// The centred Settings column inside `(x, w)`: at most 740 dp wide.
+pub(super) fn column(x: f32, w: f32) -> (f32, f32) {
+    let shell_w = w.min(740.0);
+    (x + ((w - shell_w) * 0.5).round(), shell_w)
+}
+
 impl MobileLauncher {
     /// The account's skin: a chosen PNG goes to a Microsoft account's profile, or stays on this
     /// phone for an offline account's game; an Ely.by account changes its own on ely.by.
@@ -473,8 +479,7 @@ impl MobileLauncher {
             let inset = 22.0;
             (x + inset, w - inset * 2.0)
         } else {
-            let shell_w = w.min(740.0);
-            (x + ((w - shell_w) * 0.5).round(), shell_w)
+            column(x, w)
         };
         let mut cy = cy_top
             + if onboarding {
