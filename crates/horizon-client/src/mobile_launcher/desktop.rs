@@ -45,20 +45,31 @@ impl MobileLauncher {
     /// The left sidebar: the logo and "Meridian", Home, Profiles and Skins, and Settings at the
     /// bottom under a rule.
     pub(super) fn draw_side_bar(&self, ui: &mut Canvas<'_, '_>, hits: &mut Vec<HitRect>, ui_h: f32) {
+        let logo_hit = HitRect {
+            id: ButtonId::GoHome,
+            x: 10.0,
+            y: 12.0,
+            w: SIDE_W - 20.0,
+            h: 36.0,
+        };
         if let Some(p) = ui.paint() {
             p.rounded(0.0, 0.0, SIDE_W, ui_h, 0.0, palette::rail());
             p.rounded(SIDE_W - 1.0, 0.0, 1.0, ui_h, 0.0, palette::border_subtle());
+            if logo_hit.contains(p.cursor) {
+                p.rounded(
+                    logo_hit.x,
+                    logo_hit.y,
+                    logo_hit.w,
+                    logo_hit.h,
+                    9.0,
+                    palette::surface_hover(),
+                );
+            }
             draw_north_star_badge(p, 16.0, 17.0, 26.0);
             p.text_line(Face::SemiBold, 15.0, 26.0, 52.0, 17.0, palette::text(), "Meridian");
             p.rounded(16.0, ui_h - 61.0, SIDE_W - 32.0, 1.0, 0.0, palette::border_subtle());
         }
-        hits.push(HitRect {
-            id: ButtonId::GoHome,
-            x: 12.0,
-            y: 12.0,
-            w: SIDE_W - 24.0,
-            h: 36.0,
-        });
+        hits.push(logo_hit);
         let route = self.route;
         let items = [
             (ButtonId::GoHome, RailIcon::Home, tr("Home"), route == Route::Home),
@@ -114,9 +125,20 @@ impl MobileLauncher {
             .max(ui.ro().measure(Face::Regular, 10.5, sub));
         let acct_w = (head + 42.0 + text_w).ceil().min(260.0);
         let acct_x = x + w - acct_w;
+        let title_x = if self.route == Route::Settings {
+            super::settings::column(x, w).0
+        } else {
+            x
+        };
         if let (Some(title), Some(p)) = (title, ui.paint()) {
-            let fit = truncate_to_fit(p, Face::SemiBold, 19.0, title, (acct_x - x - 160.0).max(80.0));
-            p.text_line(Face::SemiBold, 19.0, h, x, y, palette::text(), &fit);
+            let fit = truncate_to_fit(
+                p,
+                Face::SemiBold,
+                19.0,
+                title,
+                (acct_x - title_x - 160.0).max(80.0),
+            );
+            p.text_line(Face::SemiBold, 19.0, h, title_x, y, palette::text(), &fit);
         }
         draw_setup_chip(ui, hits, acct_x - 12.0, y + 7.0, 26.0, setup, col_success, col_danger);
         self.draw_account_button(ui, hits, acct_x, y, acct_w, h, account, turn);
@@ -194,13 +216,20 @@ fn draw_side_item(
     let (x, w, h) = (10.0, SIDE_W - 20.0, 36.0);
     let hit = HitRect { id, x, y, w, h };
     if let Some(p) = ui.paint() {
+        let hovered = hit.contains(p.cursor);
         if active {
             p.rounded(x, y, w, h, 9.0, color::with_alpha(palette::accent(), 0.20));
             p.border(x, y, w, h, 9.0, color::with_alpha(palette::accent_star(), 0.68));
-        } else if hit.contains(p.cursor) {
+        } else if hovered {
             p.rounded(x, y, w, h, 9.0, palette::surface_hover());
         }
-        let ink = if active { palette::text() } else { palette::muted() };
+        let ink = if active {
+            palette::text()
+        } else if hovered {
+            palette::body()
+        } else {
+            palette::muted()
+        };
         let icon_col = if active { palette::accent_star() } else { ink };
         let (cx, cy) = (x + 20.0, y + h * 0.5);
         match icon {

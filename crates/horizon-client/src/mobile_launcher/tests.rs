@@ -4174,3 +4174,295 @@ fn desktop_pagination_shows_prev_next_arrows_and_wheel_pages_accounts() {
     let ids = shown(&l, size);
     assert!(!ids.contains(&ButtonId::ProfileModsPrev) && !ids.contains(&ButtonId::RegistryModsPrev));
 }
+
+#[test]
+fn desktop_pack_and_shader_panes_align_with_mods_headings() {
+    assert_eq!(
+        super::mods::pack_pane_headings(ProfileContent::Packs),
+        ("Resource Packs", "Pack Catalogue")
+    );
+    assert_eq!(
+        super::mods::pack_pane_headings(ProfileContent::Shaders),
+        ("Shader Packs", "Shader Catalogue")
+    );
+
+    let mut profiles = StubBackend::default().profiles;
+    profiles.push(Profile {
+        id: "pack".into(),
+        name: "Pack".into(),
+        description: String::new(),
+        mods: 0,
+        size: 0,
+        worlds: 0,
+        state: ProfileState::Installed,
+    });
+    let mut l = MobileLauncher::new(Box::new(StubBackend {
+        accounts: vec![Account::Offline {
+            name: "Steve".into(),
+        }],
+        active: Some(0),
+        setup: Setup::Ready,
+        profiles,
+        selected_profile: "pack".into(),
+        ..StubBackend::default()
+    }));
+    l.set_desktop(true);
+    click_button(&mut l, [1280, 720], ButtonId::OpenMods);
+
+    for size in [[1280, 720], [1024, 576]] {
+        click_button(
+            &mut l,
+            size,
+            ButtonId::SelectProfileContent(ProfileContent::Mods),
+        );
+        let (mod_import, mod_search_y) = with_ui(size, (0.0, 0.0), |ui| {
+            let hits = l.layout(&mut Canvas::Hit(ui));
+            let imp = *hits
+                .iter()
+                .find(|h| h.id == ButtonId::ImportFile(ImportKind::Mod))
+                .unwrap();
+            let search = hits
+                .iter()
+                .find(|h| h.id == ButtonId::FocusModSearch)
+                .unwrap();
+            (imp, search.y)
+        });
+
+        for (content, kind, tag) in [
+            (ProfileContent::Packs, ImportKind::ResourcePack, "desktop packs headings"),
+            (ProfileContent::Shaders, ImportKind::ShaderPack, "desktop shaders headings"),
+        ] {
+            click_button(&mut l, size, ButtonId::SelectProfileContent(content));
+            assert_hits_fit_without_overlap(&l, size, tag);
+            let (imp, search) = with_ui(size, (0.0, 0.0), |ui| {
+                let hits = l.layout(&mut Canvas::Hit(ui));
+                (
+                    *hits.iter().find(|h| h.id == ButtonId::ImportFile(kind)).unwrap(),
+                    *hits.iter().find(|h| h.id == ButtonId::FocusModSearch).unwrap(),
+                )
+            });
+            assert_eq!(imp.x, mod_import.x);
+            assert_eq!(imp.y, mod_import.y);
+            assert_eq!(search.y, mod_search_y);
+            assert!(imp.x + imp.w < search.x);
+        }
+    }
+}
+
+#[test]
+fn desktop_settings_column_centers_within_740_dp() {
+    assert_eq!(super::settings::column(220.0, 780.0), (240.0, 740.0));
+    assert_eq!(super::settings::column(220.0, 852.0), (276.0, 740.0));
+    assert_eq!(super::settings::column(220.0, 600.0), (220.0, 600.0));
+
+    let mut l = MobileLauncher::new(Box::new(StubBackend {
+        accounts: vec![Account::Offline {
+            name: "Steve".into(),
+        }],
+        active: Some(0),
+        setup: Setup::Ready,
+        ..StubBackend::default()
+    }));
+    l.set_desktop(true);
+    click_button(&mut l, [1280, 720], ButtonId::OpenSettings);
+
+    for size in [[1024, 576], [1280, 720], [1920, 1009]] {
+        assert_hits_fit_without_overlap(&l, size, "desktop settings column");
+        let (tab_x, col_x) = with_ui(size, (0.0, 0.0), |ui| {
+            let (fx, _, fw, _) = super::desktop::frame(ui.w, ui.h);
+            let (col_x, _) = super::settings::column(fx, fw);
+            let hits = l.layout(&mut Canvas::Hit(ui));
+            let tab = hits
+                .iter()
+                .find(|h| h.id == ButtonId::SelectSettingsTab(SettingsTab::Launcher))
+                .unwrap();
+            (tab.x, col_x)
+        });
+        assert_eq!(tab_x, col_x);
+    }
+}
+
+#[test]
+fn home_log_scrollbar_thumb_tracks_bottom_anchored_scroll() {
+    use super::home::log_scrollbar_thumb;
+    assert_eq!(log_scrollbar_thumb(100.0, 120.0, 120.0, 0.0), None);
+    assert_eq!(log_scrollbar_thumb(100.0, 20.0, 200.0, 0.0), None);
+
+    let (y_bottom, h_bottom) = log_scrollbar_thumb(100.0, 120.0, 240.0, 0.0).unwrap();
+    assert_eq!(h_bottom, 60.0);
+    assert_eq!(y_bottom, 160.0);
+
+    let (y_mid, h_mid) = log_scrollbar_thumb(100.0, 120.0, 240.0, 60.0).unwrap();
+    assert_eq!(h_mid, 60.0);
+    assert_eq!(y_mid, 130.0);
+
+    let (y_top, h_top) = log_scrollbar_thumb(100.0, 120.0, 240.0, 120.0).unwrap();
+    assert_eq!(h_top, 60.0);
+    assert_eq!(y_top, 100.0);
+
+    let (y_tiny, h_tiny) = log_scrollbar_thumb(50.0, 100.0, 4_000.0, 0.0).unwrap();
+    assert_eq!(h_tiny, 20.0);
+    assert_eq!(y_tiny, 130.0);
+}
+
+#[test]
+fn desktop_cursor_kind_distinguishes_text_inputs_buttons_and_empty_space() {
+    use super::CursorKind;
+    let info = |i: usize| ModInfo {
+        id: format!("mod-{i}"),
+        name: format!("Mod {i}"),
+        description: String::new(),
+        version: "1.0.0".into(),
+        size: 1_000,
+    };
+    let mut profiles = StubBackend::default().profiles;
+    profiles.push(Profile {
+        id: "pack".into(),
+        name: "Pack".into(),
+        description: String::new(),
+        mods: 15,
+        size: 1_000_000,
+        worlds: 0,
+        state: ProfileState::Installed,
+    });
+    let mut l = MobileLauncher::new(Box::new(StubBackend {
+        accounts: vec![Account::Offline {
+            name: "Steve".into(),
+        }],
+        active: Some(0),
+        setup: Setup::Ready,
+        profiles,
+        selected_profile: "pack".into(),
+        mods: (100..115)
+            .map(|i| ProfileMod {
+                info: info(i),
+                enabled: true,
+                local: false,
+                builtin: false,
+            })
+            .collect(),
+        search: ModSearch::Done((0..15).map(info).collect()),
+        ..StubBackend::default()
+    }));
+    l.set_desktop(true);
+    let size = [1280, 720];
+
+    assert_eq!(
+        with_ui(size, (300.0, 400.0), |ui| l.cursor_kind(ui)),
+        CursorKind::Default
+    );
+    click_button(&mut l, size, ButtonId::ToggleLogSearch);
+    let log_search_pt = with_ui(size, (0.0, 0.0), |ui| {
+        let hits = l.layout(&mut Canvas::Hit(ui));
+        let h = hits.iter().find(|h| h.id == ButtonId::FocusLogSearch).unwrap();
+        (h.x + h.w * 0.5, h.y + h.h * 0.5)
+    });
+    assert_eq!(
+        with_ui(size, log_search_pt, |ui| l.cursor_kind(ui)),
+        CursorKind::Text
+    );
+
+    click_button(&mut l, size, ButtonId::OpenMods);
+    let (search_pt, row_pt, next_pt) = with_ui(size, (0.0, 0.0), |ui| {
+        let hits = l.layout(&mut Canvas::Hit(ui));
+        let search = hits.iter().find(|h| h.id == ButtonId::FocusModSearch).unwrap();
+        let row = hits
+            .iter()
+            .find(|h| h.id == ButtonId::OpenRegistryModDetails(0))
+            .unwrap();
+        let next = hits.iter().find(|h| h.id == ButtonId::RegistryModsNext).unwrap();
+        (
+            (search.x + search.w * 0.5, search.y + search.h * 0.5),
+            (row.x + row.w * 0.5, row.y + row.h * 0.5),
+            (next.x + next.w * 0.5, next.y + next.h * 0.5),
+        )
+    });
+    assert_eq!(with_ui(size, search_pt, |ui| l.cursor_kind(ui)), CursorKind::Text);
+    assert_eq!(with_ui(size, row_pt, |ui| l.cursor_kind(ui)), CursorKind::Pointer);
+    assert_eq!(with_ui(size, next_pt, |ui| l.cursor_kind(ui)), CursorKind::Pointer);
+    assert!(with_ui(size, next_pt, |ui| l.hovering(ui)));
+
+    click_button(&mut l, size, ButtonId::OpenSettings);
+    let args_pt = with_ui(size, (0.0, 0.0), |ui| {
+        let hits = l.layout(&mut Canvas::Hit(ui));
+        let args = hits.iter().find(|h| h.id == ButtonId::FocusGameArgs).unwrap();
+        (args.x + args.w * 0.5, args.y + args.h * 0.5)
+    });
+    assert_eq!(with_ui(size, args_pt, |ui| l.cursor_kind(ui)), CursorKind::Text);
+}
+
+#[test]
+fn desktop_shell_polish_hides_quit_adds_accounts_back_and_escapes_args_and_auth() {
+    let mut mobile = MobileLauncher::new(Box::new(StubBackend {
+        accounts: vec![Account::Offline {
+            name: "Steve".into(),
+        }],
+        active: Some(0),
+        setup: Setup::Ready,
+        ..StubBackend::default()
+    }));
+    let mobile_size = [914, 411];
+    click_button(&mut mobile, mobile_size, ButtonId::OpenSettings);
+    shown(&mobile, mobile_size);
+    mobile.scroll(0.0, -10_000.0);
+    assert!(shown(&mobile, mobile_size).contains(&ButtonId::Quit));
+
+    let mut l = MobileLauncher::new(Box::new(StubBackend {
+        accounts: vec![Account::Microsoft {
+            name: "Player".into(),
+        }],
+        active: Some(0),
+        setup: Setup::Ready,
+        ..StubBackend::default()
+    }));
+    l.set_desktop(true);
+    let size = [1280, 720];
+
+    click_button(&mut l, size, ButtonId::OpenSettings);
+    shown(&l, size);
+    l.scroll(0.0, -10_000.0);
+    let ids = shown(&l, size);
+    assert!(!ids.contains(&ButtonId::Quit));
+    assert!(ids.contains(&ButtonId::ExportDiagnostics));
+
+    click_button(&mut l, size, ButtonId::FocusGameArgs);
+    assert!(l.game_args_focused);
+    assert!(l.escape());
+    assert!(!l.game_args_focused);
+
+    click_button(&mut l, size, ButtonId::OpenSkins);
+    for s in [[1024, 576], [1280, 720]] {
+        assert_hits_fit_without_overlap(&l, s, "desktop skins drop hint");
+    }
+
+    click_button(&mut l, size, ButtonId::OpenAccountSwitcher);
+    assert_hits_fit_without_overlap(&l, size, "desktop accounts back");
+    let back_hit = with_ui(size, (0.0, 0.0), |ui| {
+        let hits = l.layout(&mut Canvas::Hit(ui));
+        *hits
+            .iter()
+            .find(|h| h.id == ButtonId::GoHome && h.x >= 200.0)
+            .unwrap()
+    });
+    with_ui(
+        size,
+        (back_hit.x + back_hit.w * 0.5, back_hit.y + back_hit.h * 0.5),
+        |ui| {
+            l.click(ui);
+        },
+    );
+    assert_eq!(l.route, Route::Home);
+
+    click_button(&mut l, size, ButtonId::OpenAccountSwitcher);
+    click_button(&mut l, size, ButtonId::AddAccount);
+    assert!(l.adding_account);
+    click_button(&mut l, size, ButtonId::OpenOfflineEntry);
+    assert_eq!(l.auth_form, Some(super::AuthForm::Offline));
+    assert!(l.escape());
+    assert!(l.auth_form.is_none());
+    assert!(l.adding_account);
+    assert!(l.escape());
+    assert!(!l.adding_account);
+    assert!(!l.escape());
+    assert_eq!(l.route, Route::Home);
+}

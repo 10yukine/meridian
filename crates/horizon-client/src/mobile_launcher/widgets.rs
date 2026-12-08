@@ -964,12 +964,20 @@ pub(super) fn draw_input_box(
 ) {
     let hit = HitRect { id, x, y, w, h };
     if let Some(p) = ui.paint() {
+        let hovered = hit.contains(p.cursor);
+        let fill = if hovered && !focused {
+            palette::surface_hover()
+        } else {
+            palette::surface()
+        };
         let bdr = if focused {
             palette::accent_star()
+        } else if hovered {
+            color::with_alpha(palette::accent_star(), 0.55)
         } else {
             palette::border()
         };
-        p.rounded(x, y, w, h, 9.0, palette::surface());
+        p.rounded(x, y, w, h, 9.0, fill);
         p.border(x, y, w, h, 9.0, bdr);
         let mut tx = x + 12.0;
         if !label.is_empty() {

@@ -181,6 +181,15 @@ enum SignInProvider {
     Ely,
 }
 
+/// What icon a PC's pointer shows where it sits (`sync_cursor`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CursorKind {
+    #[default]
+    Default,
+    Pointer,
+    Text,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ButtonId {
     // Persistent shell (top, sidebar, bottom)
@@ -305,6 +314,22 @@ enum ButtonId {
     CancelPendingOpen,
     CycleExportWorld,
     ExportWorld,
+}
+
+impl ButtonId {
+    fn is_text_input(self) -> bool {
+        matches!(
+            self,
+            Self::FocusOfflineName
+                | Self::FocusElyUsername
+                | Self::FocusElyPassword
+                | Self::FocusElyOtp
+                | Self::FocusModSearch
+                | Self::FocusRenameInput
+                | Self::FocusLogSearch
+                | Self::FocusGameArgs
+        )
+    }
 }
 
 /// The last question shown over the page, kept so it can draw while fading out (0.14 s).
@@ -1111,8 +1136,15 @@ impl MobileLauncher {
     }
 
     /// Esc on a PC: closes what is open over the page (a question, a pop-up, the profile list,
-    /// the account list, a name being typed, the log's search). Whether anything was.
+    /// the account list, a name or args being typed, an open auth form, the log's search). Whether anything was.
     pub fn escape(&mut self) -> bool {
+        if self.auth_form.is_some() {
+            self.auth_form = None;
+            self.offline_error = None;
+            self.ely_error = None;
+            self.clear_ely_secrets();
+            return true;
+        }
         let open = self.confirm_free_space
             || self.confirm_remove_profile.is_some()
             || self.language_popup_open
@@ -1125,6 +1157,8 @@ impl MobileLauncher {
             || self.profile_rename.is_some()
             || self.log_search_open
             || self.mod_search_focused
+            || self.game_args_focused
+            || self.adding_account
             || self.route == Route::AccountSwitcher;
         self.confirm_free_space = false;
         self.confirm_remove_profile = None;
@@ -1139,6 +1173,14 @@ impl MobileLauncher {
         self.log_search_open = false;
         self.log_search_focused = false;
         self.mod_search_focused = false;
+        if self.game_args_focused {
+            self.save_game_args();
+        }
+        if self.adding_account {
+            self.adding_account = false;
+            self.drop_stale_sign_in();
+            self.route = Route::Home;
+        }
         if self.route == Route::AccountSwitcher {
             self.route = Route::Home;
         }
@@ -1150,11 +1192,20 @@ impl MobileLauncher {
         self.route == Route::Skins
     }
 
+    /// What icon a PC's pointer should show over `ui.cursor` (I-beam over text fields, hand over
+    /// buttons and rows, arrow elsewhere).
+    pub fn cursor_kind(&self, ui: &Ui) -> CursorKind {
+        let hits = self.layout(&mut Canvas::Hit(ui));
+        match hits.iter().rev().find(|h| h.contains(ui.cursor)) {
+            Some(hit) if hit.id.is_text_input() => CursorKind::Text,
+            Some(_) => CursorKind::Pointer,
+            None => CursorKind::Default,
+        }
+    }
+
     /// Whether the pointer is over something that takes a click (a PC shows a hand there).
     pub fn hovering(&self, ui: &Ui) -> bool {
-        self.layout(&mut Canvas::Hit(ui))
-            .iter()
-            .any(|h| h.contains(ui.cursor))
+        self.cursor_kind(ui) != CursorKind::Default
     }
 
     fn is_onboarding(&self, accounts: &[Account]) -> bool {
