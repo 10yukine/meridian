@@ -850,7 +850,8 @@ fn rule_architectures() -> Vec<&'static str> {
 
 /// The kernel release Python's `platform.release()` reports (only old version JSONs ask).
 fn os_release() -> String {
-    #[cfg(unix)]
+    // iOS runs no other program (and has no `uname` to run).
+    #[cfg(all(unix, not(target_os = "ios")))]
     {
         if let Ok(out) = std::process::Command::new("uname").arg("-r").output() {
             return String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -972,7 +973,7 @@ fn client_library_artifacts(manifest: &Value) -> Result<Vec<(&str, &Value)>, Str
 /// (`EventLoopGroupHolder.remote` asks `KQueue.isAvailable()`, then `Epoll.isAvailable()`), and
 /// Prism Launcher never downloads them (#1487). Preparing imports one when the launcher has it.
 fn runs_without(name: &str) -> bool {
-    if cfg!(target_os = "android") && desktop_native(name) {
+    if cfg!(any(target_os = "android", target_os = "ios")) && desktop_native(name) {
         return true;
     }
     let mut parts = name.split(':');

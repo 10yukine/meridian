@@ -59,4 +59,26 @@ fn in_process_java() {
         // The binaries and tests find libjvm.so without LD_LIBRARY_PATH.
         println!("cargo:rustc-link-arg=-Wl,-rpath,{server}");
     }
+    if os == "ios" {
+        link_zero();
+    }
+}
+
+/// iOS: OpenJDK Zero (`libjvm.a`, the JDK's static libraries and libffi) linked into the app.
+/// `rustc-link-lib` from a dependency reaches the final binary; `rustc-link-arg` would not.
+fn link_zero() {
+    println!("cargo:rerun-if-env-changed=MERIDIAN_ZERO_LIBS");
+    let dir = std::env::var("MERIDIAN_ZERO_LIBS")
+        .expect("MERIDIAN_ZERO_LIBS: the folder with libjvm.a, the JDK .a files and libffi.a");
+    println!("cargo:rustc-link-search=native={dir}");
+    // Whole archive (-force_load): the VM finds the JDK's natives (Java_*, JNI_OnLoad_*) with
+    // dlsym, so nothing refers to them and an ordinary link would drop them.
+    for lib in [
+        "jvm", "java", "nio", "net", "zip", "jimage", "verify", "management", "management_ext",
+        "extnet", "syslookup", "fallbackLinker", "ffi",
+    ] {
+        println!("cargo:rustc-link-lib=static:+whole-archive,-bundle={lib}");
+    }
+    println!("cargo:rustc-link-lib=dylib=z");
+    println!("cargo:rustc-link-lib=dylib=c++");
 }

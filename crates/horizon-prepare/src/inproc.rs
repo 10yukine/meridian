@@ -83,6 +83,19 @@ fn options() -> Vec<String> {
     options
 }
 
+/// Why the in-process JVM can't be used any more, if so: it called `System.exit`, or it never
+/// started. Neither can be undone in this process (HotSpot makes one VM only), so a retry would
+/// fail the same way until the app is opened again.
+pub fn broken() -> Option<String> {
+    if let Some(code) = *locked(&EXITED) {
+        return Some(exited(code));
+    }
+    match VM.get() {
+        Some(Err(why)) => Some(why.clone()),
+        _ => None,
+    }
+}
+
 fn exited(code: i32) -> String {
     format!("Java called System.exit({code}); the in-process JVM cannot go on")
 }
@@ -733,7 +746,7 @@ impl Drop for Worker {
 pub(crate) fn available_mb() -> Option<u64> {
     #[cfg(target_os = "ios")]
     {
-        extern "C" {
+        unsafe extern "C" {
             fn os_proc_available_memory() -> usize;
         }
         // SAFETY: a plain libSystem call with no arguments.

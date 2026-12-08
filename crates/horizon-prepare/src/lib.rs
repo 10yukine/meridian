@@ -481,7 +481,16 @@ impl Run<'_> {
         self.bundles
             .lock()
             .unwrap()
-            .get_or_insert_with(|| exporters::classes(self))
+            .get_or_insert_with(|| {
+                // No javac runs in process (nor anything else that spawns): the bundle shipped
+                // with the app has to be the one these sources and pins name.
+                #[cfg(in_process_java)]
+                if self.jdk.is_in_process() && !exporters::available(&self.root) {
+                    return Err("Meridian's exporter classes do not match its game files; reinstall Meridian"
+                        .into());
+                }
+                exporters::classes(self)
+            })
             .clone()
     }
 
