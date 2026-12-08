@@ -74,7 +74,7 @@ pub(crate) fn plan_game(
         .ok_or("The version file has no libraries")?;
     // A phone runs no desktop native code: preparing does without it there.
     let wanted = |l: &Value| {
-        !(cfg!(target_os = "android")
+        !(cfg!(any(target_os = "android", target_os = "ios"))
             && l["name"]
                 .as_str()
                 .is_some_and(horizon_prepare::artifacts::desktop_native))

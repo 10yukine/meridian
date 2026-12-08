@@ -7,6 +7,13 @@ use std::{
 
 pub(super) const SAVE_ERROR: &str = "Could not save your account. Try signing in again.";
 
+/// iPhone: the app's private folder, not the game root (Documents, which the Files app shows).
+#[cfg(target_os = "ios")]
+pub(super) fn private_account_file(_root: &Path) -> Option<PathBuf> {
+    crate::ios_private_dir().map(|dir| dir.join("launcher-account.json"))
+}
+
+#[cfg(not(target_os = "ios"))]
 pub(super) fn private_account_file(root: &Path) -> Option<PathBuf> {
     // Only accept Android's internal data directories, including the path resolved through
     // /data/data on the primary user. A game folder on shared storage never receives credentials.

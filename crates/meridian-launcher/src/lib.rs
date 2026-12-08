@@ -124,6 +124,15 @@ pub enum ProfileState {
     Failed(String),
 }
 
+/// iPhone: the app's private folder (`Library/Application Support/Meridian`, which the Files app
+/// does not show; the game root is Documents, which it does). Sign-in tokens never go to the root.
+#[cfg(target_os = "ios")]
+pub(crate) fn ios_private_dir() -> Option<std::path::PathBuf> {
+    let dir = std::path::Path::new(&std::env::var_os("HOME")?).join("Library/Application Support/Meridian");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
 /// A profile's game folder under the launcher's game root: the root itself for [`VANILLA`],
 /// `profiles/<id>` otherwise. Ids are folder names the backend chose, never player input.
 pub fn profile_dir(root: &std::path::Path, id: &str) -> std::path::PathBuf {

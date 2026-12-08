@@ -136,7 +136,7 @@ pub struct Real {
 
 impl Real {
     pub fn new(root: PathBuf) -> Self {
-        let account_file = if cfg!(target_os = "android") {
+        let account_file = if cfg!(any(target_os = "android", target_os = "ios")) {
             remembered::private_account_file(&root)
         } else {
             None
@@ -795,7 +795,8 @@ impl Backend for Real {
                             &cancel,
                             #[cfg(all(target_os = "android", target_arch = "aarch64"))]
                             &java_warm,
-                        )?;
+                        )
+                        .map_err(java_is_spent)?;
                         base_ready.store(true, Relaxed);
                         spawn_later(root.clone(), later_cancel);
                         // Installing filled the cache again.
@@ -1554,6 +1555,52 @@ fn drop_asset_objects(game: &Path) {
 
 const LATER_JOBS: usize = 8;
 
+/// iPhone: the one JVM of this process, with the settings for a phone's memory: a heap that
+/// leaves room for the launcher and the game's own files, the serial collector, and no shared
+/// archive, signal handlers, perf-data file or attach socket (its path would be too long).
+#[cfg(target_os = "ios")]
+fn ios_jdk() -> Result<horizon_prepare::java::Jdk, String> {
+    use horizon_prepare::java;
+    if let Some(why) = java::in_process_broken() {
+        return Err(why);
+    }
+    let app = std::env::current_exe()
+        .map_err(|e| e.to_string())?
+        .parent()
+        .ok_or("The app has no folder")?
+        .to_path_buf();
+    // A short path: Java's temporary files and sockets live here.
+    let tmp = std::env::temp_dir().join("j");
+    fs::create_dir_all(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    java::set_in_process_options(
+        [
+            "-Xmx1280m",
+            "-XX:CompressedClassSpaceSize=512m",
+            "-XX:+UseSerialGC",
+            "-Xshare:off",
+            "-Xrs",
+            "-XX:-UsePerfData",
+            "-XX:+DisableAttachMechanism",
+        ]
+        .map(String::from)
+        .into_iter()
+        .chain([format!("-Djava.io.tmpdir={}", tmp.display())])
+        .collect(),
+    );
+    // Java's home is the app's `lib` folder (the VM reads its module image from `lib/modules`).
+    Ok(java::Jdk::in_process(&app.join("lib")))
+}
+
+/// A preparation's error; on iPhone, once Java has stopped for good (an exit, or a VM that did not
+/// start) a retry cannot work, so it says to open the app again.
+fn java_is_spent(error: String) -> String {
+    #[cfg(target_os = "ios")]
+    if let Some(why) = horizon_prepare::java::in_process_broken() {
+        return format!("Java stopped and cannot restart. Close Meridian and open it again. ({why})");
+    }
+    error
+}
+
 fn prepare(
     root: &Path,
     state: &Arc<Mutex<Setup>>,
@@ -1668,7 +1715,10 @@ fn prepare(
                 java.join()
                     .map_err(|_| "The Java download stopped unexpectedly".to_owned())??,
             );
-            #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+            // iPhone: the JVM linked into the app, in this process; nothing is downloaded or spawned.
+            #[cfg(target_os = "ios")]
+            let jdk = Some(ios_jdk()?);
+            #[cfg(not(any(all(target_os = "android", target_arch = "aarch64"), target_os = "ios")))]
             let jdk = None;
             Ok::<_, String>(jdk)
         })?;

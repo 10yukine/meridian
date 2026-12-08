@@ -120,7 +120,18 @@ pub fn last_played(root: &Path) -> Option<String> {
 /// The online account's session for the game (`--session-file`): mode 0600, read once and
 /// deleted by the game.
 pub fn session_file(root: &Path) -> PathBuf {
+    // iPhone: the root is Documents, which the Files app shows; the token waits in private storage.
+    #[cfg(target_os = "ios")]
+    if let Some(dir) = crate::ios_private_dir() {
+        return dir.join(SESSION);
+    }
     root.join(SESSION)
+}
+
+/// Whether the game's files are prepared in `root` (all there and current): what the launcher
+/// calls Ready.
+pub fn prepared(root: &Path) -> bool {
+    horizon_prepare::check(root, &resources_dir(root)).is_ok_and(|missing| missing.is_empty())
 }
 
 /// The prepared resources, which every profile's game shares.
