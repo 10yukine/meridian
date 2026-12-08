@@ -397,9 +397,19 @@ impl MobileLauncher {
                     .collect::<Vec<_>>()
             })
             .collect();
-        let max_back = (wrapped.len() as f32 * line_h - box_h).max(0.0);
+        let total_h = wrapped.len() as f32 * line_h;
+        let max_back = (total_h - box_h).max(0.0);
         self.log_scroll_max.set(max_back);
         let offset = self.log_scroll.min(max_back);
+        let scrollbar = self
+            .desktop
+            .then(|| log_scrollbar_thumb(box_y, box_h, total_h, offset))
+            .flatten();
+        let line_w = if scrollbar.is_some() {
+            (iw - 8.0).max(0.0)
+        } else {
+            iw
+        };
         let Some(p) = ui.paint() else {
             return;
         };
@@ -442,7 +452,7 @@ impl MobileLauncher {
                 p.rounded(
                     ix,
                     ly,
-                    iw,
+                    line_w,
                     line_h,
                     4.0,
                     color::with_alpha(ink, if *level == 2 { 0.07 } else { 0.05 }),
@@ -455,6 +465,25 @@ impl MobileLauncher {
         let g = |v: f32| (v * p.density).round() / p.batch.scale;
         p.batch
             .clip_since(first_vertex, g(ix), g(box_y), g(ix + iw), g(box_y + box_h));
+        if let Some((thumb_y, thumb_h)) = scrollbar {
+            let track_x = ix + iw - 4.0;
+            p.rounded(
+                track_x,
+                box_y,
+                4.0,
+                box_h,
+                2.0,
+                color::with_alpha(palette::border_subtle(), 0.55),
+            );
+            p.rounded(
+                track_x,
+                thumb_y,
+                4.0,
+                thumb_h,
+                2.0,
+                color::with_alpha(palette::accent(), 0.42),
+            );
+        }
     }
 
     fn draw_log_search_icon(
@@ -999,4 +1028,23 @@ fn wrap_log(ui: &crate::ui_theme::Ui<'_>, text: &str, width: f32, size: f32) -> 
         lines.push(line);
     }
     lines
+}
+
+/// Geometry `(thumb_y, thumb_h)` for a bottom-anchored scrollbar (`offset == 0` is the bottom,
+/// `offset == content_h - track_h` is the top). Returns `None` when the content fits or the
+/// track is too short.
+pub(super) fn log_scrollbar_thumb(
+    track_y: f32,
+    track_h: f32,
+    content_h: f32,
+    offset: f32,
+) -> Option<(f32, f32)> {
+    let max_back = content_h - track_h;
+    if max_back <= 0.5 || track_h < 24.0 || content_h <= 0.0 {
+        return None;
+    }
+    let thumb_h = ((track_h / content_h) * track_h).clamp(20.0, track_h);
+    let frac = (1.0 - (offset / max_back).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    let thumb_y = track_y + (track_h - thumb_h) * frac;
+    Some((thumb_y, thumb_h))
 }

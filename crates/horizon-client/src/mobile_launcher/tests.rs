@@ -4281,3 +4281,26 @@ fn desktop_settings_column_centers_within_740_dp() {
         assert_eq!(tab_x, col_x);
     }
 }
+
+#[test]
+fn home_log_scrollbar_thumb_tracks_bottom_anchored_scroll() {
+    use super::home::log_scrollbar_thumb;
+    assert_eq!(log_scrollbar_thumb(100.0, 120.0, 120.0, 0.0), None);
+    assert_eq!(log_scrollbar_thumb(100.0, 20.0, 200.0, 0.0), None);
+
+    let (y_bottom, h_bottom) = log_scrollbar_thumb(100.0, 120.0, 240.0, 0.0).unwrap();
+    assert_eq!(h_bottom, 60.0);
+    assert_eq!(y_bottom, 160.0);
+
+    let (y_mid, h_mid) = log_scrollbar_thumb(100.0, 120.0, 240.0, 60.0).unwrap();
+    assert_eq!(h_mid, 60.0);
+    assert_eq!(y_mid, 130.0);
+
+    let (y_top, h_top) = log_scrollbar_thumb(100.0, 120.0, 240.0, 120.0).unwrap();
+    assert_eq!(h_top, 60.0);
+    assert_eq!(y_top, 100.0);
+
+    let (y_tiny, h_tiny) = log_scrollbar_thumb(50.0, 100.0, 4_000.0, 0.0).unwrap();
+    assert_eq!(h_tiny, 20.0);
+    assert_eq!(y_tiny, 130.0);
+}
