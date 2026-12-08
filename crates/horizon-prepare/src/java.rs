@@ -21,7 +21,7 @@ pub struct Jdk {
 #[cfg(in_process_java)]
 pub use crate::inproc::{
     broken as in_process_broken, set_jvm_options as set_in_process_options,
-    set_user_dir as set_in_process_user_dir,
+    set_user_dir as set_in_process_user_dir, started as in_process_started,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(3600);

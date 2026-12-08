@@ -730,3 +730,10 @@ pub mod update;
 pub use account::NOT_APPROVED;
 pub use i18n::{Language, LanguageDownload};
 pub use real::Real;
+
+/// iPhone: whether this process already ran the JVM (preparing). Its heap stays for the life of
+/// the process, so the game does not start next to it: the player opens the app again.
+#[cfg(target_os = "ios")]
+pub fn jvm_started() -> bool {
+    horizon_prepare::java::in_process_started()
+}

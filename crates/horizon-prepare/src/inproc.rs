@@ -96,6 +96,12 @@ pub fn broken() -> Option<String> {
     }
 }
 
+/// Whether this process has tried to create the JVM (HotSpot makes one VM only, and its heap
+/// stays for the life of the process).
+pub fn started() -> bool {
+    VM.get().is_some()
+}
+
 fn exited(code: i32) -> String {
     format!("Java called System.exit({code}); the in-process JVM cannot go on")
 }
