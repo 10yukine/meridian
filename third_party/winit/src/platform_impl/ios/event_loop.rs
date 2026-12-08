@@ -35,6 +35,9 @@ use super::app_state::{send_occluded_event_for_all_windows, AppState, EventWrapp
 use super::notification_center::create_observer;
 use super::{app_state, monitor, MonitorHandle};
 
+/// Meridian: `exit()` was called (iOS cannot end the loop itself).
+static EXIT_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[derive(Debug)]
 pub struct ActiveEventLoop {
     pub(super) mtm: MainThreadMarker,
@@ -88,11 +91,14 @@ impl ActiveEventLoop {
     pub(crate) fn exit(&self) {
         // https://developer.apple.com/library/archive/qa/qa1561/_index.html
         // it is not possible to quit an iOS app gracefully and programmatically
-        tracing::warn!("`ControlFlow::Exit` ignored on iOS");
+        // Meridian: the loop goes on, but the request is kept: `exiting()` says it, and the app
+        // (not winit) ends the process once it has saved what it holds.
+        EXIT_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+        tracing::warn!("`ControlFlow::Exit` requested on iOS: the app ends the process");
     }
 
     pub(crate) fn exiting(&self) -> bool {
-        false
+        EXIT_REQUESTED.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub(crate) fn owned_display_handle(&self) -> OwnedDisplayHandle {
