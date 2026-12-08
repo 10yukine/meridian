@@ -4390,3 +4390,79 @@ fn desktop_cursor_kind_distinguishes_text_inputs_buttons_and_empty_space() {
     });
     assert_eq!(with_ui(size, args_pt, |ui| l.cursor_kind(ui)), CursorKind::Text);
 }
+
+#[test]
+fn desktop_shell_polish_hides_quit_adds_accounts_back_and_escapes_args_and_auth() {
+    let mut mobile = MobileLauncher::new(Box::new(StubBackend {
+        accounts: vec![Account::Offline {
+            name: "Steve".into(),
+        }],
+        active: Some(0),
+        setup: Setup::Ready,
+        ..StubBackend::default()
+    }));
+    let mobile_size = [914, 411];
+    click_button(&mut mobile, mobile_size, ButtonId::OpenSettings);
+    shown(&mobile, mobile_size);
+    mobile.scroll(0.0, -10_000.0);
+    assert!(shown(&mobile, mobile_size).contains(&ButtonId::Quit));
+
+    let mut l = MobileLauncher::new(Box::new(StubBackend {
+        accounts: vec![Account::Microsoft {
+            name: "Player".into(),
+        }],
+        active: Some(0),
+        setup: Setup::Ready,
+        ..StubBackend::default()
+    }));
+    l.set_desktop(true);
+    let size = [1280, 720];
+
+    click_button(&mut l, size, ButtonId::OpenSettings);
+    shown(&l, size);
+    l.scroll(0.0, -10_000.0);
+    let ids = shown(&l, size);
+    assert!(!ids.contains(&ButtonId::Quit));
+    assert!(ids.contains(&ButtonId::ExportDiagnostics));
+
+    click_button(&mut l, size, ButtonId::FocusGameArgs);
+    assert!(l.game_args_focused);
+    assert!(l.escape());
+    assert!(!l.game_args_focused);
+
+    click_button(&mut l, size, ButtonId::OpenSkins);
+    for s in [[1024, 576], [1280, 720]] {
+        assert_hits_fit_without_overlap(&l, s, "desktop skins drop hint");
+    }
+
+    click_button(&mut l, size, ButtonId::OpenAccountSwitcher);
+    assert_hits_fit_without_overlap(&l, size, "desktop accounts back");
+    let back_hit = with_ui(size, (0.0, 0.0), |ui| {
+        let hits = l.layout(&mut Canvas::Hit(ui));
+        *hits
+            .iter()
+            .find(|h| h.id == ButtonId::GoHome && h.x >= 200.0)
+            .unwrap()
+    });
+    with_ui(
+        size,
+        (back_hit.x + back_hit.w * 0.5, back_hit.y + back_hit.h * 0.5),
+        |ui| {
+            l.click(ui);
+        },
+    );
+    assert_eq!(l.route, Route::Home);
+
+    click_button(&mut l, size, ButtonId::OpenAccountSwitcher);
+    click_button(&mut l, size, ButtonId::AddAccount);
+    assert!(l.adding_account);
+    click_button(&mut l, size, ButtonId::OpenOfflineEntry);
+    assert_eq!(l.auth_form, Some(super::AuthForm::Offline));
+    assert!(l.escape());
+    assert!(l.auth_form.is_none());
+    assert!(l.adding_account);
+    assert!(l.escape());
+    assert!(!l.adding_account);
+    assert!(!l.escape());
+    assert_eq!(l.route, Route::Home);
+}

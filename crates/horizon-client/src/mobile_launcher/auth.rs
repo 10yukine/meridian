@@ -932,15 +932,35 @@ impl MobileLauncher {
         let mut cy = y + if compact_v { 10.0 } else { 18.0 };
         let hdr_h = if compact_v { 34.0 } else { 40.0 };
 
-        if let Some(p) = ui.paint() {
-            p.text_line(
-                Face::SemiBold,
-                if compact_v { 19.0 } else { 22.0 },
-                hdr_h,
+        let title_x = if self.desktop {
+            draw_button(
+                ui,
+                hits,
+                ButtonId::GoHome,
                 inner_x,
                 cy,
+                84.0,
+                hdr_h,
+                Tone::Secondary,
+                tr("Back"),
+            );
+            inner_x + 96.0
+        } else {
+            inner_x
+        };
+        if let Some(p) = ui.paint() {
+            let max_title_w = (inner_w - 156.0 - 12.0 - if self.desktop { 96.0 } else { 0.0 })
+                .max(40.0);
+            let title_sz = if compact_v { 19.0 } else { 22.0 };
+            let fit_title = truncate_to_fit(p, Face::SemiBold, title_sz, tr("Accounts"), max_title_w);
+            p.text_line(
+                Face::SemiBold,
+                title_sz,
+                hdr_h,
+                title_x,
+                cy,
                 palette::text(),
-                tr("Accounts"),
+                &fit_title,
             );
             p.rounded(
                 x + 1.0,

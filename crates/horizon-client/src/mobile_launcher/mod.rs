@@ -1136,8 +1136,15 @@ impl MobileLauncher {
     }
 
     /// Esc on a PC: closes what is open over the page (a question, a pop-up, the profile list,
-    /// the account list, a name being typed, the log's search). Whether anything was.
+    /// the account list, a name or args being typed, an open auth form, the log's search). Whether anything was.
     pub fn escape(&mut self) -> bool {
+        if self.auth_form.is_some() {
+            self.auth_form = None;
+            self.offline_error = None;
+            self.ely_error = None;
+            self.clear_ely_secrets();
+            return true;
+        }
         let open = self.confirm_free_space
             || self.confirm_remove_profile.is_some()
             || self.language_popup_open
@@ -1150,6 +1157,8 @@ impl MobileLauncher {
             || self.profile_rename.is_some()
             || self.log_search_open
             || self.mod_search_focused
+            || self.game_args_focused
+            || self.adding_account
             || self.route == Route::AccountSwitcher;
         self.confirm_free_space = false;
         self.confirm_remove_profile = None;
@@ -1164,6 +1173,14 @@ impl MobileLauncher {
         self.log_search_open = false;
         self.log_search_focused = false;
         self.mod_search_focused = false;
+        if self.game_args_focused {
+            self.save_game_args();
+        }
+        if self.adding_account {
+            self.adding_account = false;
+            self.drop_stale_sign_in();
+            self.route = Route::Home;
+        }
         if self.route == Route::AccountSwitcher {
             self.route = Route::Home;
         }

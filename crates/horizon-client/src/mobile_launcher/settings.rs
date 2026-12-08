@@ -188,7 +188,15 @@ impl MobileLauncher {
             .skin_error
             .clone()
             .map(|why| (why, col_danger))
-            .or(upload_status);
+            .or(upload_status)
+            .or_else(|| {
+                (self.desktop && ms_or_offline).then(|| {
+                    (
+                        tr("Or drop a PNG skin onto this window.").to_owned(),
+                        palette::muted(),
+                    )
+                })
+            });
 
         let head_h = if compact_v { 42.0 } else { 46.0 };
         let btn_gap = if compact_v { 6.0 } else { 8.0 };
@@ -641,7 +649,8 @@ impl MobileLauncher {
                         content_h += row_h;
                     }
                     if full {
-                        content_h += 5.0 * row_h + 26.0;
+                        let about_rows = if self.desktop { 4.0 } else { 5.0 };
+                        content_h += about_rows * row_h + 26.0;
                     }
                     content_h
                 }
@@ -1257,7 +1266,9 @@ impl MobileLauncher {
                 ];
                 buttons(ui, hits, cy, row_h, &links);
             }
-            if let Some(cy) = rows.next(row_h, row_h) {
+            if !self.desktop
+                && let Some(cy) = rows.next(row_h, row_h)
+            {
                 name(ui, cy, row_h, tr("Quit Launcher"));
                 buttons(
                     ui,
