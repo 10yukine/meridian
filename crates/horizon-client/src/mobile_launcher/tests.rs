@@ -4174,3 +4174,77 @@ fn desktop_pagination_shows_prev_next_arrows_and_wheel_pages_accounts() {
     let ids = shown(&l, size);
     assert!(!ids.contains(&ButtonId::ProfileModsPrev) && !ids.contains(&ButtonId::RegistryModsPrev));
 }
+
+#[test]
+fn desktop_pack_and_shader_panes_align_with_mods_headings() {
+    assert_eq!(
+        super::mods::pack_pane_headings(ProfileContent::Packs),
+        ("Resource Packs", "Pack Catalogue")
+    );
+    assert_eq!(
+        super::mods::pack_pane_headings(ProfileContent::Shaders),
+        ("Shader Packs", "Shader Catalogue")
+    );
+
+    let mut profiles = StubBackend::default().profiles;
+    profiles.push(Profile {
+        id: "pack".into(),
+        name: "Pack".into(),
+        description: String::new(),
+        mods: 0,
+        size: 0,
+        worlds: 0,
+        state: ProfileState::Installed,
+    });
+    let mut l = MobileLauncher::new(Box::new(StubBackend {
+        accounts: vec![Account::Offline {
+            name: "Steve".into(),
+        }],
+        active: Some(0),
+        setup: Setup::Ready,
+        profiles,
+        selected_profile: "pack".into(),
+        ..StubBackend::default()
+    }));
+    l.set_desktop(true);
+    click_button(&mut l, [1280, 720], ButtonId::OpenMods);
+
+    for size in [[1280, 720], [1024, 576]] {
+        click_button(
+            &mut l,
+            size,
+            ButtonId::SelectProfileContent(ProfileContent::Mods),
+        );
+        let (mod_import, mod_search_y) = with_ui(size, (0.0, 0.0), |ui| {
+            let hits = l.layout(&mut Canvas::Hit(ui));
+            let imp = *hits
+                .iter()
+                .find(|h| h.id == ButtonId::ImportFile(ImportKind::Mod))
+                .unwrap();
+            let search = hits
+                .iter()
+                .find(|h| h.id == ButtonId::FocusModSearch)
+                .unwrap();
+            (imp, search.y)
+        });
+
+        for (content, kind, tag) in [
+            (ProfileContent::Packs, ImportKind::ResourcePack, "desktop packs headings"),
+            (ProfileContent::Shaders, ImportKind::ShaderPack, "desktop shaders headings"),
+        ] {
+            click_button(&mut l, size, ButtonId::SelectProfileContent(content));
+            assert_hits_fit_without_overlap(&l, size, tag);
+            let (imp, search) = with_ui(size, (0.0, 0.0), |ui| {
+                let hits = l.layout(&mut Canvas::Hit(ui));
+                (
+                    *hits.iter().find(|h| h.id == ButtonId::ImportFile(kind)).unwrap(),
+                    *hits.iter().find(|h| h.id == ButtonId::FocusModSearch).unwrap(),
+                )
+            });
+            assert_eq!(imp.x, mod_import.x);
+            assert_eq!(imp.y, mod_import.y);
+            assert_eq!(search.y, mod_search_y);
+            assert!(imp.x + imp.w < search.x);
+        }
+    }
+}

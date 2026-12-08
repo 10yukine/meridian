@@ -722,69 +722,202 @@ impl MobileLauncher {
             ProfileContent::Shaders => ImportKind::ShaderPack,
             ProfileContent::Mods => return,
         };
+        let files = &self.profile_pack_files;
         if let Some(p) = ui.paint() {
             let separator = (x + w + right_x) * 0.5;
             p.rounded(separator, y, 1.0, h, 0.0, palette::border_subtle());
         }
-        if !self.file_busy {
+        let (left_top, catalog_top) = if self.desktop {
+            let (left_title, right_title) = pack_pane_headings(self.profile_content);
+            let head_w = if self.file_busy {
+                let busy_lbl = tr("Importing…");
+                let busy_w = ui.ro().measure(Face::Medium, ui_theme::small(), busy_lbl);
+                if let Some(p) = ui.paint() {
+                    p.text_line(
+                        Face::Medium,
+                        ui_theme::small(),
+                        control_h,
+                        x + w - busy_w,
+                        y,
+                        palette::accent_star(),
+                        busy_lbl,
+                    );
+                }
+                (w - busy_w - 10.0).max(0.0)
+            } else {
+                let add_lbl = tr("Add from file");
+                let add_w = (ui.ro().measure(Face::Medium, ui_theme::sizes().ui, add_lbl) + 24.0)
+                    .min(w * 0.5)
+                    .round();
+                draw_button(
+                    ui,
+                    hits,
+                    ButtonId::ImportFile(kind),
+                    x + w - add_w,
+                    y,
+                    add_w,
+                    control_h,
+                    Tone::Secondary,
+                    add_lbl,
+                );
+                w - add_w - 10.0
+            };
+            let ultra_pane = h < 84.0;
+            let mut right_y = y;
+            if let Some(p) = ui.paint() {
+                let title = tr(left_title);
+                let fit_title = truncate_to_fit(p, Face::SemiBold, 13.5, title, head_w);
+                p.text_line(
+                    Face::SemiBold,
+                    13.5,
+                    20.0,
+                    x,
+                    y + 4.0,
+                    palette::text(),
+                    &fit_title,
+                );
+                if !files.is_empty() {
+                    let count = files.len().to_string();
+                    let tw = p.measure(Face::SemiBold, 13.5, &fit_title);
+                    let cw = p.measure(Face::Mono, 11.0, &count);
+                    if tw + 10.0 + cw <= head_w {
+                        p.text_line(
+                            Face::Mono,
+                            11.0,
+                            20.0,
+                            x + head_w - cw,
+                            y + 4.0,
+                            palette::muted(),
+                            &count,
+                        );
+                    }
+                }
+                if !ultra_pane {
+                    let rtitle = tr(right_title);
+                    let fit_rtitle = truncate_to_fit(p, Face::SemiBold, 13.5, rtitle, w);
+                    p.text_line(
+                        Face::SemiBold,
+                        13.5,
+                        20.0,
+                        right_x,
+                        right_y,
+                        palette::text(),
+                        &fit_rtitle,
+                    );
+                    if let Some(browser) = &self.profile_pack_browser
+                        && !browser.hits.is_empty()
+                    {
+                        let count = format!("({})", browser.hits.len());
+                        let tw = p.measure(Face::SemiBold, 13.5, &fit_rtitle);
+                        let cw = p.measure(Face::Mono, 11.0, &count);
+                        if tw + 6.0 + cw <= w {
+                            p.text_line(
+                                Face::Mono,
+                                11.0,
+                                20.0,
+                                right_x + tw + 6.0,
+                                right_y,
+                                palette::muted(),
+                                &count,
+                            );
+                        }
+                    }
+                }
+            }
+            if !ultra_pane {
+                right_y += 22.0;
+            }
+            let find_w = 56.0;
+            draw_input_box(
+                ui,
+                hits,
+                ButtonId::FocusModSearch,
+                right_x,
+                right_y,
+                w - find_w - 6.0,
+                control_h,
+                if self.mod_search_query.is_empty() && !self.mod_search_focused {
+                    tr("Search")
+                } else {
+                    ""
+                },
+                &self.mod_search_query,
+                false,
+                self.mod_search_focused,
+            );
             draw_button(
                 ui,
                 hits,
-                ButtonId::ImportFile(kind),
-                x,
-                y,
-                w.min(120.0),
+                ButtonId::SubmitModSearch,
+                right_x + w - find_w,
+                right_y,
+                find_w,
                 control_h,
                 Tone::Secondary,
-                tr("Add from file"),
+                tr("Find"),
             );
-        }
-        let find_w = 54.0;
-        draw_input_box(
-            ui,
-            hits,
-            ButtonId::FocusModSearch,
-            right_x,
-            y,
-            w - find_w - 6.0,
-            control_h,
-            if self.mod_search_query.is_empty() && !self.mod_search_focused {
-                tr("Search")
-            } else {
-                ""
-            },
-            &self.mod_search_query,
-            false,
-            self.mod_search_focused,
-        );
-        draw_button(
-            ui,
-            hits,
-            ButtonId::SubmitModSearch,
-            right_x + w - find_w,
-            y,
-            find_w,
-            control_h,
-            Tone::Secondary,
-            tr("Find"),
-        );
+            (y + control_h + 6.0, right_y + control_h + 6.0)
+        } else {
+            if !self.file_busy {
+                draw_button(
+                    ui,
+                    hits,
+                    ButtonId::ImportFile(kind),
+                    x,
+                    y,
+                    w.min(120.0),
+                    control_h,
+                    Tone::Secondary,
+                    tr("Add from file"),
+                );
+            }
+            let find_w = 54.0;
+            draw_input_box(
+                ui,
+                hits,
+                ButtonId::FocusModSearch,
+                right_x,
+                y,
+                w - find_w - 6.0,
+                control_h,
+                if self.mod_search_query.is_empty() && !self.mod_search_focused {
+                    tr("Search")
+                } else {
+                    ""
+                },
+                &self.mod_search_query,
+                false,
+                self.mod_search_focused,
+            );
+            draw_button(
+                ui,
+                hits,
+                ButtonId::SubmitModSearch,
+                right_x + w - find_w,
+                y,
+                find_w,
+                control_h,
+                Tone::Secondary,
+                tr("Find"),
+            );
+            let top = y + control_h + 6.0;
+            (top, top)
+        };
 
-        let top = y + control_h + 6.0;
         let bottom = y + h;
-        if bottom - top < 22.0 {
+        if bottom - left_top < 22.0 {
             return;
         }
-        self.mod_lists.set(Some((top, (x + w + right_x) * 0.5)));
-        let files = &self.profile_pack_files;
+        self.mod_lists.set(Some((left_top, (x + w + right_x) * 0.5)));
         let local_rows = 28.0;
-        let (per_page, local_pages, local_end) = pages(files.len(), top, bottom, local_rows);
+        let (per_page, local_pages, local_end) = pages(files.len(), left_top, bottom, local_rows);
         let local_page = self.mods_list_page.min(local_pages - 1);
         self.mod_pages.set([local_pages, 1]);
         if files.is_empty() {
             draw_pack_text(
                 ui,
                 x,
-                top,
+                left_top,
                 w,
                 tr(empty_pack_installed_label(self.profile_content)),
                 palette::muted(),
@@ -796,7 +929,7 @@ impl MobileLauncher {
             .take(per_page)
             .enumerate()
         {
-            let row_y = top + row as f32 * local_rows;
+            let row_y = left_top + row as f32 * local_rows;
             if row_y + local_rows > local_end {
                 break;
             }
@@ -819,7 +952,10 @@ impl MobileLauncher {
         let Some(browser) = &self.profile_pack_browser else {
             return;
         };
-        let mut catalog_top = top;
+        let mut catalog_top = catalog_top;
+        if catalog_top + 22.0 > bottom {
+            return;
+        }
         if let Some(status) = &browser.status {
             catalog_top += draw_wrapped_status(ui, right_x, catalog_top, w, status, error_ink, 1);
         }
@@ -1433,6 +1569,14 @@ pub(super) fn draw_wrapped_status(
         }
     }
     shown.len() as f32 * 16.0 + 4.0
+}
+
+pub(super) fn pack_pane_headings(content: ProfileContent) -> (&'static str, &'static str) {
+    match content {
+        ProfileContent::Packs => ("Resource Packs", "Pack Catalogue"),
+        ProfileContent::Shaders => ("Shader Packs", "Shader Catalogue"),
+        ProfileContent::Mods => ("Profile Mods", "Mod Catalogue"),
+    }
 }
 
 pub(super) fn empty_pack_installed_label(content: ProfileContent) -> &'static str {
