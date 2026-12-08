@@ -766,6 +766,29 @@ pub(crate) fn available_mb() -> Option<u64> {
     }
 }
 
+// ponytail: stand-ins for os::_jit_exec_enabled, os::thread_wx_enable_write_impl and DefaultWXWriteMode, which
+// openjdk/mobile's Zero VM references on iOS but never defines. Nothing uses them at run time (no JIT).
+#[cfg(target_os = "ios")]
+std::arch::global_asm!(
+    ".text",
+    ".globl __ZN2os27thread_wx_enable_write_implEv",
+    ".p2align 2",
+    "__ZN2os27thread_wx_enable_write_implEv:",
+    "ret",
+    ".data",
+    ".globl _DefaultWXWriteMode",
+    ".p2align 2",
+    "_DefaultWXWriteMode:",
+    ".long 0",
+    ".section __DATA,__thread_vars,thread_local_variables",
+    ".globl __ZN2os17_jit_exec_enabledE",
+    "__ZN2os17_jit_exec_enabledE:",
+    ".quad __tlv_bootstrap",
+    ".quad 0",
+    ".quad __ZN2os17_jit_exec_enabledE$tlv$init",
+    ".tbss __ZN2os17_jit_exec_enabledE$tlv$init, 1",
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;
