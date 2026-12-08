@@ -4,6 +4,8 @@ pub(crate) mod horizon_look;
 use crate::{crash, game, logging};
 use horizon_mod_package::selection::{Argument, LaunchArguments};
 pub(crate) mod dedicated_arguments;
+#[cfg(target_os = "ios")]
+mod ios;
 pub(crate) mod runtime_environment;
 
 /// Validated startup state. No native hooks or workers may run before prepare returns.
@@ -34,20 +36,9 @@ pub fn prepare() -> Startup {
         if let Ok(extra) = std::env::var("HORIZON_EXTRA_ARGS") {
             command.args(extra.lines());
         }
-        // An iOS app starts in `/`, which it cannot write; the Files app shows Documents.
+        // The iPhone: its folders, and the launcher or the game (ios.rs).
         #[cfg(target_os = "ios")]
-        if let Some(user) = std::env::var_os("HOME") {
-            let documents = std::path::Path::new(&user).join("Documents");
-            std::fs::create_dir_all(&documents)?;
-            std::env::set_current_dir(&documents)?;
-            command.arg("--home").arg(&documents).arg("--game-dir").arg(&documents);
-            command.arg("--resources").arg(documents.join("resources"));
-        }
-        // Scratch (test4): can this phone run Java in the app? Logs to Documents/java-probe.log.
-        #[cfg(target_os = "ios")]
-        if let Some(user) = std::env::var_os("HOME") {
-            meridian_ios_probe::start(std::path::Path::new(&user).join("Documents"));
-        }
+        ios::start(&mut command)?;
         let launch = LaunchArguments::for_command(&command)?;
         let options = game::Options::validate(launch.clone())?;
         Ok((launch, options))

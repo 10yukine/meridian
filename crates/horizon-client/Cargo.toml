@@ -128,8 +128,8 @@ winit = { version = "0.30.13", features = ["android-native-activity"] }
 wgpu = { version = "30.0.1", default-features = false, features = ["gles"] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
-# Scratch (test4): the Java probe, started from entry.rs.
-meridian-ios-probe = { path = "../meridian-ios-probe" }
+# The iPhone's platform parts (entry/ios.rs): the open-file limit, the browser, the clipboard, the idle timer.
+meridian-ios = { path = "../meridian-ios" }
 
 [features]
 # Source retention only: not compiled/tested on the fork; incompatible with typed residency.

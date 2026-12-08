@@ -421,6 +421,9 @@ pub struct MobileLauncher {
     confirm_remove_profile: Option<(String, String)>,
     confirm_free_space: bool,
     pending_open: Option<PendingOpenPrompt>,
+    /// iPhone: Play wrote the hand-off, and only closing the app (which starts the game next
+    /// time) is left, since iOS can't start it again itself.
+    ready_to_close: bool,
     /// What Settings' "Free up space" did: the bytes freed, or why not.
     freed: Option<Result<u64, String>>,
     /// The Mods tab being renamed in place: its id and the name typed so far (empty: the old
@@ -584,6 +587,7 @@ impl MobileLauncher {
             confirm_remove_profile: None,
             confirm_free_space: false,
             pending_open: None,
+            ready_to_close: false,
             freed: None,
             profile_rename: None,
             skin_pick: None,
@@ -807,6 +811,13 @@ impl MobileLauncher {
         } else {
             i18n::set(Language::English);
         }
+    }
+
+    /// Shows the last question over everything: the game is ready, and the player closes the
+    /// app. Nothing else takes a tap (the button is `Quit`).
+    pub fn show_ready_to_close(&mut self) {
+        self.profile_popup_open = false;
+        self.ready_to_close = true;
     }
 
     /// Play stopped on the game's arguments: Settings shows why, under them.
@@ -2326,7 +2337,8 @@ impl MobileLauncher {
         // A question or modal over the page: the page shows, blurred, and only the overlay takes taps.
         let install_active =
             self.install_modal_open && matches!(setup, Setup::Running(_) | Setup::Failed { .. });
-        let popup = self.confirm_free_space
+        let popup = self.ready_to_close
+            || self.confirm_free_space
             || self.confirm_remove_profile.is_some()
             || self.language_popup_open
             || self.pending_open.is_some()
@@ -2487,7 +2499,10 @@ impl MobileLauncher {
                 );
             }
             let card_start = motion::mark(ui);
-            if self.confirm_free_space {
+            if self.ready_to_close {
+                *self.last_dialog.borrow_mut() = None;
+                self.draw_ready_to_close(ui, &mut hits, pop_x, pop_y, pop_w, pop_h);
+            } else if self.confirm_free_space {
                 let bytes = self.backend.reclaimable().unwrap_or(0);
                 *self.last_dialog.borrow_mut() = Some(ClosedDialog::FreeSpace { bytes });
                 self.draw_free_space_confirm(ui, &mut hits, pop_x, pop_y, pop_w, pop_h, bytes);

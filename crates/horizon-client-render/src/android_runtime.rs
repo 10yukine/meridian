@@ -357,6 +357,21 @@ pub fn tick() {
     }
 }
 
+/// Meridian (iPhone): how the platform keeps the screen on while the launcher prepares the game.
+static KEEP_AWAKE: OnceLock<fn(bool)> = OnceLock::new();
+
+/// Sets the platform's screen-on switch; the first one set stays.
+pub fn set_keep_awake(keep_awake: fn(bool)) {
+    let _ = KEEP_AWAKE.set(keep_awake);
+}
+
+/// Keeps the screen on (or lets it sleep again). Call from the thread the platform allows.
+pub fn keep_awake(on: bool) {
+    if let Some(platform) = KEEP_AWAKE.get() {
+        platform(on);
+    }
+}
+
 /// Meridian: how the platform holds the Wi-Fi multicast lock (`MeridianActivity.multicast`).
 static MULTICAST: OnceLock<fn(bool)> = OnceLock::new();
 

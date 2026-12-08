@@ -1,20 +1,17 @@
 [package]
-name = "meridian-ios-probe"
+name = "meridian-ios"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Scratch (test4): starts the iOS JRE in the app and runs Mojang's data generator"
+description = "Meridian's iOS platform parts: what horizon-client (no unsafe code) cannot hold"
 publish = false
 
 # iOS only: on other targets this builds an empty library.
 [target.'cfg(target_os = "ios")'.dependencies]
-chrono = { version = "0.4.42", default-features = false, features = ["clock", "std"] }
-jni-sys = "0.3"
 libc = "0.2"
-serde_json = "1"
-sha1 = "0.10"
-ureq = { version = "2", default-features = false, features = ["tls"] }
+objc2 = "0.5"
+objc2-foundation = { version = "0.2.2", default-features = false, features = ["NSString"] }
 
 [lints]
 workspace = true

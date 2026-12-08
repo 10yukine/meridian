@@ -1392,6 +1392,73 @@ impl MobileLauncher {
         );
     }
 
+    /// iPhone: the game is ready, and the app has to be closed and opened again (iOS can't start
+    /// it for the player). One button, which ends the app.
+    pub(super) fn draw_ready_to_close(
+        &self,
+        ui: &mut Canvas<'_, '_>,
+        hits: &mut Vec<HitRect>,
+        x: f32,
+        y: f32,
+        w: f32,
+        avail_h: f32,
+    ) {
+        let compact_v = avail_h < 280.0;
+        let card_h = (if compact_v { 176.0_f32 } else { 204.0 }).min(avail_h);
+        let cy_top = y + ((avail_h - card_h) * 0.5).max(0.0).round();
+        draw_plate(ui, x, cy_top, w, card_h, palette::border());
+        let inner_x = x + 24.0;
+        let inner_w = w - 48.0;
+        let btn_h = if compact_v { 40.0 } else { 46.0 };
+        let btn_y = cy_top + card_h - btn_h - if compact_v { 10.0 } else { 16.0 };
+        if let Some(p) = ui.paint() {
+            let mut cy = cy_top + if compact_v { 12.0 } else { 20.0 };
+            p.text_line(
+                Face::SemiBold,
+                if compact_v { 19.0 } else { 22.0 },
+                if compact_v { 26.0 } else { 32.0 },
+                inner_x,
+                cy,
+                palette::text(),
+                tr("Ready to play"),
+            );
+            cy += if compact_v { 30.0 } else { 40.0 };
+            let lines = ((btn_y - 8.0 - cy) / 20.0).floor().max(0.0) as usize;
+            for (i, line) in wrap_lines(
+                p,
+                Face::Regular,
+                ui_theme::sizes().ui,
+                tr("Close Meridian and open it again to start the game."),
+                inner_w,
+            )
+            .into_iter()
+            .take(lines)
+            .enumerate()
+            {
+                p.text_line(
+                    Face::Regular,
+                    ui_theme::sizes().ui,
+                    20.0,
+                    inner_x,
+                    cy + i as f32 * 20.0,
+                    palette::body(),
+                    &line,
+                );
+            }
+        }
+        draw_button(
+            ui,
+            hits,
+            ButtonId::Quit,
+            inner_x,
+            btn_y,
+            inner_w,
+            btn_h,
+            Tone::Primary,
+            tr("Close Meridian"),
+        );
+    }
+
     /// Confirmation modal when a file is opened with or shared to Meridian from Android Files/Downloads.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_pending_open_confirm(

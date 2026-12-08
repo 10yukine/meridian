@@ -1,9 +1,10 @@
-// game-module-cfg: target_os = "android"
+// game-module-cfg: any(target_os = "android", target_os = "ios")
 // game-module-visibility: pub
-//! Meridian's launcher on Android (`docs/launcher-spec.md`, "Hand-off"): the launcher screens
-//! (`horizon_client::mobile_launcher`) in a process of their own, before any game starts. Play
-//! writes the hand-off (`launcher_backend::launch`); the platform then starts the app again, and
-//! that process plays.
+//! Meridian's launcher on Android and iOS (`docs/launcher-spec.md`, "Hand-off"): the launcher
+//! screens (`horizon_client::mobile_launcher`) in a process of their own, before any game starts.
+//! Play writes the hand-off (`launcher_backend::launch`); the platform then starts the app again,
+//! and that process plays. iOS can't start the app again: the launcher says so and the player
+//! closes it and opens it themselves.
 use super::*;
 use horizon_client::launcher_backend::{
     Account, AppearanceSync, ImportKind, Real, Setup, Stage, VANILLA, VERSION, controls_art,
@@ -124,6 +125,8 @@ struct Host {
     staged_open: Option<(files::StagedFile, std::path::PathBuf)>,
     file_transfer: Option<FileTransferJob>,
     play_requested_at: Option<Instant>,
+    /// The screen is being kept on (iPhone: while the game's files are prepared).
+    awake: bool,
     started: Instant,
     shown: bool,
     runtime_warmed: bool,
@@ -199,6 +202,7 @@ pub fn run(root: &std::path::Path) -> Result<bool> {
         staged_open: None,
         file_transfer: None,
         play_requested_at: None,
+        awake: false,
         started,
         shown: false,
         runtime_warmed: false,
@@ -405,7 +409,13 @@ impl Host {
             Some(Action::ConfirmPendingOpen) => self.confirm_pending_open(),
             Some(Action::CancelPendingOpen) => self.cancel_pending_open(),
             Some(Action::ExportWorld(world)) => self.start_world_export(world),
-            Some(Action::Quit) => event_loop.exit(),
+            Some(Action::Quit) => {
+                // winit never leaves the event loop on iOS.
+                #[cfg(target_os = "ios")]
+                meridian_ios::exit_now();
+                #[cfg(not(target_os = "ios"))]
+                event_loop.exit()
+            }
             None => {}
         }
         if self.screen.needs_full_atlas()
@@ -968,7 +978,13 @@ impl Host {
         match launch::write(&self.root, &launch, session.as_ref()) {
             Ok(()) => {
                 self.play = true;
-                event_loop.exit();
+                if cfg!(target_os = "ios") {
+                    // winit never leaves the event loop on iOS: the player is asked to close the app.
+                    self.screen.show_ready_to_close();
+                    self.dirty = true;
+                } else {
+                    event_loop.exit();
+                }
             }
             Err(error) => eprintln!("Meridian: could not hand the game its profile: {error}"),
         }
@@ -1200,6 +1216,12 @@ impl ApplicationHandler for Host {
             self.screen.set_safe_insets(SafeInsets::PHONE.max(notch));
         }
         self.dirty |= self.screen.poll();
+        // A preparation takes minutes: the phone must not lock meanwhile (a no-op on Android).
+        let preparing = matches!(self.screen.backend().setup(), Setup::Running(_));
+        if preparing != self.awake {
+            self.awake = preparing;
+            android_runtime::keep_awake(preparing);
+        }
         self.poll_diagnostics_export();
         self.poll_file_transfer();
         self.pad_input(event_loop, seconds);

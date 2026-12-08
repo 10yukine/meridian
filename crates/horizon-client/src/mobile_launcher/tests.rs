@@ -3730,3 +3730,21 @@ fn pack_view_follows_new_profile_and_fits_small_landscape() {
     assert_eq!(screen.profile_pack_files, ["glow.hshader"]);
     assert_hits_fit_without_overlap(&screen, [800, 360], "shaders-small-landscape");
 }
+
+#[test]
+fn the_ready_to_play_question_takes_every_tap_and_its_button_closes_the_app() {
+    let size = [1040, 700];
+    let mut l = MobileLauncher::new(Box::new(StubBackend {
+        setup: Setup::Ready,
+        accounts: vec![Account::Offline {
+            name: "Steve".into(),
+        }],
+        active: Some(0),
+        ..StubBackend::default()
+    }));
+    assert!(shown(&l, size).len() > 1, "the page has buttons before");
+    l.show_ready_to_close();
+    assert_eq!(shown(&l, size), [ButtonId::Quit]);
+    assert_eq!(click_button(&mut l, size, ButtonId::Quit), Some(Action::Quit));
+    assert_hits_fit_without_overlap(&l, size, "ready-to-close");
+}
