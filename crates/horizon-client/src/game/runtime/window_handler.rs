@@ -129,6 +129,14 @@ fn held_modifiers(
 }
 
 impl Game<'_> {
+    /// The finger's press was taken by something (a mod's button): its tap keeps the keyboard.
+    pub(in crate::game) fn tap_consumed(&mut self) {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            self.touch_tap_consumed = true;
+        }
+    }
+
     /// winit's `window_event`. The control socket and the pad menu call it too, with the
     /// input they make up.
     pub(super) fn handle_window_event(
@@ -1374,14 +1382,6 @@ impl Game<'_> {
             self.ime_allowed = false;
             self.ime_area = None;
             horizon_client::preedit::reset();
-        }
-    }
-
-    /// The finger's press was taken by something (a mod's button): its tap keeps the keyboard.
-    pub(in crate::game) fn tap_consumed(&mut self) {
-        #[cfg(any(target_os = "android", target_os = "ios"))]
-        {
-            self.touch_tap_consumed = true;
         }
     }
 
