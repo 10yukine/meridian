@@ -506,6 +506,15 @@ impl ApplicationHandler for Game<'_> {
         let attributes = winit::platform::wayland::WindowAttributesExtWayland::with_name(
             attributes, "horizon", "horizon",
         );
+        // iPhone: the home bar hides while the game runs, and a swipe up from an edge takes two
+        // swipes to leave, as in other games (the launcher keeps the normal behaviour).
+        #[cfg(target_os = "ios")]
+        let attributes = {
+            use winit::platform::ios::{ScreenEdge, WindowAttributesExtIOS};
+            attributes
+                .with_prefers_home_indicator_hidden(true)
+                .with_preferred_screen_edges_deferring_system_gestures(ScreenEdge::ALL)
+        };
         // A game an agent started opens without the focus, as splitscreen's windows do, and
         // the person keeps their keyboard and pointer until they click it (`unclaimed_window`).
         // X11 activates it anyway, and Windows can too: the focus claims nothing.
@@ -898,7 +907,7 @@ impl Game<'_> {
             return;
         }
         // Over the keyboard, the chat is drawn lifted (`lift_over_keyboard`): so is the finger.
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         let touch = winit::event::Touch {
             location: winit::dpi::PhysicalPosition::new(
                 touch.location.x,
@@ -1348,7 +1357,7 @@ impl Game<'_> {
 
     /// Meridian: how far the phone's keyboard covers the window while the chat is open, in
     /// pixels. The fullscreen window doesn't shrink for it, so the HUD and touches lift by it.
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     pub(in crate::game) fn keyboard_lift(&self) -> u32 {
         if self.screen == Screen::Chat {
             horizon_client_render::android_runtime::ime_height()
@@ -1359,7 +1368,7 @@ impl Game<'_> {
 
     /// The chat's HUD above the phone's keyboard. Adapted from Starling's `lift_over_keyboard`
     /// (`crates/horizon-client/src/game/touch.rs`) at 5432370d5736.
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     pub(super) fn lift_over_keyboard(&self, hud: &mut HudBatch) {
         let lift = self.keyboard_lift();
         if lift == 0 {

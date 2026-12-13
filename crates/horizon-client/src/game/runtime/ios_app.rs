@@ -18,7 +18,7 @@
 //! one event loop), so there is no game -> launcher round trip: quitting the game ends the app.
 //! The upgrade is a clean teardown of both, to switch back and forth.
 use super::*;
-use horizon_client::launcher_backend::launch::Launch;
+use horizon_client::launcher_backend::launch::{self, Launch};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -97,10 +97,19 @@ impl IosApp<'_> {
     }
 }
 
+/// The app's Documents folder, where the launcher keeps the hand-off files (`entry::ios` set it).
+fn root() -> Option<std::path::PathBuf> {
+    std::env::var_os("HORIZON_HOME").map(Into::into)
+}
+
 /// What `run_loading`'s end and `entry::start`'s would do, and the process ends. The closing save
 /// ran already (`about_to_wait` -> `poll_closing_save`); `exiting` is the last pass, as winit gives
 /// it on the platforms whose loop ends.
 fn game_ended(app: &mut App, event_loop: &ActiveEventLoop) -> ! {
+    // A quit is no ending to come back from: the next open shows the launcher.
+    if let Some(root) = root() {
+        launch::clear_resume(&root);
+    }
     app.exiting(event_loop);
     narrator::stop();
     let error = match app {
@@ -127,14 +136,27 @@ impl ApplicationHandler for IosApp<'_> {
         match self {
             IosApp::Launcher(host) => host.resumed(event_loop),
             IosApp::Starting => {}
-            IosApp::Game(app) => app.resumed(event_loop),
+            IosApp::Game(app) => {
+                app.resumed(event_loop);
+                // The process lived through the background: nothing to come back to.
+                if let Some(root) = root() {
+                    launch::clear_resume(&root);
+                }
+            }
         }
     }
     fn suspended(&mut self, event_loop: &ActiveEventLoop) {
         match self {
             IosApp::Launcher(host) => host.suspended(event_loop),
             IosApp::Starting => {}
-            IosApp::Game(app) => app.suspended(event_loop),
+            IosApp::Game(app) => {
+                app.suspended(event_loop);
+                // iOS may end the app here without a word: the next open goes back to the game
+                // (the launcher presses Play), unless `resumed` or a quit takes this back.
+                if let Some(root) = root() {
+                    launch::mark_resume(&root);
+                }
+            }
         }
         // iOS may end a backgrounded app without a word: the lines still queued for the log's
         // writer thread go to the file now. (touch-debug.log writes each line at once.)

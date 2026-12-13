@@ -59,6 +59,16 @@ impl Game<'_> {
         // field as they open): a tap does (`window_handler`'s touch). Losing focus still closes it.
         let want = self.text_field_focused()
             && (self.ime_allowed || !cfg!(any(target_os = "android", target_os = "ios")));
+        // iPhone: a keyboard still up with no field focused (the launcher's, or one this flag lost
+        // track of) comes down: resigning the view is harmless when it isn't the one.
+        #[cfg(target_os = "ios")]
+        if !want
+            && !self.ime_allowed
+            && horizon_client_render::android_runtime::ime_height() > 0
+            && let Some(window) = &self.window
+        {
+            window.set_ime_allowed(false);
+        }
         if want != self.ime_allowed
             && let Some(window) = &self.window
         {

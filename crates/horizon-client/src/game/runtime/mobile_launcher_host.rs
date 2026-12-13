@@ -113,6 +113,10 @@ pub(super) struct Host {
     /// (`game::ios_app` takes it).
     #[cfg(target_os = "ios")]
     handover: Option<Launch>,
+    /// iPhone: this start follows a game iOS ended in the background (`launch::take_resume`):
+    /// Play is pressed for the player once the account is back. Since when.
+    #[cfg(target_os = "ios")]
+    resume_game: Option<Instant>,
     game_files: GameFiles,
     mod_compile: Option<std::thread::JoinHandle<()>>,
     mod_warmed_profile: Option<String>,
@@ -199,6 +203,8 @@ pub fn run(root: &std::path::Path) -> Result<bool> {
         play: false,
         #[cfg(target_os = "ios")]
         handover: None,
+        #[cfg(target_os = "ios")]
+        resume_game: (launch::take_resume(root) && launch::prepared(root)).then(Instant::now),
         game_files: GameFiles::Pending,
         mod_compile: None,
         mod_warmed_profile: None,
@@ -338,7 +344,13 @@ impl Host {
         if self.play_requested_at.is_some() {
             return;
         }
-        match self.with_ui(|screen, ui| screen.click(ui)) {
+        let action = self.with_ui(|screen, ui| screen.click(ui));
+        self.act(event_loop, action);
+    }
+
+    /// What a tap on the launcher asked for (or Play, for a start that comes back to the game).
+    fn act(&mut self, event_loop: &ActiveEventLoop, action: Option<Action>) {
+        match action {
             Some(Action::Play) => {
                 if self.file_transfer.is_some()
                     || self.pending_import.is_some()
@@ -1136,6 +1148,8 @@ impl Host {
         }
         self.renderer = None;
         if let Some(window) = self.window.take() {
+            // iPhone: a keyboard the launcher opened is the hidden window's, and stays over the game.
+            window.set_ime_allowed(false);
             window.set_visible(false);
         }
         if self.awake {
@@ -1360,6 +1374,20 @@ impl ApplicationHandler for Host {
         {
             self.play_requested_at = None;
             self.hand_off(event_loop);
+        }
+        // iPhone: the game was ended in the background. Back to it, as a tap on Play would, when
+        // the account is back (an online one refreshes at start; a failed one stays in the launcher).
+        #[cfg(target_os = "ios")]
+        if let Some(since) = self.resume_game
+            && self.shown
+            && self.play_requested_at.is_none()
+            && (!matches!(
+                self.screen.backend().sign_in(),
+                horizon_client::launcher_backend::SignIn::Starting
+            ) || since.elapsed() > Duration::from_secs(30))
+        {
+            self.resume_game = None;
+            self.act(event_loop, Some(Action::Play));
         }
         // A frame after input at once; without input, every frame while a controller moves the
         // pointer or page dots pan, ten a second while an install, a sign-in or the game's files move on, and

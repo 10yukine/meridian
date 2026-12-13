@@ -3,10 +3,13 @@
 //! library is empty.
 #![cfg(target_os = "ios")]
 
+use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool};
 use objc2::{class, msg_send, msg_send_id};
-use objc2_foundation::NSString;
+use objc2_foundation::{CGRect, NSString};
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Raises the open-file limit (iOS starts apps at 256; a JVM over many jars and the game's
 /// resources need more) and returns what it is now. The hard limit is "unlimited", which Darwin
@@ -140,4 +143,67 @@ pub fn exit_now() -> ! {
     let _ = std::io::Write::flush(&mut std::io::stderr());
     // SAFETY: ends the process; nothing runs after it.
     unsafe { libc::_exit(0) }
+}
+
+/// How far the on-screen keyboard covers the screen, in pixels; 0 while it's away.
+static KEYBOARD_PIXELS: AtomicU32 = AtomicU32::new(0);
+
+/// How far the on-screen keyboard covers the screen now, in pixels (what Android's
+/// `MeridianActivity.imeHeight` gives): the game lifts the chat by it. Kept by [`observe_keyboard`].
+pub fn ime_height() -> u32 {
+    KEYBOARD_PIXELS.load(Ordering::Relaxed)
+}
+
+/// Starts keeping [`ime_height`] current from UIKit's keyboard notifications. Call once.
+pub fn observe_keyboard() {
+    // SAFETY: plain Foundation messages with objects that live through the calls. The blocks run
+    // on the thread that posts the notification (UIKit's main thread) and only read the
+    // notification they are given.
+    unsafe {
+        let center: Retained<AnyObject> = msg_send_id![class!(NSNotificationCenter), defaultCenter];
+        // Will-change-frame covers the keyboard coming, moving and going; will-hide is the same
+        // news for a keyboard that leaves without a frame change.
+        for name in [
+            "UIKeyboardWillChangeFrameNotification",
+            "UIKeyboardWillHideNotification",
+        ] {
+            let block = RcBlock::new(|note: NonNull<AnyObject>| {
+                KEYBOARD_PIXELS.store(keyboard_pixels(note.as_ref()), Ordering::Relaxed);
+            });
+            let name = NSString::from_str(name);
+            let observer: Retained<AnyObject> = msg_send_id![
+                &*center,
+                addObserverForName: &*name,
+                object: std::ptr::null::<AnyObject>(),
+                queue: std::ptr::null::<AnyObject>(),
+                usingBlock: &*block
+            ];
+            // Watching lasts as long as the process does.
+            std::mem::forget(observer);
+        }
+    }
+}
+
+/// The keyboard's height in pixels from a keyboard notification: its end frame (in points)
+/// times the screen's scale, 0 when that frame is below the screen.
+///
+/// # Safety
+/// `note` is a live `NSNotification`.
+unsafe fn keyboard_pixels(note: &AnyObject) -> u32 {
+    // SAFETY: the caller's contract; the other objects are Foundation and UIKit's own.
+    unsafe {
+        let info: Option<Retained<AnyObject>> = msg_send_id![note, userInfo];
+        let Some(info) = info else { return 0 };
+        let key = NSString::from_str("UIKeyboardFrameEndUserInfoKey");
+        let value: Option<Retained<AnyObject>> = msg_send_id![&*info, objectForKey: &*key];
+        let Some(value) = value else { return 0 };
+        let frame: CGRect = msg_send![&*value, CGRectValue];
+        let screen: Retained<AnyObject> = msg_send_id![class!(UIScreen), mainScreen];
+        let bounds: CGRect = msg_send![&*screen, bounds];
+        let scale: f64 = msg_send![&*screen, scale];
+        if frame.origin.y >= bounds.size.height {
+            return 0;
+        }
+        (frame.size.height * scale).max(0.0).ceil() as u32
+    }
 }

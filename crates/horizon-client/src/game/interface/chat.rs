@@ -1724,7 +1724,7 @@ impl Game<'_> {
         });
         // Android translates the whole HUD over the keyboard. Compensate the
         // top anchor before that translation and leave the input margin intact.
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         let top = top.map(|y| {
             let lift = (self.keyboard_lift() as f32 / batch.scale).ceil() as i32;
             y.saturating_add(lift)

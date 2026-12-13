@@ -389,6 +389,24 @@ pub fn game_ended(root: &Path) {
     let _ = remove(&root.join(RUNNING));
 }
 
+const RESUME: &str = "resume-game";
+
+/// iPhone: the game went to the background, where iOS may end it without a word. The next start
+/// takes the marker ([`take_resume`]) and goes back to the game.
+pub fn mark_resume(root: &Path) {
+    let _ = fs::write(root.join(RESUME), b"");
+}
+
+/// The game is in front again, or was quit: there is nothing to come back to.
+pub fn clear_resume(root: &Path) {
+    let _ = remove(&root.join(RESUME));
+}
+
+/// Whether the last process ended in the background with the game running; asking forgets it.
+pub fn take_resume(root: &Path) -> bool {
+    fs::remove_file(root.join(RESUME)).is_ok()
+}
+
 /// Whether the last game closed unexpectedly; asking forgets it. One that an install or update
 /// ended (`adb install -r` over a running game) ran in another install: not a crash.
 pub fn closed_unexpectedly(root: &Path) -> bool {
@@ -443,6 +461,18 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_resume_marker_is_taken_once_and_a_resume_or_quit_clears_it() {
+        let root = scratch();
+        assert!(!take_resume(&root));
+        mark_resume(&root);
+        assert!(take_resume(&root));
+        assert!(!take_resume(&root));
+        mark_resume(&root);
+        clear_resume(&root);
+        assert!(!take_resume(&root));
     }
 
     #[test]
