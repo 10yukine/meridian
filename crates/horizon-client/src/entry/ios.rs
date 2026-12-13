@@ -39,6 +39,7 @@ pub(super) fn start(command: &mut Command) -> crate::Result<()> {
     horizon_client_render::android_runtime::set_open_link(meridian_ios::open_link);
     horizon_client_render::android_runtime::set_copy_text(meridian_ios::copy_text);
     horizon_client_render::android_runtime::set_keep_awake(meridian_ios::keep_awake);
+    horizon_client_render::android_runtime::set_audio_session(meridian_ios::activate_audio_session);
     carry_exporters(&documents);
 
     // A launch with no files to play (deleted since) shows the launcher instead.

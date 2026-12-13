@@ -4,7 +4,7 @@
 #![cfg(target_os = "ios")]
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, Bool};
+use objc2::runtime::{AnyClass, AnyObject, Bool};
 use objc2::{class, msg_send, msg_send_id};
 use objc2_foundation::NSString;
 
@@ -104,6 +104,31 @@ pub fn keep_awake(on: bool) {
         // SAFETY: a plain UIKit message with one BOOL.
         unsafe {
             let _: () = msg_send![&*app, setIdleTimerDisabled: Bool::new(on)];
+        }
+    }
+}
+
+// AVAudioSession lives in AVFAudio, which AVFoundation brings in; nothing else here links it.
+#[link(name = "AVFoundation", kind = "framework")]
+unsafe extern "C" {}
+
+/// Makes the app's audio session active again (`[[AVAudioSession sharedInstance] setActive:YES
+/// error:nil]`). iOS deactivates it for a trip to the background or an interruption, and cpal's
+/// iOS host never activates it again, so the reopened output stream stays silent.
+pub fn activate_audio_session() {
+    let Some(class) = AnyClass::get("AVAudioSession") else {
+        return;
+    };
+    // SAFETY: plain AVFAudio messages: `sharedInstance` takes no arguments, `setActive:error:`
+    // takes a BOOL and a nil error pointer.
+    unsafe {
+        let session: Option<Retained<AnyObject>> = msg_send_id![class, sharedInstance];
+        if let Some(session) = session {
+            let _: Bool = msg_send![
+                &*session,
+                setActive: Bool::YES,
+                error: std::ptr::null_mut::<*mut AnyObject>()
+            ];
         }
     }
 }

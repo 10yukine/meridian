@@ -372,6 +372,22 @@ pub fn keep_awake(on: bool) {
     }
 }
 
+/// Meridian (iPhone): how the platform makes its audio session active again, which iOS needs
+/// before an output stream can play after the background or an interruption.
+static AUDIO_SESSION: OnceLock<fn()> = OnceLock::new();
+
+/// Sets the platform's audio-session switch; the first one set stays.
+pub fn set_audio_session(activate: fn()) {
+    let _ = AUDIO_SESSION.set(activate);
+}
+
+/// Makes the audio session active again, where the platform has one (iOS).
+pub fn activate_audio_session() {
+    if let Some(platform) = AUDIO_SESSION.get() {
+        platform();
+    }
+}
+
 /// Meridian: how the platform holds the Wi-Fi multicast lock (`MeridianActivity.multicast`).
 static MULTICAST: OnceLock<fn(bool)> = OnceLock::new();
 

@@ -2144,6 +2144,8 @@ impl Audio {
     fn reopen_output(&mut self, retrying: bool) -> bool {
         // The old stream lets go of the device first: a dead one may still hold it.
         self._stream = None;
+        // iOS opens no stream on an inactive audio session.
+        crate::android_runtime::activate_audio_session();
         let device = self.device_name.clone();
         match self.set_device(&device) {
             Ok(()) => {
@@ -2309,8 +2311,11 @@ impl Audio {
         }
     }
     /// Resumes the OS audio output stream when returning to the foreground, reopening it if
-    /// Android (Oboe/AAudio) disconnected the paused stream while backgrounded.
+    /// Android (Oboe/AAudio) or iOS disconnected the paused stream while backgrounded.
     pub fn resume_output(&mut self) {
+        // iOS deactivated the audio session for the background: no stream plays until it is
+        // active again.
+        crate::android_runtime::activate_audio_session();
         #[cfg(feature = "audio")]
         if let Some(stream) = &self._stream
             && let Err(error) = stream.play()
