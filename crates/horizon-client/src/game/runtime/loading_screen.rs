@@ -76,6 +76,9 @@ pub(super) struct Loading {
     pub(super) ui_at: Option<Instant>,
     pub(super) title_drawn: bool,
     pub(super) menu: startup_menu::StartupMenu,
+    /// The sound output the title clicks through, opened once the title is up (`set_ui`) and
+    /// handed to the game at the handoff, so the title isn't silent while the rest loads.
+    pub(super) audio: Option<Audio>,
     pub(super) last_frame: Option<Instant>,
     pub(super) error: Option<Box<dyn std::error::Error>>,
 }
@@ -97,6 +100,16 @@ impl Loading {
     pub(super) fn suspended(&mut self) {
         if let Some(renderer) = &mut self.renderer {
             renderer.suspend();
+        }
+        if let Some(audio) = &self.audio {
+            audio.suspend_output();
+        }
+    }
+    /// A title button's click (`AbstractWidget.playButtonClickSound`), once the output is open.
+    pub(super) fn click_sound(&mut self) {
+        if let Some(audio) = &mut self.audio {
+            audio.master = self.settings.master_volume;
+            audio.play_button_click();
         }
     }
     pub(super) fn ready_for_handoff(&self) -> bool {
@@ -124,6 +137,9 @@ impl Loading {
                 && let Err(error) = renderer.resume(size.width, size.height)
             {
                 log::error!("Horizon: the window's surface did not come back: {error}");
+            }
+            if let Some(audio) = &mut self.audio {
+                audio.resume_output();
             }
             return;
         }
@@ -267,6 +283,16 @@ impl Loading {
             .options
             .as_ref()
             .map_or_else(Vec::new, |options| pack_finders::data_packs(&options.mods));
+        // The output opens now, not at the handoff seconds later: the title takes taps already.
+        let client = self.options.as_ref().is_some_and(|o| {
+            o.execution_role.is_client() && !o.offscreen && !o.headless
+        });
+        if self.audio.is_none() && client {
+            self.audio = Some(Audio::with_device(
+                &horizon_assets::resource_source::ResourceSource::directory(root.clone()),
+                &self.settings.sound_device,
+            ));
+        }
         self.menu
             .set_root(root, &self.settings, additional.into(), &gui.splashes);
         self.gui = Some(gui);
@@ -442,6 +468,10 @@ impl Loading {
         // Audio is created on the main thread, after the core is ready.
         let audio = if !options.execution_role.is_client() {
             Audio::silent(&loaded.pack.source)
+        } else if let Some(mut audio) = self.audio.take() {
+            // The title's output, kept open: the game's packs and mods replace its sounds.
+            audio.reload(&loaded.pack.source);
+            audio
         } else {
             Audio::with_device(&loaded.pack.source, &self.settings.sound_device)
         };

@@ -296,6 +296,7 @@ pub(super) fn run_loading(
         ui_at: None,
         title_drawn: false,
         menu,
+        audio: None,
         last_frame: None,
         error: None,
     };

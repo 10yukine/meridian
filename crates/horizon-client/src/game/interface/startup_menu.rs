@@ -787,11 +787,11 @@ impl Loading {
                 // Mods' settings pages open only in a running game.
                 // The HUD editor needs a world: its button is inactive here.
                 Event::NativeSettings(_) | Event::NativeSetting(..) | Event::HudEditor => {}
-                // The startup menu runs before the game opens a control socket,
-                // and before its sound engine (no clicks, no volume previews,
-                // and no music tracks to list or play).
-                Event::ButtonClick
-                | Event::CopyAgentDetails
+                // The startup menu runs before the game opens a control socket
+                // and before its sound engine (no volume previews, and no music
+                // tracks to list or play); the button click has the title's output.
+                Event::ButtonClick => self.click_sound(),
+                Event::CopyAgentDetails
                 | Event::ToggleRecording
                 | Event::ExportRepro
                 | Event::ListMusicTracks
@@ -1464,7 +1464,7 @@ impl Loading {
                         title.release();
                         title.release_field();
                     } else {
-                        let (action, _) = title.click(
+                        let (action, sound) = title.click(
                             self.menu.cursor.0,
                             self.menu.cursor.1,
                             (batch.width, batch.height),
@@ -1475,11 +1475,14 @@ impl Loading {
                             (batch.width, batch.height),
                             self.menu.modifiers.shift_key(),
                         );
-                        title.press_rules(
+                        let rules = title.press_rules(
                             &gui.atlas,
                             self.menu.cursor,
                             (batch.width, batch.height),
                         );
+                        if sound || rules {
+                            self.click_sound();
+                        }
                         self.menu_action(event_loop, action);
                     }
                 }
@@ -1806,6 +1809,7 @@ mod tests {
             ui_at: None,
             title_drawn: false,
             menu: StartupMenu::default(),
+            audio: None,
             last_frame: None,
             error: None,
         }
