@@ -136,6 +136,9 @@ impl ApplicationHandler for IosApp<'_> {
             IosApp::Starting => {}
             IosApp::Game(app) => app.suspended(event_loop),
         }
+        // iOS may end a backgrounded app without a word: the lines still queued for the log's
+        // writer thread go to the file now. (touch-debug.log writes each line at once.)
+        horizon_client::logging::flush();
     }
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         match self {
@@ -180,5 +183,6 @@ impl ApplicationHandler for IosApp<'_> {
         if let IosApp::Game(app) = self {
             app.exiting(event_loop);
         }
+        horizon_client::logging::flush();
     }
 }
