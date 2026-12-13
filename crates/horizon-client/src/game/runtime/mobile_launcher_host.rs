@@ -204,7 +204,7 @@ pub fn run(root: &std::path::Path) -> Result<bool> {
         #[cfg(target_os = "ios")]
         handover: None,
         #[cfg(target_os = "ios")]
-        resume_game: (launch::take_resume(root) && launch::prepared(root)).then(Instant::now),
+        resume_game: launch::take_resume(root).then(Instant::now),
         game_files: GameFiles::Pending,
         mod_compile: None,
         mod_warmed_profile: None,
@@ -1375,19 +1375,27 @@ impl ApplicationHandler for Host {
             self.play_requested_at = None;
             self.hand_off(event_loop);
         }
-        // iPhone: the game was ended in the background. Back to it, as a tap on Play would, when
-        // the account is back (an online one refreshes at start; a failed one stays in the launcher).
+        // iPhone: the game was ended in the background. Back to it, as a tap on Play would, once
+        // the game files are checked and the account is back (an online one refreshes at start;
+        // one that failed stays in the launcher). Not after 30 s: then the player is here.
         #[cfg(target_os = "ios")]
         if let Some(since) = self.resume_game
             && self.shown
             && self.play_requested_at.is_none()
-            && (!matches!(
-                self.screen.backend().sign_in(),
-                horizon_client::launcher_backend::SignIn::Starting
-            ) || since.elapsed() > Duration::from_secs(30))
         {
-            self.resume_game = None;
-            self.act(event_loop, Some(Action::Play));
+            let ready = matches!(self.screen.backend().setup(), Setup::Ready);
+            let waiting = !ready
+                || matches!(
+                    self.screen.backend().sign_in(),
+                    horizon_client::launcher_backend::SignIn::Starting
+                );
+            let late = since.elapsed() > Duration::from_secs(30);
+            if !waiting || late {
+                self.resume_game = None;
+                if ready {
+                    self.act(event_loop, Some(Action::Play));
+                }
+            }
         }
         // A frame after input at once; without input, every frame while a controller moves the
         // pointer or page dots pan, ten a second while an install, a sign-in or the game's files move on, and
