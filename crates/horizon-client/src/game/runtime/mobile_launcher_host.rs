@@ -1141,6 +1141,15 @@ impl Host {
             self.awake = false;
             android_runtime::keep_awake(false);
         }
+        // What the launcher still writes (the game's data file, the mods' compile cache) ends
+        // before the game starts: on Android the process ended with it, here the game would share
+        // those files, and one temporary name, with a thread still running.
+        if let GameFiles::Writing(job) = std::mem::replace(&mut self.game_files, GameFiles::Done) {
+            let _ = job.join();
+        }
+        if let Some(job) = self.mod_compile.take() {
+            let _ = job.join();
+        }
     }
 
     /// Why the launcher could not show, if it could not.
