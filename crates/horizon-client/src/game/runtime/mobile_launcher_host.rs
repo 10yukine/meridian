@@ -41,8 +41,9 @@ fn check_game_args(args: &[String]) -> std::result::Result<(), String> {
 const PAD_SPEED: f64 = 1100.0;
 /// Stick tilt below this doesn't move the pointer.
 const PAD_DEADZONE: f32 = 0.25;
-/// A brief grace for a nearly finished cache. A longer wait costs more than an uncached start.
-const MAX_FILE_WAIT: Duration = Duration::from_secs(1);
+/// How long Play waits for the control artwork and cache worker. The game reads the artwork once
+/// at start, so a start before it lands keeps the plain labelled buttons for the whole session.
+const MAX_FILE_WAIT: Duration = Duration::from_secs(10);
 /// How long Play waits for a sign-in it restarted before it says why it can't start.
 const PLAY_SIGN_IN_WAIT: Duration = Duration::from_secs(30);
 /// How far a finger or mouse drag moves, in UI pixels, before it scrolls instead of tapping

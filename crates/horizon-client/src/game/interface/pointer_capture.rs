@@ -344,7 +344,12 @@ impl Game<'_> {
         }
         // Outside a run, a window whose grab is the system's holds it exactly while the game
         // has it grabbed; only a run leaves the two apart.
-        if !self.internal_grab() && self.captured != self.capture_mode.is_some() {
+        // Android has no system grab (`capture_mode` stays None while `captured` is true), so
+        // the two always differ there; comparing them re-grabbed the pointer every frame.
+        if !cfg!(target_os = "android")
+            && !self.internal_grab()
+            && self.captured != self.capture_mode.is_some()
+        {
             let grab = self.captured;
             self.captured = self.capture_mode.is_some();
             self.capture(grab);
