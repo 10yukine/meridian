@@ -1453,12 +1453,14 @@ impl Game<'_> {
                 .built_chat(width, height)
                 .map_or_else(|| Self::leave_bed_button(width, height), |l| l.leave_bed);
             if horizon_client::screen_draw::inside((cursor.0 as i32, cursor.1 as i32), x, y, w, h) {
+                self.tap_consumed();
                 self.wake_up(false, true);
                 return;
             }
         }
         if let Some(screen) = self.ui.chat_screen.as_mut() {
             if screen.click(&m, &c, cursor.0 as f64, cursor.1 as f64) {
+                self.tap_consumed();
                 self.notify_chat_suggestion_completion();
                 return;
             }
@@ -1482,6 +1484,16 @@ impl Game<'_> {
                     cursor.1 as f64,
                 )
             });
+        // A tap on a message or a styled run is the chat's: the keyboard stays.
+        if style.is_some()
+            || self
+                .ui
+                .chat
+                .message_at(height as i32, cursor.0 as f64, cursor.1 as f64)
+                .is_some()
+        {
+            self.tap_consumed();
+        }
         // PvP & HUD's copy on click: a message where the click has nothing else to do.
         if self.pvp_chat().copy
             && !self.has_shift_down()

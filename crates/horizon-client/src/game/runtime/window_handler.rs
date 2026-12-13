@@ -287,6 +287,7 @@ impl Game<'_> {
             let mut canceled = false;
             self.native_mouse_button_pre(button, pressed, modifiers, &mut canceled);
             if canceled {
+                self.tap_consumed();
                 return;
             }
         }
@@ -928,6 +929,7 @@ impl Game<'_> {
                 },
             );
             self.touch_press_focused = self.text_field_focused();
+            self.touch_tap_consumed = false;
             self.touch_scroll_carry = 0.0;
             let slop = f64::from(DRAG_SLOP) * f64::from(h);
             let may_scroll = self.touch_screen_may_scroll(touch.location);
@@ -1043,6 +1045,12 @@ impl Game<'_> {
                 // A key button on Key Binds was tapped: the keyboard comes to type its key.
                 if self.screen == Screen::Options && self.options_waiting_for_key() {
                     self.show_keyboard();
+                }
+                // The chat stays open: a tap on nothing in it puts the keyboard away.
+                if self.screen == Screen::Chat
+                    && tap_closes_keyboard(self.caret_row, y, self.touch_tap_consumed)
+                {
+                    self.hide_keyboard();
                 }
             }
         }
@@ -1355,6 +1363,28 @@ impl Game<'_> {
         }
     }
 
+    /// Puts the phone's keyboard away; the field keeps its focus and a tap on it brings the
+    /// keyboard back (`sync_ime` leaves it closed meanwhile, as `ime_allowed` is off).
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    fn hide_keyboard(&mut self) {
+        if self.ime_allowed
+            && let Some(window) = &self.window
+        {
+            window.set_ime_allowed(false);
+            self.ime_allowed = false;
+            self.ime_area = None;
+            horizon_client::preedit::reset();
+        }
+    }
+
+    /// The finger's press was taken by something (a mod's button): its tap keeps the keyboard.
+    pub(in crate::game) fn tap_consumed(&mut self) {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            self.touch_tap_consumed = true;
+        }
+    }
+
     /// Meridian: how far the phone's keyboard covers the window while the chat is open, in
     /// pixels. The fullscreen window doesn't shrink for it, so the HUD and touches lift by it.
     #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -1386,6 +1416,18 @@ impl Game<'_> {
             }
         }
     }
+}
+
+/// Whether a completed tap in the chat puts the phone's keyboard away: it hit neither the
+/// field's line (a line's height of slack around the caret, as the tap that opens the keyboard
+/// reads it) nor anything the chat or a mod took (`consumed`). `y` is the lifted finger.
+#[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
+fn tap_closes_keyboard(caret_row: Option<[f64; 2]>, y: f64, consumed: bool) -> bool {
+    let on_field = caret_row.is_some_and(|[top, bottom]| {
+        let slack = bottom - top;
+        (top - slack..=bottom + slack).contains(&y)
+    });
+    !consumed && !on_field
 }
 
 #[cfg(test)]
@@ -1718,5 +1760,15 @@ mod tests {
             assert_eq!(held_focus(InputOrigin::User, false, &event), None);
             assert!(!locks_out(InputOrigin::User, true, &event));
         }
+    }
+
+    #[test]
+    fn a_chat_tap_on_nothing_closes_the_keyboard() {
+        let row = Some([100.0, 110.0]);
+        assert!(tap_closes_keyboard(row, 50.0, false));
+        assert!(tap_closes_keyboard(None, 105.0, false));
+        assert!(!tap_closes_keyboard(row, 105.0, false)); // on the field
+        assert!(!tap_closes_keyboard(row, 118.0, false)); // within the slack
+        assert!(!tap_closes_keyboard(row, 50.0, true)); // a message, a button
     }
 }

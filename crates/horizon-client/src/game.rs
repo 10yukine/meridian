@@ -1127,6 +1127,10 @@ struct Game<'a> {
     /// keyboard (`window_handler`'s touch); a tap that opens a page with a focused field doesn't.
     #[cfg(any(target_os = "android", target_os = "ios"))]
     touch_press_focused: bool,
+    /// Meridian: the finger's press hit something in the chat (a message, a suggestion, the
+    /// field, a mod's button): its tap leaves the phone's keyboard up (`tap_consumed`).
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    touch_tap_consumed: bool,
     /// Meridian: the focused field's caret line last drawn (top and bottom, window pixels): a tap
     /// on it opens the keyboard, a tap on a button of that page doesn't.
     #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -9349,6 +9353,8 @@ impl Game<'_> {
                     );
                 }
                 if canceled {
+                    // A mod's button (Back, Send) took the press: a tap on it is no stray tap.
+                    self.tap_consumed();
                     return Ok(());
                 }
                 mouse_post = Some(native_hooks::ScreenMousePost::Button {
@@ -10715,6 +10721,8 @@ impl<'a> Game<'a> {
             ime_area: None,
             #[cfg(any(target_os = "android", target_os = "ios"))]
             touch_press_focused: false,
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            touch_tap_consumed: false,
             #[cfg(any(target_os = "android", target_os = "ios"))]
             caret_row: None,
             #[cfg(any(target_os = "android", target_os = "ios"))]
