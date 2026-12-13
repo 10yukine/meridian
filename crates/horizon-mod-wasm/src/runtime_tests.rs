@@ -355,6 +355,41 @@ fn trap_and_deadline_stop_the_group() {
     })
 }
 #[test]
+fn interpreted_engine_runs_guests_and_stops_runaway_loops() {
+    // The engine iOS runs mods on: Pulley bytecode, with the same epoch deadlines.
+    crate::test_stack::on_guest_stack(|| {
+        let engine = Engine::new(interpreted(&mut engine_config())).unwrap();
+        let ticker = engine.weak();
+        std::thread::spawn(move || {
+            while let Some(engine) = ticker.upgrade() {
+                engine.increment_epoch();
+                drop(engine);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let instantiate = |body: &str| {
+            let bytes = guest(*mod_api::wire::LAYOUT, body);
+            WasmMod::instantiate(
+                &engine,
+                DEFAULT_GROUP_MEMORY_MIB,
+                &[Member {
+                    name: "test",
+                    module: &bytes,
+                }],
+                None,
+            )
+            .unwrap()
+            .remove(0)
+        };
+        assert_eq!(call(&instantiate("i64.const 2199023255556")), Some(42));
+        let looping = instantiate("(loop br 0) unreachable");
+        let started = Instant::now();
+        assert_eq!(call(&looping), None);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(looping.running.poisoned.load(Ordering::Relaxed));
+    })
+}
+#[test]
 fn a_member_cannot_bypass_group_limits_with_private_memories() {
     crate::test_stack::on_guest_stack(|| {
         let bytes =

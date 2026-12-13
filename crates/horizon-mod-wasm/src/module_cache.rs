@@ -154,10 +154,11 @@ impl ModuleCache {
         bytes: &[u8],
     ) -> wasmtime::Result<(Module, Source)> {
         // Android has no compiler child: `current_exe()` there is `app_process64`, which ignores
-        // `--compile-wasm-module`, so it compiles in this process.
+        // `--compile-wasm-module`, so it compiles in this process. iOS lets an app start no other
+        // process.
         // ponytail: no compile-time limit there; a child-less budget needs a watchdog thread.
         #[cfg(unix)]
-        let child = if cfg!(test) || cfg!(target_os = "android") {
+        let child = if cfg!(test) || cfg!(any(target_os = "android", target_os = "ios")) {
             None
         } else {
             Some((

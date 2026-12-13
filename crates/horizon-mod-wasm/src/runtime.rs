@@ -178,6 +178,8 @@ pub(crate) fn engine_config() -> wasmtime::Config {
     let mut config = wasmtime::Config::new();
     without_threads(&mut config);
     config.epoch_interruption(ENGINE_CONFIG.1);
+    #[cfg(target_os = "ios")]
+    interpreted(&mut config);
     config.max_wasm_stack(horizon_guest_stack::GUEST_STACK_BYTES);
     // Wasmtime validates this bound even for synchronous engines. No async
     // support or fiber execution is enabled by setting its size.
@@ -185,6 +187,17 @@ pub(crate) fn engine_config() -> wasmtime::Config {
         horizon_guest_stack::GUEST_STACK_BYTES + horizon_guest_stack::HOST_HEADROOM,
     );
     config
+}
+
+/// iOS lets an app without JIT map no executable memory, so mods compile there to Pulley
+/// bytecode, which Wasmtime interprets, in place of native code.
+/// ponytail: interpreted mods run slower than native ones; an install with JIT could take the
+/// native target.
+#[cfg(any(test, target_os = "ios"))]
+pub(crate) fn interpreted(config: &mut wasmtime::Config) -> &mut wasmtime::Config {
+    config
+        .target("pulley64")
+        .expect("Wasmtime is built with the Pulley interpreter")
 }
 
 pub(crate) fn engine() -> wasmtime::Result<Engine> {

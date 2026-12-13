@@ -41,6 +41,7 @@ pub(super) fn start(command: &mut Command) -> crate::Result<()> {
     horizon_client_render::android_runtime::set_keep_awake(meridian_ios::keep_awake);
     horizon_client_render::android_runtime::set_audio_session(meridian_ios::activate_audio_session);
     carry_exporters(&documents);
+    carry_builtin_mods(&documents);
 
     // A launch with no files to play (deleted since) shows the launcher instead.
     let Some(launch) = launch::take(&documents).filter(|_| launch::prepared(&documents)) else {
@@ -103,6 +104,48 @@ fn enter(command: &mut Command, documents: &Path, launch: &Launch) -> crate::Res
     // (No `game_started` marker: nothing marks this game's normal end, so it would call every
     // start after a play a crash.)
     Ok(())
+}
+
+/// Copies the built-in mod packages shipped in the app (`<app>/builtin-mods`: Logical Zoom and the
+/// Bedrock HUD) to `<root>/builtin-mods` when they differ, as `meridian-android`'s
+/// `carry_builtin_mods` writes the ones it carries: `launch::seed_builtin_mods` gives each profile
+/// its copy from there.
+fn carry_builtin_mods(documents: &Path) {
+    let Some(from) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|app| app.join(launch::BUILTIN_MODS_DIR)))
+    else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(&from) else {
+        eprintln!("Meridian: no built-in mods in the app");
+        return;
+    };
+    let to = documents.join(launch::BUILTIN_MODS_DIR);
+    for path in entries.flatten().map(|entry| entry.path()) {
+        let (Some(name), Some("hmod")) = (
+            path.file_name(),
+            path.extension().and_then(|extension| extension.to_str()),
+        ) else {
+            continue;
+        };
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let target = to.join(name);
+        if std::fs::read(&target).is_ok_and(|current| current == bytes) {
+            continue;
+        }
+        // Written beside and renamed: a start cut short never leaves half a package.
+        let part = to.join(format!("{}.part", name.to_string_lossy()));
+        let carried = std::fs::create_dir_all(&to)
+            .and_then(|()| std::fs::write(&part, &bytes))
+            .and_then(|()| std::fs::rename(&part, &target));
+        if let Err(error) = carried {
+            eprintln!("Meridian: cannot carry the built-in mod {}: {error}", target.display());
+            let _ = std::fs::remove_file(&part);
+        }
+    }
 }
 
 /// Copies the exporter classes shipped in the app (`<app>/exporters`) to `<root>/exporters` when
