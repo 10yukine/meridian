@@ -548,7 +548,22 @@ impl WinitView {
         app_state::handle_nonuser_events(
             mtm,
             text.to_string().chars().flat_map(|c| {
-                let text = smol_str::SmolStr::from_iter([c]);
+                // The Return key arrives as "\n": report it as Enter with the text "\r", as
+                // winit's desktop backends do, so the chat and text fields see the key.
+                let (text, logical_key, physical_key) = if c == '\n' || c == '\r' {
+                    (
+                        smol_str::SmolStr::new("\r"),
+                        Key::Named(NamedKey::Enter),
+                        PhysicalKey::Code(KeyCode::Enter),
+                    )
+                } else {
+                    let text = smol_str::SmolStr::from_iter([c]);
+                    (
+                        text.clone(),
+                        Key::Character(text),
+                        PhysicalKey::Unidentified(NativeKeyCode::Unidentified),
+                    )
+                };
                 // Emit both press and release events
                 [ElementState::Pressed, ElementState::Released].map(|state| {
                     EventWrapper::StaticEvent(Event::WindowEvent {
@@ -563,10 +578,8 @@ impl WinitView {
                                 state,
                                 location: KeyLocation::Standard,
                                 repeat: false,
-                                logical_key: Key::Character(text.clone()),
-                                physical_key: PhysicalKey::Unidentified(
-                                    NativeKeyCode::Unidentified,
-                                ),
+                                logical_key: logical_key.clone(),
+                                physical_key,
                                 platform_specific: KeyEventExtra {},
                             },
                             is_synthetic: false,
