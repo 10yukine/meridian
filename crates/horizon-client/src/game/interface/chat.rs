@@ -1492,7 +1492,11 @@ impl Game<'_> {
                 .message_at(height as i32, cursor.0 as f64, cursor.1 as f64)
                 .is_some()
         {
-            self.tap_consumed();
+            // The field, not `tap_consumed()`: `m` still borrows `self.gui`.
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            {
+                self.touch_tap_consumed = true;
+            }
         }
         // PvP & HUD's copy on click: a message where the click has nothing else to do.
         if self.pvp_chat().copy
