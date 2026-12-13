@@ -344,9 +344,11 @@ impl Game<'_> {
         }
         // Outside a run, a window whose grab is the system's holds it exactly while the game
         // has it grabbed; only a run leaves the two apart.
-        // Android has no system grab (`capture_mode` stays None while `captured` is true), so
-        // the two always differ there; comparing them re-grabbed the pointer every frame.
-        if !cfg!(target_os = "android")
+        // Android and iOS have no system grab (`capture_mode` stays None while `captured` is
+        // true), so the two always differ there; comparing them re-grabbed the pointer every
+        // frame (and each time put the cursor back at the window's centre, where a tap's press
+        // landed instead of on its button).
+        if !cfg!(any(target_os = "android", target_os = "ios"))
             && !self.internal_grab()
             && self.captured != self.capture_mode.is_some()
         {

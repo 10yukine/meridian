@@ -575,6 +575,10 @@ impl ApplicationHandler for Game<'_> {
         if self.screen == Screen::Playing && self.player.is_some() && !self.options.no_pause {
             self.pause_focus = None;
             self.set_screen(Screen::Paused);
+            // iOS sends no `Focused(false)` here, which is what lets go of the pointer on
+            // Android: the pause menu opens as Escape opens it, with the pointer free.
+            #[cfg(target_os = "ios")]
+            self.capture(false);
         }
         if let Some(renderer) = &mut self.renderer {
             renderer.suspend();
