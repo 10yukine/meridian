@@ -506,14 +506,14 @@ impl ApplicationHandler for Game<'_> {
         let attributes = winit::platform::wayland::WindowAttributesExtWayland::with_name(
             attributes, "horizon", "horizon",
         );
-        // iPhone: the home bar hides while the game runs, and a swipe up from an edge takes two
-        // swipes to leave, as in other games (the launcher keeps the normal behaviour).
+        // iPhone: a swipe up from an edge takes two swipes to leave, as in other games (the
+        // launcher keeps the normal behaviour). The home bar is not auto-hidden on purpose:
+        // iOS does not honour both, and auto-hide wins, which drops the deferral and brings the
+        // bar back bright on every touch. With the deferral alone the bar dims.
         #[cfg(target_os = "ios")]
         let attributes = {
             use winit::platform::ios::{ScreenEdge, WindowAttributesExtIOS};
-            attributes
-                .with_prefers_home_indicator_hidden(true)
-                .with_preferred_screen_edges_deferring_system_gestures(ScreenEdge::ALL)
+            attributes.with_preferred_screen_edges_deferring_system_gestures(ScreenEdge::ALL)
         };
         // A game an agent started opens without the focus, as splitscreen's windows do, and
         // the person keeps their keyboard and pointer until they click it (`unclaimed_window`).

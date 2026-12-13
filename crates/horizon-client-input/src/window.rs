@@ -709,13 +709,13 @@ pub fn with_icon(attributes: winit::window::WindowAttributes) -> winit::window::
     #[cfg(target_os = "windows")]
     let attributes =
         winit::platform::windows::WindowAttributesExtWindows::with_taskbar_icon(attributes, icon);
-    // Meridian iOS: edge to edge, with no home indicator or status bar, and a swipe from an edge
-    // reaches the game before iOS takes it.
+    // Meridian iOS: edge to edge, with no status bar, and a swipe from an edge reaches the game
+    // before iOS takes it. The home bar is not auto-hidden: iOS does not honour both, and
+    // auto-hide wins (the bar comes back bright on every touch and the deferral is lost).
     #[cfg(target_os = "ios")]
     let attributes = {
         use winit::platform::ios::{ScreenEdge, WindowAttributesExtIOS};
         attributes
-            .with_prefers_home_indicator_hidden(true)
             .with_preferred_screen_edges_deferring_system_gestures(ScreenEdge::ALL)
             .with_prefers_status_bar_hidden(true)
     };
