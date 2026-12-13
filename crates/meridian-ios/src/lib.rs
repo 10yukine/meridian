@@ -116,23 +116,40 @@ pub fn keep_awake(on: bool) {
 unsafe extern "C" {}
 
 /// Makes the app's audio session active again (`[[AVAudioSession sharedInstance] setActive:YES
-/// error:nil]`). iOS deactivates it for a trip to the background or an interruption, and cpal's
-/// iOS host never activates it again, so the reopened output stream stays silent.
-pub fn activate_audio_session() {
+/// error:&error]`). iOS deactivates it for a trip to the background or an interruption, and cpal's
+/// iOS host never activates it again, so the reopened output stream stays silent. A refusal comes
+/// back as the NSError's domain and code (iOS refuses while another app holds the audio, or before
+/// the app is active again).
+pub fn activate_audio_session() -> Result<(), String> {
     let Some(class) = AnyClass::get("AVAudioSession") else {
-        return;
+        return Ok(());
     };
-    // SAFETY: plain AVFAudio messages: `sharedInstance` takes no arguments, `setActive:error:`
-    // takes a BOOL and a nil error pointer.
+    // SAFETY: plain AVFAudio and Foundation messages: `sharedInstance` takes no arguments,
+    // `setActive:error:` takes a BOOL and a pointer for the NSError it may set (an autoreleased
+    // object that lives through the reads below), `domain` and `code` are NSError's own.
     unsafe {
         let session: Option<Retained<AnyObject>> = msg_send_id![class, sharedInstance];
-        if let Some(session) = session {
-            let _: Bool = msg_send![
-                &*session,
-                setActive: Bool::YES,
-                error: std::ptr::null_mut::<*mut AnyObject>()
-            ];
+        let Some(session) = session else {
+            return Ok(());
+        };
+        let mut error: *mut AnyObject = std::ptr::null_mut();
+        let active: Bool = msg_send![
+            &*session,
+            setActive: Bool::YES,
+            error: std::ptr::addr_of_mut!(error)
+        ];
+        if active.as_bool() {
+            return Ok(());
         }
+        let Some(error) = error.as_ref() else {
+            return Err("setActive: refused without an error".into());
+        };
+        let domain: Option<Retained<NSString>> = msg_send_id![error, domain];
+        let code: isize = msg_send![error, code];
+        Err(format!(
+            "{} {code}",
+            domain.map_or_else(String::new, |domain| domain.to_string())
+        ))
     }
 }
 

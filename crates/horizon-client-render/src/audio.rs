@@ -237,6 +237,14 @@ impl StreamErrors {
     }
 }
 
+/// iOS opens no stream on an inactive audio session: every open and resume makes it active
+/// first, and says in the log why when iOS refuses (the retries then try again).
+fn activate_session() {
+    if let Err(why) = crate::android_runtime::activate_audio_session() {
+        log::warn!("Horizon audio: the audio session did not activate ({why})");
+    }
+}
+
 /// Opening the output again after it failed: a few more tries, a couple of seconds apart, so a
 /// device that is gone for good isn't asked forever.
 #[cfg(any(feature = "audio", test))]
@@ -2145,7 +2153,7 @@ impl Audio {
         // The old stream lets go of the device first: a dead one may still hold it.
         self._stream = None;
         // iOS opens no stream on an inactive audio session.
-        crate::android_runtime::activate_audio_session();
+        activate_session();
         let device = self.device_name.clone();
         match self.set_device(&device) {
             Ok(()) => {
@@ -2315,7 +2323,7 @@ impl Audio {
     pub fn resume_output(&mut self) {
         // iOS deactivated the audio session for the background: no stream plays until it is
         // active again.
-        crate::android_runtime::activate_audio_session();
+        activate_session();
         #[cfg(feature = "audio")]
         if let Some(stream) = &self._stream
             && let Err(error) = stream.play()
