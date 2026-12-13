@@ -2175,8 +2175,11 @@ impl Audio {
     }
     /// `SoundManager.tick(paused)`, once per client tick.
     pub fn tick(&mut self, paused: bool, ctx: &TickContext) {
+        // iOS refuses the audio session while the app goes to the background or is in it, so
+        // nothing reopens then and no retries are spent: `resume_output` reopens it on the
+        // return (`app_active` is always true elsewhere).
         #[cfg(feature = "audio")]
-        if self.backend.owner == 0 {
+        if self.backend.owner == 0 && crate::android_runtime::app_active() {
             // A splitscreen share leaves the output to the first player's. Lock the mixer
             // once for stream/device loss and only clone `device_name` while a probe is pending.
             let (stopped, lost_device, current) = match self.backend.mixer.lock() {
@@ -2321,15 +2324,30 @@ impl Audio {
     /// Resumes the OS audio output stream when returning to the foreground, reopening it if
     /// Android (Oboe/AAudio) or iOS disconnected the paused stream while backgrounded.
     pub fn resume_output(&mut self) {
+        // On iOS the foreground events (the window's focus) can arrive while the app is still
+        // going to the background, where iOS refuses the audio session: wait for the real
+        // return (`Resumed`), which calls this again.
+        if !crate::android_runtime::app_active() {
+            return;
+        }
         // iOS deactivated the audio session for the background: no stream plays until it is
         // active again.
         activate_session();
         #[cfg(feature = "audio")]
-        if let Some(stream) = &self._stream
-            && let Err(error) = stream.play()
-        {
-            log::warn!("Horizon audio: could not resume output stream ({error}); reopening");
-            let _ = self.reopen_output(false);
+        match &self._stream {
+            Some(stream) => {
+                if let Err(error) = stream.play() {
+                    log::warn!(
+                        "Horizon audio: could not resume output stream ({error}); reopening"
+                    );
+                    let _ = self.reopen_output(false);
+                }
+            }
+            // A failed reopening dropped the stream: open it again, with a fresh run of tries.
+            None if self.backend.owner == 0 => {
+                let _ = self.reopen_output(false);
+            }
+            None => {}
         }
     }
     /// `SoundManager.stop()`: every sound.

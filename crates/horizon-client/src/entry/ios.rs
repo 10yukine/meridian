@@ -40,6 +40,7 @@ pub(super) fn start(command: &mut Command) -> crate::Result<()> {
     horizon_client_render::android_runtime::set_copy_text(meridian_ios::copy_text);
     horizon_client_render::android_runtime::set_keep_awake(meridian_ios::keep_awake);
     horizon_client_render::android_runtime::set_audio_session(meridian_ios::activate_audio_session);
+    horizon_client_render::android_runtime::set_app_active(meridian_ios::app_active);
     // The keyboard's height, for the chat to lift above it (as Android's `imeHeight` does).
     meridian_ios::observe_keyboard();
     horizon_client_render::android_runtime::set_ime_height(meridian_ios::ime_height);

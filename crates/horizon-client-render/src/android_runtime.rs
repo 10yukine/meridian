@@ -387,6 +387,21 @@ pub fn activate_audio_session() -> Result<(), String> {
     AUDIO_SESSION.get().map_or(Ok(()), |platform| platform())
 }
 
+/// Meridian (iPhone): whether the app is in the foreground and active. iOS refuses the audio
+/// session while it is not, so the audio opens nothing and spends no retries until it is.
+static APP_ACTIVE: OnceLock<fn() -> bool> = OnceLock::new();
+
+/// Sets the platform's foreground check; the first one set stays.
+pub fn set_app_active(active: fn() -> bool) {
+    let _ = APP_ACTIVE.set(active);
+}
+
+/// Whether the app is active; always true where the platform has no such check (Android keeps
+/// its own behaviour).
+pub fn app_active() -> bool {
+    APP_ACTIVE.get().is_none_or(|platform| platform())
+}
+
 /// Meridian: how the platform holds the Wi-Fi multicast lock (`MeridianActivity.multicast`).
 static MULTICAST: OnceLock<fn(bool)> = OnceLock::new();
 

@@ -153,6 +153,19 @@ pub fn activate_audio_session() -> Result<(), String> {
     }
 }
 
+/// Whether the app is in the foreground and active (`UIApplication.applicationState` is
+/// `UIApplicationStateActive`, 0). It is not while the app goes to the background, is in it, or
+/// has a system sheet over it; iOS refuses an audio session then. True when it can't be asked
+/// (not the main thread).
+pub fn app_active() -> bool {
+    let Some(app) = application() else {
+        return true;
+    };
+    // SAFETY: a plain UIKit message that returns an integer.
+    let state: isize = unsafe { msg_send![&*app, applicationState] };
+    state == 0
+}
+
 /// Ends the process at once, without running C++ destructors against the JVM's live threads (as
 /// Android's `exit_process_now` does).
 pub fn exit_now() -> ! {
