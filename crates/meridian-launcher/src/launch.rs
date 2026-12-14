@@ -4,6 +4,7 @@ use crate::{GameSession, VANILLA, valid_offline_name};
 use std::{
     fs, io,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 const FILE: &str = "launch.json";
@@ -402,9 +403,19 @@ pub fn clear_resume(root: &Path) {
     let _ = remove(&root.join(RESUME));
 }
 
-/// Whether the last process ended in the background with the game running; asking forgets it.
+/// How long after [`mark_resume`] the launcher still goes back to the game.
+const RESUME_WINDOW: Duration = Duration::from_secs(5 * 60);
+
+/// Whether the last process ended in the background with the game running, at most five minutes
+/// ago (an older marker is stale, and a time in the future counts as stale); asking forgets it.
 pub fn take_resume(root: &Path) -> bool {
-    fs::remove_file(root.join(RESUME)).is_ok()
+    let path = root.join(RESUME);
+    let fresh = fs::metadata(&path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.elapsed().ok())
+        .is_some_and(|age| age <= RESUME_WINDOW);
+    fs::remove_file(path).is_ok() && fresh
 }
 
 /// Whether the last game closed unexpectedly; asking forgets it. One that an install or update
@@ -473,6 +484,21 @@ mod tests {
         mark_resume(&root);
         clear_resume(&root);
         assert!(!take_resume(&root));
+    }
+
+    #[test]
+    fn a_stale_resume_marker_is_dropped() {
+        let root = scratch();
+        mark_resume(&root);
+        let marker = root.join(RESUME);
+        std::fs::File::options()
+            .write(true)
+            .open(&marker)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(600))
+            .unwrap();
+        assert!(!take_resume(&root));
+        assert!(!marker.exists());
     }
 
     #[test]

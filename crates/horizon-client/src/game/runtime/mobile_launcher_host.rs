@@ -1237,6 +1237,21 @@ impl ApplicationHandler for Host {
         if !matches!(event, WindowEvent::RedrawRequested) {
             self.dirty = true;
         }
+        // The player is in the launcher, so it must not leave on its own.
+        #[cfg(target_os = "ios")]
+        if matches!(
+            &event,
+            WindowEvent::Touch(Touch {
+                phase: TouchPhase::Started,
+                ..
+            }) | WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                ..
+            }
+        ) || matches!(&event, WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed)
+        {
+            self.resume_game = None;
+        }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
@@ -1392,7 +1407,7 @@ impl ApplicationHandler for Host {
             let late = since.elapsed() > Duration::from_secs(30);
             if !waiting || late {
                 self.resume_game = None;
-                if ready {
+                if !waiting && !late {
                     self.act(event_loop, Some(Action::Play));
                 }
             }
