@@ -13,7 +13,8 @@ use std::os::unix::ffi::OsStrExt;
 ///
 /// When `MERIDIAN_GAME_LIBRARY` is set by `MeridianActivity` (having already `System.load`ed the
 /// validated custom `.so`), this resolves that library's `ANativeActivity_onCreate` via
-/// `dlopen`/`dlsym` and hands control to it; otherwise it starts the APK's bundled game.
+/// `dlopen`/`dlsym` and hands control to it; `MERIDIAN_ENGINE_LIBRARY` (the APK's engine for the
+/// other Minecraft version) likewise. Otherwise it starts the APK's bundled game.
 ///
 /// # Safety
 ///
@@ -33,27 +34,13 @@ pub unsafe extern "C" fn meridian_on_create(
         );
     }
 
-    type OnCreateFn =
-        unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_void, libc::size_t);
     let own: OnCreateFn = ANativeActivity_onCreate;
 
     if let Some(path) = std::env::var_os("MERIDIAN_GAME_LIBRARY")
         && !path.is_empty()
-        && let Ok(c_path) = CString::new(path.as_bytes())
     {
-        // SAFETY: `c_path` is NUL-terminated; `ANativeActivity_onCreate` matches the C NDK
-        // NativeActivity signature inside the custom `libmeridian.so` loaded by MeridianActivity.
-        let sym = unsafe {
-            let handle = libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL);
-            if handle.is_null() {
-                std::ptr::null_mut()
-            } else {
-                libc::dlsym(handle, c"ANativeActivity_onCreate".as_ptr())
-            }
-        };
-        if !sym.is_null() && sym != own as *mut libc::c_void {
+        if let Some(target) = forward_target(&path, own) {
             // SAFETY: see above; pointer was resolved from `ANativeActivity_onCreate` in another DSO.
-            let target: OnCreateFn = unsafe { std::mem::transmute(sym) };
             unsafe { target(activity, saved_state, saved_state_size) };
             return;
         }
@@ -63,6 +50,38 @@ pub unsafe extern "C" fn meridian_on_create(
         std::process::exit(1);
     }
 
+    // The other Minecraft version's engine. Unlike a custom build, one that fails falls through to
+    // the bundled game, which takes `launch.json` and tells the player: exiting here would leave
+    // the file, and every start would fail the same way.
+    if let Some(path) = std::env::var_os("MERIDIAN_ENGINE_LIBRARY")
+        && !path.is_empty()
+    {
+        if let Some(target) = forward_target(&path, own) {
+            // SAFETY: as above.
+            unsafe { target(activity, saved_state, saved_state_size) };
+            return;
+        }
+        eprintln!("Meridian: MERIDIAN_ENGINE_LIBRARY lacked ANativeActivity_onCreate");
+    }
+
     // SAFETY: NativeActivity arguments passed directly through to bundled `ANativeActivity_onCreate`.
     unsafe { own(activity, saved_state, saved_state_size) };
+}
+
+type OnCreateFn = unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_void, libc::size_t);
+
+/// `path`'s `ANativeActivity_onCreate`, if it is another library's than `own`.
+fn forward_target(path: &std::ffi::OsStr, own: OnCreateFn) -> Option<OnCreateFn> {
+    let c_path = CString::new(path.as_bytes()).ok()?;
+    // SAFETY: `c_path` is NUL-terminated; `ANativeActivity_onCreate` matches the C NDK
+    // NativeActivity signature inside the `libmeridian` library MeridianActivity loaded.
+    unsafe {
+        let handle = libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL);
+        if handle.is_null() {
+            return None;
+        }
+        let symbol = libc::dlsym(handle, c"ANativeActivity_onCreate".as_ptr());
+        (!symbol.is_null() && symbol != own as *mut libc::c_void)
+            .then(|| std::mem::transmute::<*mut libc::c_void, OnCreateFn>(symbol))
+    }
 }

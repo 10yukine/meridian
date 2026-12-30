@@ -50,17 +50,41 @@ impl Cache {
         if std::thread::Builder::new()
             .name("launcher-head".into())
             .spawn(move || {
-                let result = load(&url);
-                *worker_status.lock().unwrap() = result.map_or_else(
-                    || Status::RetryAt(Instant::now() + RETRY_DELAY),
-                    |(face, skin, png)| Status::Ready(face, skin, png),
-                );
+                let ready = |(face, skin, png)| Status::Ready(face, skin, png);
+                // The last run's skin first, so the face is there without internet.
+                let stored = horizon_core::disk_cache::load(&url).and_then(read_skin);
+                let shown = stored.is_some();
+                if let Some(found) = stored {
+                    *worker_status.lock().unwrap() = ready(found);
+                    // Mojang's URL names the picture's content; Ely's is the player's name.
+                    if url.starts_with("https://textures.minecraft.net/") {
+                        return;
+                    }
+                }
+                match load(&url) {
+                    Some(found) => *worker_status.lock().unwrap() = ready(found),
+                    None if !shown => {
+                        *worker_status.lock().unwrap() =
+                            Status::RetryAt(Instant::now() + RETRY_DELAY);
+                    }
+                    None => {}
+                }
             })
             .is_err()
         {
             *status = Status::RetryAt(Instant::now() + RETRY_DELAY);
         }
         None
+    }
+
+    /// Read only an already decoded face. A cache miss must not enqueue a fetch.
+    pub(super) fn ready_head(&self, player: &Account) -> Option<Head> {
+        let entries = self.0.lock().unwrap();
+        let entry = entries.iter().find(|entry| &entry.player == player)?;
+        match &*entry.status.lock().unwrap() {
+            Status::Ready(face, _, _) => Some(*face),
+            _ => None,
+        }
     }
 
     /// The whole skin [`Self::get`] loaded for `player`, once it has.
@@ -80,6 +104,14 @@ impl Cache {
         match &*entry.status.lock().unwrap() {
             Status::Ready(_, skin, png) => Some((png.clone(), skin.clone())),
             _ => None,
+        }
+    }
+
+    pub(super) fn reuse_face_at(&self, player: &Account, url: String, png: &[u8]) {
+        if let Some(entry) = self.0.lock().unwrap().iter_mut().find(|entry| &entry.player == player)
+            && matches!(&*entry.status.lock().unwrap(), Status::Ready(_, _, cached) if &**cached == png)
+        {
+            entry.url = url;
         }
     }
 
@@ -141,9 +173,15 @@ pub(super) fn default_skin_file(root: &Path, uuid: u128) -> (PathBuf, bool) {
     (file, skin.contains("/slim/"))
 }
 
+/// The face, the skin and the PNG file they are read from.
+fn read_skin(png: Vec<u8>) -> Option<(Head, Arc<[u8]>, Arc<[u8]>)> {
+    let (face, skin) = decode(&png)?;
+    Some((face, skin, png.into()))
+}
+
 fn load(url: &str) -> Option<(Head, Arc<[u8]>, Arc<[u8]>)> {
-    let png = if let Some(path) = url.strip_prefix("file:") {
-        fs::read(path).ok()?
+    if let Some(path) = url.strip_prefix("file:") {
+        read_skin(fs::read(path).ok()?)
     } else {
         let response = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(10))
@@ -157,10 +195,10 @@ fn load(url: &str) -> Option<(Head, Arc<[u8]>, Arc<[u8]>)> {
             .take(1 << 20)
             .read_to_end(&mut png)
             .ok()?;
-        png
-    };
-    let (face, skin) = decode(&png)?;
-    Some((face, skin, png.into()))
+        let found = read_skin(png)?;
+        horizon_core::disk_cache::store(url, &found.2);
+        Some(found)
+    }
 }
 
 #[cfg(test)]
@@ -339,4 +377,31 @@ mod tests {
         // Before Setup the file is missing: no face yet (retried later), never a panic.
         assert_eq!(load(&source), None);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn cached_profile_face_does_not_create_cache_entries_or_workers() {
+    let ready = Account::Offline { name: "LocalIGN".into() };
+    let loading = Account::Offline { name: "Pending".into() };
+    let missing = Account::Offline { name: "NotCached".into() };
+    let face = [87; 8 * 8 * 4];
+    let cache = Cache(Mutex::new(vec![
+        Entry {
+            player: ready.clone(),
+            url: "unused".into(),
+            status: Arc::new(Mutex::new(Status::Ready(
+                face, Arc::from(Vec::<u8>::new()), Arc::from(Vec::<u8>::new()),
+            ))),
+        },
+        Entry {
+            player: loading.clone(),
+            url: "unused".into(),
+            status: Arc::new(Mutex::new(Status::Loading)),
+        },
+    ]));
+    assert_eq!(cache.ready_head(&ready), Some(face));
+    assert_eq!(cache.ready_head(&loading), None);
+    assert_eq!(cache.ready_head(&missing), None);
+    assert_eq!(cache.0.lock().unwrap().len(), 2);
 }

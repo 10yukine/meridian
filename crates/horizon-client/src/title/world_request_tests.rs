@@ -14,6 +14,7 @@ fn write_newer(f: &Fixture, folder: &str) {
             "Data",
             Tag::compound([
                 ("LevelName", Tag::String(folder.into())),
+                ("version", Tag::Int(19133)),
                 ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
                 (
                     "Version",
@@ -192,7 +193,7 @@ fn an_alert_after_yes_returns_to_main_not_to_the_question_when_the_title_is_gate
     // The game gates the title: Yes's screens are asked for, then applied by the game.
     f.title.gated = true;
     assert_eq!(f.click("Yes"), Action::None);
-    let asked = f
+    let (asked, _) = f
         .title
         .take_requested()
         .expect("the symlink alert is asked for");
@@ -221,6 +222,8 @@ fn a_backup_question_after_yes_escapes_to_main_not_to_the_world_list() {
         Tag::compound([(
             "Data",
             Tag::compound([
+                // The storage version every level.dat carries; without it the save reads as broken.
+                ("version", Tag::Int(19133)),
                 ("LevelName", Tag::String("Old".into())),
                 ("DataVersion", Tag::Int(4000)),
             ]),
@@ -229,7 +232,7 @@ fn a_backup_question_after_yes_escapes_to_main_not_to_the_world_list() {
     .unwrap();
     assert!(f.title.ask_world_request("Old", "Clock Mod".into()));
     assert_eq!(f.click("Yes"), Action::None);
-    assert!(matches!(f.title.mode, Mode::BackupBeforeUpgrade { .. }));
+    assert!(matches!(f.title.mode, Mode::BackupBeforeUpgrade { .. }), "{:?}", f.title.mode);
     f.title.escape();
     assert!(matches!(f.title.mode, Mode::Main));
 }

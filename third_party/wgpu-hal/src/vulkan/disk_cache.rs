@@ -5,7 +5,7 @@
 //! variable is set.
 use super::Arc;
 use ash::vk;
-use parking_lot::Mutex;
+use wgpu_sync::Mutex;
 use std::{
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering::Relaxed},

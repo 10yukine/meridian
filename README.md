@@ -5,7 +5,7 @@
 <h1 align="center">Meridian</h1>
 
 <p align="center">
-  <strong>Minecraft: Java Edition 26.3 on Android, powered by Horizon.</strong><br>
+  <strong>Minecraft: Java Edition 26.3 and 26.4.1 on Android, powered by Horizon.</strong><br>
   An unofficial port for Java Edition players who want to play on a phone, with a touch-first launcher, customizable controls, and native Vulkan rendering.
 </p>
 
@@ -34,8 +34,9 @@
 
 ## What you can do
 
-- **Play on your phone.** Start a singleplayer world or play over LAN with another device on the same Wi-Fi.
-- **Make the controls your own.** Choose a joystick or classic D-pad, move and resize buttons, add custom keys, and save separate layouts. You can import Amethyst and Pojav control layouts.
+- **Play on your phone.** Start a singleplayer world, join a server, or play over LAN with another device on the same Wi-Fi.
+- **Pick your version.** Choose Minecraft 26.3 or 26.4.1 when you make a profile. Both come in the same app.
+- **Make the controls your own.** Choose a joystick or a D-pad, move and resize buttons, add custom keys, and save separate layouts. You can import Amethyst and Pojav control layouts.
 - **Set up on-device.** Download and prepare the required game files on the phone, manage separate profiles, preview skins in 3D, and install compatible Horizon WebAssembly mods.
 - **Bring your worlds with you.** Import Java Edition worlds, resource packs, and shaders through Android's file picker. Find compatible packs and shaders through Modrinth, and export saves as ZIP files for backup or transfer.
 
@@ -57,6 +58,8 @@ You'll need an **ARM64 phone running Android 8.0 or later** with Vulkan support,
 1. Download and install **meridian-release-arm64-v8a.apk** from the [latest release](https://github.com/10yukine/meridian/releases/latest).
 2. Sign in with the Microsoft account that owns Minecraft: Java Edition. Meridian's app registration is allowlisted by Mojang for Minecraft API access.
 3. Select **Play** in the launcher. On first run, Meridian downloads and prepares the game files from Mojang. These files are not part of the APK.
+
+This branch holds the launcher and the 26.3 engine. The 26.4.1 engine in the same APK is built from the [`minecraft-26.4.1`](https://github.com/10yukine/meridian/tree/minecraft-26.4.1) branch.
 
 Building from a fresh checkout? The [Android build guide](packaging/android/README.md) lists the required tools and walks through building and testing an APK.
 

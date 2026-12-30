@@ -39,13 +39,15 @@
         android:hasCode="true">
         <!-- NativeActivity plus what the NDK cannot do (java/, MeridianActivity). One instance:
              the home-screen icon brings the running launcher or game back instead of starting a
-             second one, which would end the process (a restart's task has no launcher intent). -->
+             second one, which would end the process (a restart's task has no launcher intent).
+             Start in portrait so Android's cold-launch window never requests landscape.
+             MeridianActivity requests sensor landscape for an internal game hand-off. -->
         <activity
             android:name="io.github.u10yukine.meridian.MeridianActivity"
             android:launchMode="singleTask"
-            android:configChanges="orientation|screenSize|keyboardHidden|keyboard|screenLayout|uiMode|smallestScreenSize|density"
+            android:configChanges="orientation|screenSize|keyboardHidden|keyboard|screenLayout|uiMode|smallestScreenSize|density|fontScale|locale|layoutDirection|navigation"
             android:exported="true"
-            android:screenOrientation="sensorLandscape">
+            android:screenOrientation="portrait">
             <meta-data android:name="android.app.lib_name" android:value="meridian" />
             <meta-data android:name="android.app.func_name" android:value="meridian_on_create" />
             <intent-filter>
@@ -94,6 +96,12 @@
         <provider
             android:name="io.github.u10yukine.meridian.DiagnosticsProvider"
             android:authorities="io.github.u10yukine.meridian.dev.diagnostics"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+        <!-- A distinct read grant per rendered profile poster; no media/storage permissions. -->
+        <provider
+            android:name="io.github.u10yukine.meridian.ProfileCardProvider"
+            android:authorities="io.github.u10yukine.meridian.dev.profilecards"
             android:exported="false"
             android:grantUriPermissions="true" />
         <!-- Between the launcher's process and the game's: waits for one to end, starts the

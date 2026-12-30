@@ -5,11 +5,33 @@ use crate::launcher_backend::{
     Account, Head, Profile, ProfileState, Progress, Setup, Stage, VANILLA,
     i18n::{tr, trf},
 };
+use crate::level_loading::{Ink, north_star};
 use crate::menu_style;
 use crate::ui_theme::{self, Face, Ui, color};
 
 pub(super) mod palette {
     use super::color;
+
+    // Colors match the six swatches in the approved standalone previews.
+    pub const THEMES: [(&str, u32); 6] = [
+        ("Meridian Violet", 0xbb9aff),
+        ("Emerald Green", 0x1ed760),
+        ("Glacier Blue", 0x6fc5ff),
+        ("Cherry Blossom", 0xff90bd),
+        ("Sunset Gold", 0xffbd60),
+        ("Redstone", 0xff7369),
+    ];
+    pub const DEFAULT_THEME: usize = 0;
+    thread_local! { static ACCENT: std::cell::Cell<u32> = const {std::cell::Cell::new(THEMES[DEFAULT_THEME].1)}; }
+    pub fn set_theme(index: usize) {
+        ACCENT.set(THEMES[index].1);
+    }
+    pub(super) fn shade(white: u32, weight: u32) -> u32 {
+        let rgb = ACCENT.get();
+        let component =
+            |shift: u32| (((rgb >> shift & 255) * weight + white * (100 - weight)) / 100) << shift;
+        color::hex(component(16) | component(8) | component(0), 255)
+    }
 
     pub fn bg_outer() -> u32 {
         color::hex(0x0a0a0c, 255)
@@ -18,10 +40,38 @@ pub(super) mod palette {
         color::hex(0x0e0e11, 248)
     }
     pub fn card() -> u32 {
-        color::hex(0x121215, 244)
+        color::hex(0x141416, 244)
     }
     pub fn card_solid() -> u32 {
-        color::hex(0x121215, 255)
+        color::hex(0x141416, 255)
+    }
+    /// The phone's page fill; popups, sheets and desktop panels keep `card_solid()`.
+    pub fn page() -> u32 {
+        color::hex(0x121212, 255)
+    }
+    /// Inactive filter pills and chip buttons (hover `0x333333`).
+    pub fn pill() -> u32 {
+        color::hex(0x2a2a2a, 255)
+    }
+    /// Desktop sidebar active row and quick cards (hover `pill()`).
+    pub fn row_active() -> u32 {
+        color::hex(0x232323, 255)
+    }
+    /// Settings value text and its chevron (the chevron at 45% alpha).
+    pub fn value() -> u32 {
+        color::hex(0xb3b3b3, 255)
+    }
+    /// Dock inactive label/icon and small captions under covers.
+    pub fn dim() -> u32 {
+        color::hex(0xa7a7a7, 255)
+    }
+    /// `a` at weight `t` over `b`, opaque. Channels are blended as stored, so any packing works.
+    pub fn mix(a: u32, b: u32, t: f32) -> u32 {
+        let ch = |s: u32| {
+            let (x, y) = ((a >> s & 255) as f32, (b >> s & 255) as f32);
+            ((x * t + y * (1.0 - t)).round() as u32) << s
+        };
+        255 << 24 | ch(16) | ch(8) | ch(0)
     }
     pub fn surface() -> u32 {
         color::hex(0x19191c, 255)
@@ -36,16 +86,13 @@ pub(super) mod palette {
         color::hex(0x222226, 190)
     }
     pub fn accent_fill() -> u32 {
-        color::hex(0x6d5ed1, 255)
-    }
-    pub fn accent_fill_hover() -> u32 {
-        color::hex(0x7a6be0, 255)
+        shade(0, 49)
     }
     pub fn accent() -> u32 {
-        color::hex(0x9d90ea, 255)
+        color::hex(ACCENT.get(), 255)
     }
     pub fn accent_star() -> u32 {
-        color::hex(0xb1a7f2, 255)
+        shade(255, 72)
     }
     pub fn text() -> u32 {
         color::hex(0xfafafa, 255)
@@ -54,7 +101,7 @@ pub(super) mod palette {
         color::hex(0xe4e4e7, 255)
     }
     pub fn muted() -> u32 {
-        color::hex(0xa1a1aa, 255)
+        color::hex(0xaaa8b1, 255)
     }
     pub fn logo_gray() -> u32 {
         color::hex(0x71717a, 255)
@@ -68,6 +115,14 @@ pub(super) enum Tone {
     Ghost,
     Danger,
     Banner,
+    /// Borderless `pill()` chip (phone Detail "Add content"): SemiBold 13, white.
+    Chip,
+    /// A question's answer: solid red, white SemiBold label.
+    Delete,
+    /// A question's answer that deletes nothing: `Primary` with the same label size.
+    Answer,
+    /// The answer under it: the label alone.
+    Plain,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,7 +130,7 @@ pub(super) enum RailIcon {
     Home,
     Mods,
     Skins,
-    Settings,
+    Search,
 }
 
 #[derive(Clone, Copy)]
@@ -114,6 +169,20 @@ impl<'a> Canvas<'_, 'a> {
     }
 }
 
+pub(super) fn clip_list_paint(
+    ui: &mut Canvas<'_, '_>,
+    first_vertex: Option<usize>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+) {
+    if let (Some(start), Some(p)) = (first_vertex, ui.paint()) {
+        let g = |v: f32| (v * p.density).round() / p.batch.scale;
+        p.batch.clip_since(start, g(x), g(y), g(x + w), g(y + h));
+    }
+}
+
 /// Clip a scroll viewport's paint and hit rectangles to the same bounds.
 pub(super) fn clip_list(
     ui: &mut Canvas<'_, '_>,
@@ -125,10 +194,7 @@ pub(super) fn clip_list(
     w: f32,
     h: f32,
 ) {
-    if let (Some(start), Some(p)) = (first_vertex, ui.paint()) {
-        let g = |v: f32| (v * p.density).round() / p.batch.scale;
-        p.batch.clip_since(start, g(x), g(y), g(x + w), g(y + h));
-    }
+    clip_list_paint(ui, first_vertex, x, y, w, h);
     let cut: Vec<_> = hits
         .drain(first_hit..)
         .filter_map(|mut hit| {
@@ -207,179 +273,76 @@ pub(super) fn draw_plate(ui: &mut Canvas<'_, '_>, x: f32, y: f32, w: f32, h: f32
     }
 }
 
-fn cubic_pt(p0: [f32; 2], p1: [f32; 2], p2: [f32; 2], p3: [f32; 2], t: f32) -> [f32; 2] {
-    let u = 1.0 - t;
-    let uu = u * u;
-    let tt = t * t;
-    let uuu = uu * u;
-    let ttt = tt * t;
-    [
-        uuu * p0[0] + 3.0 * uu * t * p1[0] + 3.0 * u * tt * p2[0] + ttt * p3[0],
-        uuu * p0[1] + 3.0 * uu * t * p1[1] + 3.0 * u * tt * p2[1] + ttt * p3[1],
-    ]
+/// The widest a question gets; its words fill 48 dp less.
+pub(super) const QUESTION_W: f32 = 328.0;
+
+/// A question, or what went wrong, with its two answers: a box as wide as its words, everything
+/// centred, the answers under each other. A window too short for that sets them side by side.
+pub(super) fn draw_question(
+    ui: &mut Canvas<'_, '_>,
+    hits: &mut Vec<HitRect>,
+    (x, y, w, avail_h): (f32, f32, f32, f32),
+    title: &str,
+    body: &str,
+    (yes, tone, yes_label): (ButtonId, Tone, &str),
+    (no, no_label): (ButtonId, &str),
+) {
+    let max_w = w.min(QUESTION_W) - 48.0;
+    let title = truncate_to_fit(ui.ro(), Face::SemiBold, 20.0, title, max_w);
+    let mut lines = wrap_lines(ui.ro(), Face::Regular, 14.0, body, max_w);
+    lines.truncate(((avail_h - 113.0) / 20.0).clamp(0.0, 5.0) as usize);
+    // A path or an address can be one word longer than the box.
+    for line in &mut lines {
+        *line = truncate_to_fit(ui.ro(), Face::Regular, 14.0, line, max_w);
+    }
+    let text_h = 33.0 + lines.len() as f32 * 20.0;
+    let stacked = avail_h >= text_h + 174.0;
+    let answer = |label| ui.ro().measure(Face::SemiBold, 15.0, label) + 56.0;
+    let answers = if stacked { answer(yes_label) } else { answer(yes_label).max(answer(no_label)) * 2.0 + 12.0 };
+    let inner_w = lines.iter().map(|line| ui.ro().measure(Face::Regular, 14.0, line))
+        .fold(ui.ro().measure(Face::SemiBold, 20.0, &title).max(answers), f32::max)
+        .min(max_w).ceil();
+    let answer_w = answers.clamp(98.0, inner_w.max(98.0));
+    let card_w = inner_w + 48.0;
+    let card_h = (text_h + if stacked { 174.0 } else { 80.0 }).min(avail_h);
+    let x = x + ((w - card_w) * 0.5).round();
+    let top = y + ((avail_h - card_h) * 0.5).max(0.0).round();
+    let pad = if stacked { 22.0 } else { 12.0 };
+    if let Some(p) = ui.paint() {
+        p.rounded(x, top, card_w, card_h, 8.0, color::hex(0x292929, 255));
+        let mut centred = |face, size, line_h, y, ink, text: &str| {
+            let tw = p.measure(face, size, text);
+            p.text_line(face, size, line_h, x + (card_w - tw) * 0.5, y, ink, text);
+        };
+        centred(Face::SemiBold, 20.0, 28.0, top + pad, palette::text(), &title);
+        for (i, line) in lines.iter().enumerate() {
+            centred(Face::Regular, 14.0, 20.0, top + pad + 33.0 + i as f32 * 20.0, palette::body(), line);
+        }
+    }
+    let (no_at, yes_at) = if stacked {
+        let (bx, by) = (x + (card_w - answer_w) * 0.5, top + pad + text_h);
+        ((bx, by + 80.0, answer_w), (bx, by + 24.0, answer_w))
+    } else {
+        let (half, by) = ((inner_w - 12.0) * 0.5, top + card_h - 58.0);
+        ((x + 24.0, by, half), (x + 36.0 + half, by, half))
+    };
+    draw_button(ui, hits, no, no_at.0, no_at.1, no_at.2, 48.0, Tone::Plain, no_label);
+    draw_button(ui, hits, yes, yes_at.0, yes_at.1, yes_at.2, 48.0, tone, yes_label);
 }
 
-/// Exact vector construction of `Meridian Logo/03 North Star.svg` rendered via GPU quads:
-/// white slanted pillar -> sweeping violet cubic-Bezier orbit -> gray slanted pillar -> 4-point star.
+/// `Meridian Logo/03 North Star.svg` rendered via GPU quads.
 pub(super) fn draw_meridian_north_star(p: &mut Ui, x: f32, y: f32, size: f32) {
     let k = p.density / p.batch.scale;
-    // Tightened crop around the SVG artwork inside viewBox (308.1, 313.05, 640, 640).
-    let (vx, vy, vw) = (358.1_f32, 353.05_f32, 540.0_f32);
-    let to_gui = |sx: f32, sy: f32| -> [f32; 2] {
-        [
-            (x + (sx - vx) / vw * size) * k,
-            (y + (sy - vy) / vw * size) * k,
-        ]
-    };
-    let bar_pt = |px: f32, py: f32| -> [f32; 2] {
-        let sx = 628.1 + (px - 628.1) * 0.86;
-        let sy = 633.05 + (py - 633.05) * 0.86;
-        to_gui(sx, sy)
-    };
-
-    // 1. Back white slanted bar (#ffffff)
-    p.batch.fill_quad(
-        p.atlas,
-        [
-            bar_pt(708.56, 511.685),
-            bar_pt(789.38, 454.625),
-            bar_pt(789.38, 754.415),
-            bar_pt(708.56, 811.475),
-        ],
-        palette::text(),
-    );
-
-    // 2. Sweeping violet orbital crescent (#a575f6) — exact SVG cubic Beziers
-    let rad = 52.5_f32.to_radians();
-    let (sin_a, cos_a) = rad.sin_cos();
-    let sweep_pt = |pt: [f32; 2]| -> [f32; 2] {
-        let dx = pt[0] - 628.1;
-        let dy = pt[1] - 609.0;
-        let rx = 628.1 + dx * cos_a - dy * sin_a;
-        let ry = 609.0 + dx * sin_a + dy * cos_a;
-        to_gui(1256.2 - rx, ry + 18.0)
-    };
-    let outer_segs: [([f32; 2], [f32; 2], [f32; 2], [f32; 2]); 4] = [
-        (
-            [567.62, 526.37],
-            [476.06, 510.41],
-            [382.82, 506.21],
-            [368.54, 537.29],
-        ),
-        (
-            [368.54, 537.29],
-            [350.90, 575.09],
-            [474.38, 633.05],
-            [612.98, 667.49],
-        ),
-        (
-            [612.98, 667.49],
-            [745.70, 700.25],
-            [885.14, 689.33],
-            [888.50, 660.77],
-        ),
-        (
-            [888.50, 660.77],
-            [891.86, 630.53],
-            [785.18, 586.85],
-            [684.38, 561.65],
-        ),
-    ];
-    // Return path reversed so outer[seg](t) pairs cleanly with inner[seg](t).
-    let inner_segs: [([f32; 2], [f32; 2], [f32; 2], [f32; 2]); 4] = [
-        (
-            [567.62, 526.37],
-            [480.26, 512.93],
-            [416.42, 520.49],
-            [405.50, 544.85],
-        ),
-        (
-            [405.50, 544.85],
-            [393.74, 570.89],
-            [481.94, 617.09],
-            [609.62, 645.65],
-        ),
-        (
-            [609.62, 645.65],
-            [733.10, 672.53],
-            [860.78, 678.41],
-            [861.62, 648.17],
-        ),
-        (
-            [861.62, 648.17],
-            [862.46, 629.69],
-            [771.74, 595.25],
-            [684.38, 561.65],
-        ),
-    ];
-    let steps = 8usize;
-    for seg in 0..4 {
-        let (o0, o1, o2, o3) = outer_segs[seg];
-        let (i0, i1, i2, i3) = inner_segs[seg];
-        for s in 0..steps {
-            let t0 = s as f32 / steps as f32;
-            let t1 = (s + 1) as f32 / steps as f32;
-            let a = sweep_pt(cubic_pt(o0, o1, o2, o3, t0));
-            let b = sweep_pt(cubic_pt(o0, o1, o2, o3, t1));
-            let c = sweep_pt(cubic_pt(i0, i1, i2, i3, t1));
-            let d = sweep_pt(cubic_pt(i0, i1, i2, i3, t0));
-            p.batch.fill_quad(p.atlas, [a, b, c, d], palette::accent());
-        }
-    }
-
-    // 3. Front gray slanted bar (#706c79)
-    p.batch.fill_quad(
-        p.atlas,
-        [
-            bar_pt(467.18, 454.625),
-            bar_pt(547.64, 511.685),
-            bar_pt(547.64, 811.475),
-            bar_pt(467.18, 754.415),
-        ],
-        palette::logo_gray(),
-    );
-
-    // 4. Concave 4-point North Star sparkle (#a990ff)
-    let star_pt =
-        |pt: [f32; 2]| -> [f32; 2] { to_gui(308.1 + pt[0] * 1.25, 313.05 + pt[1] * 1.25) };
-    let center = star_pt([253.0, 214.0]);
-    let star_arcs: [([f32; 2], [f32; 2], [f32; 2], [f32; 2]); 4] = [
-        (
-            [253.0, 178.0],
-            [256.0, 204.0],
-            [263.0, 210.0],
-            [289.0, 214.0],
-        ),
-        (
-            [289.0, 214.0],
-            [263.0, 218.0],
-            [256.0, 225.0],
-            [253.0, 250.0],
-        ),
-        (
-            [253.0, 250.0],
-            [250.0, 225.0],
-            [242.0, 218.0],
-            [217.0, 214.0],
-        ),
-        (
-            [217.0, 214.0],
-            [242.0, 210.0],
-            [250.0, 204.0],
-            [253.0, 178.0],
-        ),
-    ];
-    let star_steps = 6usize;
-    for (p0, p1, p2, p3) in star_arcs {
-        for s in 0..star_steps {
-            let t0 = s as f32 / star_steps as f32;
-            let t1 = (s + 1) as f32 / star_steps as f32;
-            let a = star_pt(cubic_pt(p0, p1, p2, p3, t0));
-            let b = star_pt(cubic_pt(p0, p1, p2, p3, t1));
-            p.batch
-                .fill_quad(p.atlas, [center, a, b, center], palette::accent_star());
-        }
-    }
+    north_star(|corners, ink| {
+        let color = match ink {
+            Ink::White => palette::text(),
+            Ink::Accent => palette::accent(),
+            Ink::Gray => palette::logo_gray(),
+            Ink::Star => palette::accent_star(),
+        };
+        let corners = corners.map(|[sx, sy]| [(x + sx * size) * k, (y + sy * size) * k]);
+        p.batch.fill_quad(p.atlas, corners, color);
+    });
 }
 
 /// Pixel-art construction of `Meridian Logo/03 North Star - Pixelated.svg` (`PIXEL_LOGO`),
@@ -401,14 +364,14 @@ pub(super) fn draw_meridian_north_star_pixel(p: &mut Ui, x: f32, y: f32, size: f
     let gray_lo = color::hex(0x5e5c68, 255);
     let white = palette::text();
     let white_lo = color::hex(0xdcd8eb, 255);
-    let star_dark = color::hex(0x734fd1, 255);
+    let star_dark = palette::shade(0, 78);
     let star_mid = palette::accent();
     let star_hi = palette::accent_star();
-    let star_core = color::hex(0xefe8ff, 255);
-    let orbit_deep = color::hex(0x5d3bb0, 255);
-    let orbit_dim = color::hex(0x6b45c7, 255);
-    let orbit_mid = color::hex(0x7e56dc, 255);
-    let orbit_shade = color::hex(0x835be6, 255);
+    let star_core = palette::shade(255, 22);
+    let orbit_deep = palette::shade(0, 62);
+    let orbit_dim = palette::shade(0, 70);
+    let orbit_mid = palette::shade(0, 83);
+    let orbit_shade = palette::shade(0, 88);
     let orbit = palette::accent();
     let orbit_hi = palette::accent_star();
 
@@ -537,7 +500,7 @@ fn icon_path(p: &mut Ui, cx: f32, cy: f32, sz: f32, col: u32, points: &[[f32; 2]
 /// Tabler Icons' 24-unit outlines (3.24.0, MIT, Paweł Kuna; `THIRD_PARTY_NOTICES.md`), drawn as
 /// the rail's strokes are (`icon_path`, an 18-unit grid): each SVG path's pieces, curves and arcs
 /// as short lines ([`svg_path`]).
-fn tabler(p: &mut Ui, cx: f32, cy: f32, size: f32, paths: &[&str], col: u32) {
+pub(super) fn tabler(p: &mut Ui, cx: f32, cy: f32, size: f32, paths: &[&str], col: u32) {
     for d in paths {
         for (points, closed) in svg_path(d) {
             let points: Vec<[f32; 2]> = points.iter().map(|[x, y]| [x * 0.75, y * 0.75]).collect();
@@ -548,6 +511,8 @@ fn tabler(p: &mut Ui, cx: f32, cy: f32, size: f32, paths: &[&str], col: u32) {
 
 /// Search magnifier, or the close mark while search is expanded.
 pub(super) fn draw_icon_search(p: &mut Ui, cx: f32, cy: f32, size: f32, ink: u32, close: bool) {
+    use super::contour_icons::{Icon, draw};
+    if draw(p, if close { Icon::Close } else { Icon::Search }, cx, cy, size, ink) { return; }
     if close {
         icon_path(p, cx, cy, size, ink, &[[5.0, 5.0], [13.0, 13.0]], false);
         icon_path(p, cx, cy, size, ink, &[[13.0, 5.0], [5.0, 13.0]], false);
@@ -565,6 +530,8 @@ pub(super) fn draw_icon_search(p: &mut Ui, cx: f32, cy: f32, size: f32, ink: u32
 
 /// Tabler's `ban`, for an unequipped cape.
 pub(super) fn draw_icon_ban(p: &mut Ui, cx: f32, cy: f32, size: f32, ink: u32) {
+    use super::contour_icons::{Icon, draw};
+    if draw(p, Icon::Ban, cx, cy, size, ink) { return; }
     tabler(
         p,
         cx,
@@ -577,6 +544,8 @@ pub(super) fn draw_icon_ban(p: &mut Ui, cx: f32, cy: f32, size: f32, ink: u32) {
 
 /// Two sheets, with the front sheet drawn as a complete outline.
 pub(super) fn draw_icon_copy(p: &mut Ui, cx: f32, cy: f32, size: f32, ink: u32) {
+    use super::contour_icons::{Icon, draw};
+    if draw(p, Icon::Copy, cx, cy, size, ink) { return; }
     tabler(
         p,
         cx,
@@ -592,6 +561,8 @@ pub(super) fn draw_icon_copy(p: &mut Ui, cx: f32, cy: f32, size: f32, ink: u32) 
 
 /// Tabler's `home`.
 pub(super) fn draw_icon_home(p: &mut Ui, cx: f32, cy: f32, sz: f32, col: u32) {
+    use super::contour_icons::{Icon, draw};
+    if draw(p, Icon::Home, cx, cy, sz, col) { return; }
     let paths = [
         "M5 12l-2 0l9 -9l9 9l-2 0",
         "M5 12v7a2 2 0 0 0 2 2h10a2 2 0 0 0 2 -2v-7",
@@ -603,12 +574,16 @@ pub(super) fn draw_icon_home(p: &mut Ui, cx: f32, cy: f32, sz: f32, col: u32) {
 /// Tabler's `puzzle`.
 #[allow(dead_code)]
 pub(super) fn draw_icon_mods(p: &mut Ui, cx: f32, cy: f32, sz: f32, col: u32) {
+    use super::contour_icons::{Icon, draw};
+    if draw(p, Icon::Mod, cx, cy, sz, col) { return; }
     let piece = "M4 7h3a1 1 0 0 0 1 -1v-1a2 2 0 0 1 4 0v1a1 1 0 0 0 1 1h3a1 1 0 0 1 1 1v3a1 1 0 0 0 1 1h1a2 2 0 0 1 0 4h-1a1 1 0 0 0 -1 1v3a1 1 0 0 1 -1 1h-3a1 1 0 0 1 -1 -1v-1a2 2 0 0 0 -4 0v1a1 1 0 0 1 -1 1h-3a1 1 0 0 1 -1 -1v-3a1 1 0 0 1 1 -1h1a2 2 0 0 0 0 -4h-1a1 1 0 0 1 -1 -1v-3a1 1 0 0 1 1 -1";
     tabler(p, cx, cy, sz, &[piece], col);
 }
 
 /// Tabler's `stack-2`.
 pub(super) fn draw_icon_profiles(p: &mut Ui, cx: f32, cy: f32, sz: f32, col: u32) {
+    use super::contour_icons::{Icon, draw};
+    if draw(p, Icon::Profiles, cx, cy, sz, col) { return; }
     let paths = [
         "M12 4l-8 4l8 4l8 -4l-8 -4",
         "M4 12l8 4l8 -4",
@@ -619,12 +594,16 @@ pub(super) fn draw_icon_profiles(p: &mut Ui, cx: f32, cy: f32, sz: f32, col: u32
 
 /// Tabler's `shirt`.
 pub(super) fn draw_icon_skins(p: &mut Ui, cx: f32, cy: f32, sz: f32, col: u32) {
+    use super::contour_icons::{Icon, draw};
+    if draw(p, Icon::Skins, cx, cy, sz, col) { return; }
     let shirt = "M15 4l6 2v5h-3v8a1 1 0 0 1 -1 1h-10a1 1 0 0 1 -1 -1v-8h-3v-5l6 -2a3 3 0 0 0 6 0";
     tabler(p, cx, cy, sz, &[shirt], col);
 }
 
 /// Tabler's `settings`.
 pub(super) fn draw_icon_settings(p: &mut Ui, cx: f32, cy: f32, sz: f32, col: u32) {
+    use super::contour_icons::{Icon, draw};
+    if draw(p, Icon::Settings, cx, cy, sz, col) { return; }
     let paths = [
         "M10.325 4.317c.426 -1.756 2.924 -1.756 3.35 0a1.724 1.724 0 0 0 2.573 1.066c1.543 -.94 3.31 .826 2.37 2.37a1.724 1.724 0 0 0 1.065 2.572c1.756 .426 1.756 2.924 0 3.35a1.724 1.724 0 0 0 -1.066 2.573c.94 1.543 -.826 3.31 -2.37 2.37a1.724 1.724 0 0 0 -2.572 1.065c-.426 1.756 -2.924 1.756 -3.35 0a1.724 1.724 0 0 0 -2.573 -1.066c-1.543 .94 -3.31 -.826 -2.37 -2.37a1.724 1.724 0 0 0 -1.065 -2.572c-1.756 -.426 -1.756 -2.924 0 -3.35a1.724 1.724 0 0 0 1.066 -2.573c-.94 -1.543 .826 -3.31 2.37 -2.37c1 .608 2.296 .07 2.572 -1.065z",
         "M9 12a3 3 0 1 0 6 0a3 3 0 0 0 -6 0",
@@ -801,7 +780,29 @@ fn arc_points(
         .collect()
 }
 
+/// Android drawer gear: squared teeth, a clear centre, and no extra plate.
+pub(super) fn draw_phone_drawer_gear(p: &mut Ui, cx: f32, cy: f32, ink: u32) {
+    if super::contour_icons::draw(p, super::contour_icons::Icon::Settings, cx, cy, 29.0, ink) {
+        return;
+    }
+    let teeth = "M9.03 4.84 L10.39 4.42 L10.46 1.71 L13.54 1.71 L13.61 4.42 L14.97 4.84 L16.22 5.50 L18.19 3.64 L20.36 5.81 L18.50 7.78 L19.16 9.03 L19.58 10.39 L22.29 10.46 L22.29 13.54 L19.58 13.61 L19.16 14.97 L18.50 16.22 L20.36 18.19 L18.19 20.36 L16.22 18.50 L14.97 19.16 L13.61 19.58 L13.54 22.29 L10.46 22.29 L10.39 19.58 L9.03 19.16 L7.78 18.50 L5.81 20.36 L3.64 18.19 L5.50 16.22 L4.84 14.97 L4.42 13.61 L1.71 13.54 L1.71 10.46 L4.42 10.39 L4.84 9.03 L5.50 7.78 L3.64 5.81 L5.81 3.64 L7.78 5.50 Z";
+    let hub = "M8.6 12 a3.4 3.4 0 1 0 6.8 0 a3.4 3.4 0 1 0 -6.8 0";
+    tabler(p, cx, cy, 29.0, &[teeth, hub], ink);
+}
+
+/// Android Game Logs uses the same bare prompt in the drawer and mini-player.
+pub(super) fn draw_phone_terminal(p: &mut Ui, cx: f32, cy: f32, size: f32, ink: u32) {
+    use super::contour_icons::{Icon, draw};
+    if draw(p, Icon::TerminalBare, cx, cy, size, ink) {
+        return;
+    }
+    let prompt = "M2.7 5.2 L9.6 11.4 L2.7 17.6 M12.55 19.05 H21.3";
+    tabler(p, cx, cy, size, &[prompt], ink);
+}
+
 pub(super) fn draw_icon_play(p: &mut Ui, cx: f32, cy: f32, sz: f32, col: u32) {
+    use super::contour_icons::{Icon, draw};
+    if draw(p, Icon::Play, cx, cy, sz * 1.13, col) { return; }
     let k = p.density / p.batch.scale;
     let left = cx - sz * 0.40;
     let right = cx + sz * 0.52;
@@ -819,6 +820,8 @@ pub(super) fn draw_icon_play(p: &mut Ui, cx: f32, cy: f32, sz: f32, col: u32) {
 }
 
 pub(super) fn draw_icon_box(p: &mut Ui, cx: f32, cy: f32, sz: f32, col: u32) {
+    use super::contour_icons::{Icon, draw};
+    if draw(p, Icon::Pack, cx, cy, sz, col) { return; }
     let s = sz / 24.0;
     let x = cx - sz * 0.5;
     let y = cy - sz * 0.5;
@@ -831,6 +834,8 @@ pub(super) fn draw_icon_box(p: &mut Ui, cx: f32, cy: f32, sz: f32, col: u32) {
 }
 
 pub(super) fn draw_icon_chevron(p: &mut Ui, cx: f32, cy: f32, sz: f32, col: u32, up: bool) {
+    use super::contour_icons::{Icon, draw};
+    if draw(p, if up { Icon::ChevronUp } else { Icon::ChevronDown }, cx, cy, sz, col) { return; }
     let half_w = sz * 0.55;
     let half_h = sz * 0.30;
     let pts = if up {
@@ -851,7 +856,22 @@ pub(super) fn draw_icon_chevron(p: &mut Ui, cx: f32, cy: f32, sz: f32, col: u32,
     stroke(p, pts[1], pts[2], t, col);
 }
 
+/// Sort glyph used in both portrait Library and album content controls.
+pub(super) const PHONE_SORT_GLYPH: &[&str] = &["M5 12h14 M9 8l3 -3l3 3 M9 16l3 3l3 -3"];
+
+/// Route back: a stem and head, distinct from an item/slot chevron.
+pub(super) fn draw_icon_back_arrow(p: &mut Ui, cx: f32, cy: f32, ink: u32) {
+    use super::contour_icons::{Icon, draw};
+    if draw(p, Icon::Back, cx, cy, 24.0, ink) { return; }
+    let tip = [cx - 8.0, cy];
+    stroke(p, tip, [cx + 8.0, cy], 1.8, ink);
+    stroke(p, tip, [cx - 1.0, cy - 7.0], 1.8, ink);
+    stroke(p, tip, [cx - 1.0, cy + 7.0], 1.8, ink);
+}
+
 pub(super) fn draw_icon_chevron_x(p: &mut Ui, cx: f32, cy: f32, sz: f32, col: u32, left: bool) {
+    use super::contour_icons::{Icon, draw};
+    if draw(p, if left { Icon::ChevronLeft } else { Icon::ChevronRight }, cx, cy, sz, col) { return; }
     let half_w = sz * 0.30;
     let half_h = sz * 0.55;
     let tip = if left { cx - half_w } else { cx + half_w };
@@ -877,6 +897,102 @@ pub(super) fn draw_icon_star_diamond(p: &mut Ui, cx: f32, cy: f32, size: f32, co
     ];
     for quad in arms {
         p.batch.fill_quad(p.atlas, quad, col);
+    }
+}
+
+// Avatar geometry in framebuffer pixels: each scanline owns exactly one pixel row.
+#[cfg(any(target_os = "android", test))]
+fn avatar_pixel_runs(width: i32, height: i32, mut draw: impl FnMut(i32, i32, i32, usize)) {
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    let w = width as f64;
+    let h = height as f64;
+    for row in 0..height {
+        let unit_y = (2.0 * (f64::from(row) + 0.5) / h) - 1.0;
+        let half = w * 0.5 * (1.0 - unit_y * unit_y).max(0.0).sqrt();
+        let a = ((w * 0.5 - half - 0.5).ceil() as i32).clamp(0, width);
+        let b = ((w * 0.5 + half - 0.5).floor() as i32 + 1).clamp(0, width);
+        for col in 0..8 {
+            // Split at the first pixel whose center belongs to the next texel.
+            let left = a.max((col * width + 3) / 8);
+            let right = b.min(((col + 1) * width + 3) / 8);
+            if left < right {
+                let texel_row = ((2 * row + 1) * 4 / height).min(7);
+                draw(left, right, row, (8 * texel_row + col) as usize);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn android_avatar_has_no_unpainted_or_double_painted_pixels_inside_circle() {
+    for &(width,height) in &[(1,1),(90,90),(121,122),(314,315),(315,315),(336,335),(487,488)] {
+        let mut coverage = vec![None; (width * height) as usize];
+        avatar_pixel_runs(width, height, |a,b,y,texel| {
+            for x in a..b {
+                assert!(coverage[(y*width+x) as usize].replace(texel).is_none());
+            }
+        });
+        for y in 0..height {
+            for x in 0..width {
+                let a = (2 * x + 1 - width) as i64;
+                let b = (2 * y + 1 - height) as i64;
+                let w = i64::from(width);
+                let h = i64::from(height);
+                let inside = a*a*h*h + b*b*w*w <= w*w*h*h;
+                let expected = inside.then_some((((2*y+1)*4/height)*8 + (2*x+1)*4/width) as usize);
+                assert_eq!(coverage[(y*width+x) as usize], expected, "{width}x{height} at {x},{y}");
+            }
+        }
+    }
+}
+
+pub(super) fn draw_avatar(p: &mut Ui, x: f32, y: f32, d: f32, head: Option<&Head>, name: &str) {
+    let r = d * 0.5;
+    let Some(rgba) = head else {
+        p.rounded(x, y, d, d, r, palette::surface_hover());
+        let initial = name.chars().next().unwrap_or('?').to_uppercase().to_string();
+        let tw = p.measure(Face::SemiBold, r, &initial);
+        p.text_line(Face::SemiBold, r, d, x + r - tw * 0.5, y, palette::text(), &initial);
+        return;
+    };
+    #[cfg(target_os = "android")]
+    {
+        let x0 = (x * p.density).round() as i32;
+        let y0 = (y * p.density).round() as i32;
+        let w = ((x + d) * p.density).round() as i32 - x0;
+        let h = ((y + d) * p.density).round() as i32 - y0;
+        let scale = p.batch.scale;
+        avatar_pixel_runs(w, h, |left, right, row, texel| {
+            let i = 4 * texel;
+            if rgba[i + 3] == 0 {
+                return;
+            }
+            let rgb = (u32::from(rgba[i]) << 16) | (u32::from(rgba[i + 1]) << 8) | u32::from(rgba[i + 2]);
+            let (a, b) = ((x0 + left) as f32 / scale, (x0 + right) as f32 / scale);
+            let (t, z) = ((y0 + row) as f32 / scale, (y0 + row + 1) as f32 / scale);
+            p.batch.fill_quad(p.atlas, [[a, t], [b, t], [b, z], [a, z]], color::hex(rgb, rgba[i + 3]));
+        });
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        // Clip the 8×8 face at the circular frame, keeping the texels sharp at fractional DPI.
+        let lines = (d * p.density).ceil().max(1.0) as usize;
+        let dy = d / lines as f32;
+        for line in 0..lines {
+            let py = (line as f32 + 0.5) * dy - r;
+            let half = (r * r - py * py).max(0.0).sqrt();
+            for col in 0..8 {
+                let left = (d * col as f32 / 8.0).max(r - half);
+                let right = (d * (col + 1) as f32 / 8.0).min(r + half);
+                if right <= left { continue; }
+                let i = (line * 8 / lines * 8 + col) * 4;
+                let rgb = (u32::from(rgba[i]) << 16) | (u32::from(rgba[i + 1]) << 8) | u32::from(rgba[i + 2]);
+                p.rounded(x + left, y + line as f32 * dy, right - left, dy, 0.0, color::hex(rgb, rgba[i + 3]));
+            }
+        }
     }
 }
 
@@ -962,13 +1078,51 @@ pub(super) fn draw_input_box(
     masked: bool,
     focused: bool,
 ) {
+    draw_input_box_styled(
+        ui, hits, id, x, y, w, h, label, value, masked, focused, false,
+    );
+}
+
+/// A field with a `pill()` fill and no border (a focus ring still shows while typing).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_input_pill(
+    ui: &mut Canvas<'_, '_>,
+    hits: &mut Vec<HitRect>,
+    id: ButtonId,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    label: &str,
+    value: &str,
+    focused: bool,
+) {
+    draw_input_box_styled(ui, hits, id, x, y, w, h, label, value, false, focused, true);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_input_box_styled(
+    ui: &mut Canvas<'_, '_>,
+    hits: &mut Vec<HitRect>,
+    id: ButtonId,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    label: &str,
+    value: &str,
+    masked: bool,
+    focused: bool,
+    flat: bool,
+) {
     let hit = HitRect { id, x, y, w, h };
     if let Some(p) = ui.paint() {
         let hovered = hit.contains(p.cursor);
-        let fill = if hovered && !focused {
-            palette::surface_hover()
-        } else {
-            palette::surface()
+        let fill = match (flat, hovered && !focused) {
+            (true, true) => color::hex(0x333333, 255),
+            (true, false) => palette::pill(),
+            (false, true) => palette::surface_hover(),
+            (false, false) => palette::surface(),
         };
         let bdr = if focused {
             palette::accent_star()
@@ -977,8 +1131,10 @@ pub(super) fn draw_input_box(
         } else {
             palette::border()
         };
-        p.rounded(x, y, w, h, 9.0, fill);
-        p.border(x, y, w, h, 9.0, bdr);
+        p.rounded(x, y, w, h, if flat { h * 0.5 } else { 9.0 }, fill);
+        if !flat || focused {
+            p.border(x, y, w, h, if flat { h * 0.5 } else { 9.0 }, bdr);
+        }
         let mut tx = x + 12.0;
         if !label.is_empty() {
             p.text_line(
@@ -1052,8 +1208,8 @@ fn player_cuboids(slim: bool) -> Vec<((usize, usize), (usize, usize, usize), [f3
 
 /// A skin on the player model turned `yaw` about its height and tilted `pitch` toward the
 /// viewer from above: one quad per visible skin pixel, as (corners in skin pixels about the
-/// figure's middle with y down, depth toward the viewer, colour), farthest first. Bottoms are
-/// left out: a viewer level with the figure or above it never sees them.
+/// figure's middle with y down, depth toward the viewer, colour), in drawing order.
+/// Dragging below the figure exposes the soles and undersides of all six parts.
 pub(super) fn skin_quads(
     skin: &[u8],
     slim: bool,
@@ -1062,6 +1218,7 @@ pub(super) fn skin_quads(
     cape: Option<&crate::launcher_backend::CapeArt>,
 ) -> Vec<([[f32; 2]; 4], f32, u32)> {
     let mut quads = Vec::new();
+    let mut near_cape = 0;
     if skin.len() < 64 * 64 * 4 {
         return quads;
     }
@@ -1168,8 +1325,21 @@ pub(super) fn skin_quads(
                 ));
             }
         }
+        // Seen from behind, the cape hangs in front of the whole figure.
+        if turn(hinge([0.0, 0.0, -1.0]))[2] > 0.0 {
+            near_cape = quads.len();
+        }
     }
-    for ((u, v), (w, h, d), c, grow) in player_cuboids(slim) {
+    // The parts are boxes side by side: draw the farther row first, in a row the farther side
+    // first, and each part's own skin before the layer around it. Ordering single pixels by
+    // depth let a part show through the edges of the layer over it.
+    let mut parts = player_cuboids(slim);
+    parts.sort_by(|a, b| {
+        (a.2[1] * sin_p).total_cmp(&(b.2[1] * sin_p))
+            .then((b.2[0] * sin_y).total_cmp(&(a.2[0] * sin_y)))
+            .then(a.3.total_cmp(&b.3))
+    });
+    for ((u, v), (w, h, d), c, grow) in parts {
         let (hx, hy, hz) = (
             w as f32 / 2.0 + grow,
             h as f32 / 2.0 + grow,
@@ -1228,6 +1398,16 @@ pub(super) fn skin_quads(
                 [0.0, 0.0, sz],
                 [0.0, 1.0, 0.0],
             ),
+            // Bottom strip, immediately right of the top in the 64x64 skin.
+            // UV rows run from the front edge toward the back (opposite the top).
+            (
+                (u + d + w, v),
+                (w, d),
+                [x0, y0, z1],
+                [sx, 0.0, 0.0],
+                [0.0, 0.0, -sz],
+                [0.0, -1.0, 0.0],
+            ),
         ];
         for ((tu, tv), (tw, th), origin, cols, rows, normal) in faces {
             let n = turn(normal);
@@ -1260,7 +1440,7 @@ pub(super) fn skin_quads(
             }
         }
     }
-    quads.sort_by(|a, b| a.1.total_cmp(&b.1));
+    quads.rotate_left(near_cape);
     quads
 }
 
@@ -1309,6 +1489,8 @@ pub(super) fn blank_skin() -> &'static [u8; 64 * 64 * 4] {
 
 /// Tabler's `pencil`.
 pub(super) fn draw_icon_pencil(p: &mut Ui, cx: f32, cy: f32, size: f32, col: u32) {
+    use super::contour_icons::{Icon, draw};
+    if draw(p, Icon::Edit, cx, cy, size, col) { return; }
     let paths = [
         "M4 20h4l10.5 -10.5a2.828 2.828 0 1 0 -4 -4l-10.5 10.5v4",
         "M13.5 6.5l4 4",
@@ -1318,6 +1500,8 @@ pub(super) fn draw_icon_pencil(p: &mut Ui, cx: f32, cy: f32, size: f32, col: u32
 
 /// Tabler's `trash`.
 pub(super) fn draw_icon_trash(p: &mut Ui, cx: f32, cy: f32, size: f32, col: u32) {
+    use super::contour_icons::{Icon, draw};
+    if draw(p, Icon::Delete, cx, cy, size, col) { return; }
     let paths = [
         "M4 7l16 0",
         "M10 11l0 6",
@@ -1330,6 +1514,8 @@ pub(super) fn draw_icon_trash(p: &mut Ui, cx: f32, cy: f32, size: f32, col: u32)
 
 /// Tabler's `check`.
 pub(super) fn draw_icon_check(p: &mut Ui, cx: f32, cy: f32, sz: f32, col: u32) {
+    use super::contour_icons::{Icon, draw};
+    if draw(p, Icon::Check, cx, cy, sz, col) { return; }
     icon_path(
         p,
         cx,
@@ -1358,6 +1544,8 @@ pub(super) fn draw_icon_trash_button(
     };
     if let Some(p) = ui.paint() {
         let hovered = hit.contains(p.cursor);
+        let inset = (sz - 28.0).max(0.0) * 0.5;
+        let (x, y, sz) = (x + inset, y + inset, sz - inset * 2.0);
         let danger = color::hex(menu_style::get().settings.danger, 255);
         let (fill, border, ink) = if hovered {
             (danger, danger, palette::text())
@@ -1469,15 +1657,15 @@ pub(super) fn draw_button(
         let hovered = hit.contains(p.cursor);
         let danger = color::hex(menu_style::get().settings.danger, 255);
         let (plate, border, ink) = match (tone, hovered) {
-            (Tone::Primary, false) => (
-                palette::accent_fill(),
+            (Tone::Primary | Tone::Answer, false) => (
+                palette::accent(),
                 Some(color::with_alpha(palette::accent_star(), 0.72)),
-                palette::text(),
+                palette::bg_outer(),
             ),
-            (Tone::Primary, true) => (
-                palette::accent_fill_hover(),
+            (Tone::Primary | Tone::Answer, true) => (
+                palette::accent_star(),
                 Some(palette::accent_star()),
-                palette::text(),
+                palette::bg_outer(),
             ),
             (Tone::Banner, false) => (
                 color::with_alpha(palette::accent(), 0.18),
@@ -1497,6 +1685,8 @@ pub(super) fn draw_button(
                 Some(color::with_alpha(palette::accent_star(), 0.50)),
                 palette::text(),
             ),
+            (Tone::Chip, false) => (palette::pill(), None, palette::text()),
+            (Tone::Chip, true) => (color::hex(0x333333, 255), None, palette::text()),
             (Tone::Ghost, false) => (0x0000_0000, None, palette::muted()),
             (Tone::Ghost, true) => (palette::surface(), Some(palette::border()), palette::text()),
             (Tone::Danger, false) => (
@@ -1505,8 +1695,12 @@ pub(super) fn draw_button(
                 danger,
             ),
             (Tone::Danger, true) => (danger, Some(danger), palette::text()),
+            (Tone::Delete, false) => (color::hex(0xd71d2f, 255), None, palette::text()),
+            (Tone::Delete, true) => (color::hex(0xb01524, 255), None, palette::text()),
+            (Tone::Plain, false) => (0x0000_0000, None, palette::text()),
+            (Tone::Plain, true) => (color::hex(0xffffff, 20), None, palette::text()),
         };
-        let radius = if h <= 30.0 { 8.0 } else { 10.0 };
+        let radius = h * 0.5;
         if plate >> 24 != 0 {
             p.rounded(x, y, w, h, radius, plate);
         }
@@ -1514,11 +1708,18 @@ pub(super) fn draw_button(
             p.border(x, y, w, h, radius, b);
         }
         let room = (w - 16.0).max(16.0);
-        let font_size = p.fit(Face::Medium, ui_theme::sizes().ui, label, room);
-        let label = truncate_to_fit(p, Face::Medium, font_size, label, room);
-        let tw = p.measure(Face::Medium, font_size, &label);
+        let (face, size) = if tone == Tone::Chip {
+            (Face::SemiBold, 13.0)
+        } else if matches!(tone, Tone::Delete | Tone::Answer | Tone::Plain) {
+            (Face::SemiBold, 15.0)
+        } else {
+            (Face::Medium, ui_theme::sizes().ui)
+        };
+        let font_size = p.fit(face, size, label, room);
+        let label = truncate_to_fit(p, face, font_size, label, room);
+        let tw = p.measure(face, font_size, &label);
         let lx = x + ((w - tw) * 0.5).round();
-        p.text_line(Face::Medium, font_size, h, lx, y, ink, &label);
+        p.text_line(face, font_size, h, lx, y, ink, &label);
     }
     hits.push(hit);
 }
@@ -1533,44 +1734,48 @@ pub(super) fn draw_segmented(
     h: f32,
     items: &[(Option<ButtonId>, &str)],
     active_idx: usize,
+    desktop: bool,
 ) {
     let count = items.len().max(1);
     let slice_w = w / count as f32;
     // Whole-dp edges: neighbouring hit rects then meet exactly instead of overlapping by a rounding error.
     let edge = |i: usize| (x + i as f32 * slice_w).round();
     if let Some(p) = ui.paint() {
-        let outer_r = (h * 0.38).clamp(9.0, 13.0);
-        let inner_r = (outer_r - 3.0).max(6.0);
-        p.rounded(x, y, w, h, outer_r, palette::surface());
-        p.border(x, y, w, h, outer_r, palette::border());
+        // Phone: white pill on a #1d1d22 track. Desktop: accent-tinted pill on a faint track.
+        let (inset, outer_r) = if desktop {
+            (3.0, 13.0_f32.min(h * 0.5))
+        } else {
+            (4.0, h * 0.5)
+        };
+        let inner_r = if desktop {
+            (outer_r - 3.0).max(6.0)
+        } else {
+            (h - 2.0 * inset).max(1.0) * 0.5
+        };
+        let track = if desktop {
+            color::hex(0xffffff, 12)
+        } else {
+            color::hex(0x1d1d22, 255)
+        };
+        p.rounded(x, y, w, h, outer_r, track);
 
-        let inner_w = (w - 6.0).max(1.0);
+        let inner_w = (w - 2.0 * inset).max(1.0);
         let seg_w = inner_w / count as f32;
         if active_idx < items.len() {
-            let px = x + 3.0 + active_idx as f32 * seg_w;
-            let py = y + 3.0;
-            let ph = (h - 6.0).max(1.0);
-            p.rounded(
-                px,
-                py,
-                seg_w,
-                ph,
-                inner_r,
-                color::with_alpha(palette::accent(), 0.20),
-            );
-            p.border(
-                px,
-                py,
-                seg_w,
-                ph,
-                inner_r,
-                color::with_alpha(palette::accent_star(), 0.68),
-            );
+            let px = x + inset + active_idx as f32 * seg_w;
+            let py = y + inset;
+            let ph = (h - 2.0 * inset).max(1.0);
+            let fill = if desktop {
+                palette::mix(palette::accent(), color::hex(0x1a1a1e, 255), 0.25)
+            } else {
+                color::hex(0xffffff, 255)
+            };
+            p.rounded(px, py, seg_w, ph, inner_r, fill);
         }
 
-        let ui_size = ui_theme::sizes().ui;
+        let ui_size = if desktop { ui_theme::sizes().ui } else { 15.0 };
         for (i, &(id, label)) in items.iter().enumerate() {
-            let px = x + 3.0 + i as f32 * seg_w;
+            let px = x + inset + i as f32 * seg_w;
             let (hx, hw) = (edge(i), edge(i + 1) - edge(i));
             let active = i == active_idx;
             let hovered = id.is_some_and(|id| {
@@ -1584,11 +1789,16 @@ pub(super) fn draw_segmented(
                 .contains(p.cursor)
             });
             let (face, ink) = if active {
-                (Face::SemiBold, palette::text())
+                let ink = if desktop {
+                    palette::mix(palette::accent(), color::hex(0xffffff, 255), 0.4)
+                } else {
+                    color::hex(0x121212, 255)
+                };
+                (Face::SemiBold, ink)
             } else if hovered {
                 (Face::Medium, palette::body())
             } else {
-                (Face::Medium, palette::muted())
+                (Face::Medium, color::hex(0xb6b4bd, 255))
             };
             let room = (seg_w - 8.0).max(12.0);
             let size = p.fit(face, ui_size, label, room);
@@ -1611,53 +1821,38 @@ pub(super) fn draw_segmented(
     }
 }
 
-/// Two choices side by side (`right` chosen when true); each half with an id in `ids` takes taps.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn draw_switch(
-    ui: &mut Canvas<'_, '_>,
-    hits: &mut Vec<HitRect>,
-    ids: [Option<ButtonId>; 2],
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    labels: [&str; 2],
-    right: bool,
-) {
-    draw_segmented(
-        ui,
-        hits,
-        x,
-        y,
-        w,
-        h,
-        &[(ids[0], labels[0]), (ids[1], labels[1])],
-        usize::from(right),
-    );
-}
+pub(super) const SWITCH_WIDTH: f32 = 46.0;
 
-/// Material 3 pill toggle switch with sliding circular thumb.
-#[allow(clippy::too_many_arguments)]
+/// Keep the track compact but allow taps above and below it within this row.
 pub(super) fn draw_m3_switch(
     ui: &mut Canvas<'_, '_>,
     hits: &mut Vec<HitRect>,
     id: ButtonId,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
+    right: f32,
+    row_y: f32,
+    row_h: f32,
     enabled: bool,
 ) {
-    let hit = HitRect { id, x, y, w, h };
+    let (w, h) = (SWITCH_WIDTH, 26.0);
+    let x = right - w;
+    let y = row_y + (row_h - h) * 0.5;
+    let target = row_h.min(44.0);
+    let hit = HitRect {
+        id,
+        x,
+        y: row_y + (row_h - target) * 0.5,
+        w,
+        h: target,
+    };
     if let Some(p) = ui.paint() {
         let hovered = hit.contains(p.cursor);
         let radius = h * 0.5;
         let (track_fill, track_border) = match (enabled, hovered) {
             (true, false) => (
-                palette::accent_fill(),
+                palette::accent(),
                 color::with_alpha(palette::accent_star(), 0.70),
             ),
-            (true, true) => (palette::accent_fill_hover(), palette::accent_star()),
+            (true, true) => (palette::accent_star(), palette::accent_star()),
             (false, false) => (palette::surface(), palette::border()),
             (false, true) => (
                 palette::surface_hover(),
@@ -1669,7 +1864,7 @@ pub(super) fn draw_m3_switch(
 
         let d = (h - 6.0).max(12.0);
         let thumb_col = if enabled {
-            palette::text()
+            palette::bg_outer()
         } else {
             palette::muted()
         };
@@ -1683,12 +1878,16 @@ pub(super) fn draw_m3_switch(
                 tx + d * 0.5,
                 ty + d * 0.5,
                 (d * 0.56).max(9.0),
-                palette::accent_fill(),
+                palette::accent(),
             );
         }
     }
     hits.push(hit);
 }
+
+/// The square portrait Detail action balances the play triangle's bounds and
+/// ink centroid, rather than shifting an already right-extending glyph farther right.
+pub(super) const PHONE_DETAIL_PLAY_ANCHOR_X: f32 = 0.491;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_play_button(
@@ -1701,24 +1900,23 @@ pub(super) fn draw_play_button(
     h: f32,
     label: &str,
     with_play_icon: bool,
+    portrait_detail: bool,
 ) {
     let hit = HitRect { id, x, y, w, h };
     if let Some(p) = ui.paint() {
         let hovered = hit.contains(p.cursor);
         let fill = if hovered {
-            palette::accent_fill_hover()
+            palette::accent_star()
         } else {
-            palette::accent_fill()
+            palette::accent()
         };
-        p.rounded(x, y, w, h, 11.0, fill);
-        p.border(
-            x,
-            y,
-            w,
-            h,
-            11.0,
-            color::with_alpha(palette::accent_star(), if hovered { 0.95 } else { 0.72 }),
-        );
+        p.rounded(x, y, w, h, h * 0.5, fill);
+        if with_play_icon && w <= h + 1.0 && (portrait_detail || matches!(id, ButtonId::PlaySelected | ButtonId::InstallSelected)) && label == tr("Play") {
+            let anchor = if portrait_detail { PHONE_DETAIL_PLAY_ANCHOR_X } else { 0.53 };
+            draw_icon_play(p, x + w * anchor, y + h * 0.5, h * 0.36, palette::bg_outer());
+            hits.push(hit);
+            return;
+        }
         let icon_span = if with_play_icon { 18.0 } else { 0.0 };
         let room = (w - 22.0 - icon_span).max(24.0);
         let font_size = p.fit(Face::SemiBold, 15.0, label, room);
@@ -1727,7 +1925,7 @@ pub(super) fn draw_play_button(
         let total_w = tw + icon_span;
         let start_x = x + ((w - total_w) * 0.5).round();
         if with_play_icon {
-            draw_icon_play(p, start_x + 5.0, y + h * 0.5, 11.0, palette::text());
+            draw_icon_play(p, start_x + 5.0, y + h * 0.5, 11.0, palette::bg_outer());
         }
         p.text_line(
             Face::SemiBold,
@@ -1735,17 +1933,151 @@ pub(super) fn draw_play_button(
             h,
             start_x + icon_span,
             y,
-            palette::text(),
+            palette::bg_outer(),
             &label,
         );
     }
     hits.push(hit);
 }
 
-/// A top bar item: its icon and label side by side, or the icon alone below 72 dp. The selected
-/// one gets a crisp pill plate, one piece (its vertex range is returned) that slides between items;
-/// icons and labels recolour at once.
+/// The mini player's ready-to-play control: a white triangle on the bar, no plate. The whole
+/// rect (at least 44 dp square) takes the tap.
 #[allow(clippy::too_many_arguments)]
+pub(super) fn draw_bare_play(
+    ui: &mut Canvas<'_, '_>,
+    hits: &mut Vec<HitRect>,
+    id: ButtonId,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    portrait_player: bool,
+) {
+    if let Some(p) = ui.paint() {
+        let (cx, cy) = (x + w * 0.5, y + h * 0.5);
+        let ink = color::hex(0xffffff, 255);
+        if portrait_player {
+            let k = p.density / p.batch.scale;
+            let points = super::phone_dock::mini_play_triangle(cx, cy + super::phone_dock::MINI_INK_SHIFT);
+            p.batch.fill_quad(p.atlas, points.map(|[x, y]| [x * k, y * k]), ink);
+        } else {
+            draw_icon_play(p, cx - 1.0, cy, 20.0, ink);
+        }
+    }
+    hits.push(HitRect { id, x, y, w, h });
+}
+
+/// Matches the visible diameter of the 28 dp Download ring after atlas padding.
+pub(super) const PHONE_ADD_RING_DP: f32 = 26.0;
+
+/// The mini player's add control: a plus in a 1.6 dp ring, `d` across.
+pub(super) fn draw_icon_plus_ring(p: &mut Ui, cx: f32, cy: f32, d: f32, col: u32) {
+    use super::contour_icons::{Icon, draw};
+    if draw(p, Icon::AddRing, cx, cy, d * 1.07, col) { return; }
+    const SIDES: usize = 32;
+    let r = d * 0.5 - 0.8;
+    let at = |i: usize| {
+        let (s, c) = (std::f32::consts::TAU * i as f32 / SIDES as f32).sin_cos();
+        [cx + r * c, cy + r * s]
+    };
+    for i in 0..SIDES {
+        stroke(p, at(i), at(i + 1), 1.6, col);
+    }
+    let a = d * 0.25;
+    stroke(p, [cx - a, cy], [cx + a, cy], 1.6, col);
+    stroke(p, [cx, cy - a], [cx, cy + a], 1.6, col);
+}
+
+/// The portrait app's optical 24 dp magnifier. Selected Search gains a solid core
+/// with a clear gap inside the heavier ring, so the state doesn't rely on colour.
+fn draw_portrait_magnifier(p: &mut Ui, cx: f32, cy: f32, ink: u32, selected: bool) {
+    let (outer, ring, handle, tip) = if selected {
+        (9.65_f32, 2.75_f32, 2.65_f32, 10.6_f32)
+    } else {
+        (9.35_f32, 2.05_f32, 2.0_f32, 10.3_f32)
+    };
+    let (lx, ly) = (cx - 2.4, cy - 2.4);
+    let root = (outer - ring * 0.6) * std::f32::consts::FRAC_1_SQRT_2;
+    stroke(p, [lx + root, ly + root], [cx + tip, cy + tip], handle, ink);
+    // Build an actual annulus over the dock scrim; never fake the hole with page colour.
+    const SIDES: usize = 32;
+    let k = p.density / p.batch.scale;
+    let point = |i, r: f32| {
+        let (sin, cos) = (std::f32::consts::TAU * i as f32 / SIDES as f32).sin_cos();
+        [(lx + cos * r) * k, (ly + sin * r) * k]
+    };
+    for i in 0..SIDES {
+        let inner = outer - ring;
+        p.batch.fill_quad(p.atlas, [
+            point(i, outer), point(i + 1, outer),
+            point(i + 1, inner), point(i, inner),
+        ], ink);
+    }
+    if selected {
+        let core = 4.75;
+        p.rounded(lx - core, ly - core, 2.0 * core, 2.0 * core, core, ink);
+    }
+}
+
+/// Icon-only portrait Profiles header tools. The artwork is 24 dp; the full
+/// original 44 dp button remains the target, with no persistent touch-hover plate.
+pub(super) fn draw_portrait_profile_tool(
+    ui: &mut Canvas<'_, '_>, hits: &mut Vec<HitRect>, id: ButtonId, x: f32, y: f32, d: f32,
+) {
+    if let Some(p) = ui.paint() {
+        let (cx, cy) = (x + d * 0.5, y + d * 0.5);
+        let ink = palette::text();
+        if id == ButtonId::ToggleProfileSearch {
+            draw_portrait_magnifier(p, cx, cy, ink, false);
+        } else {
+            debug_assert_eq!(id, ButtonId::OpenNewProfile);
+            let arm = 10.75;
+            stroke(p, [cx - arm, cy], [cx + arm, cy], 2.1, ink);
+            stroke(p, [cx, cy - arm], [cx, cy + arm], 2.1, ink);
+        }
+    }
+    hits.push(HitRect { id, x, y, w: d, h: d });
+}
+
+/// Dock paths mirror the mobile HTML, without changing the shared toolbar icons.
+fn draw_dock_icon(p: &mut Ui, cx: f32, cy: f32, size: f32, col: u32, icon: RailIcon, active: bool) {
+    let s = size / 24.0;
+    let at = |[x, y]: [f32; 2]| [cx + (x - 12.0) * s, cy + (y - 12.0) * s];
+    if matches!(icon, RailIcon::Home) && active {
+        // Filled roof and walls leave the doorway open, as in the mobile mock.
+        let k = p.density / p.batch.scale;
+        let pixel = |point| {
+            let [x, y] = at(point);
+            [x * k, y * k]
+        };
+        for points in [
+            [[3.0, 10.0], [12.0, 2.0], [21.0, 10.0], [3.0, 10.0]],
+            [[3.0, 10.0], [21.0, 10.0], [21.0, 14.0], [3.0, 14.0]],
+            [[3.0, 14.0], [9.0, 14.0], [9.0, 21.0], [3.0, 21.0]],
+            [[15.0, 14.0], [21.0, 14.0], [21.0, 21.0], [15.0, 21.0]],
+        ] {
+            p.batch.fill_quad(p.atlas, points.map(pixel), col);
+        }
+        return;
+    }
+    let path = match icon {
+        RailIcon::Home => "M3 10l9-8 9 8v10a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1Z",
+        RailIcon::Search => "M21 21l-5.4-5.4 M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0",
+        RailIcon::Mods => "M4 4v16M9 4v16M14 4l6 16",
+        RailIcon::Skins => "M8 3 2 6l1 6 3-1v10h12V11l3 1 1-6-6-3a4 4 0 0 1-8 0Z",
+    };
+    let weight = if active { 2.5 } else { 1.85 } * s;
+    for (points, closed) in svg_path(path) {
+        for pair in points.windows(2) {
+            stroke(p, at(pair[0]), at(pair[1]), weight, col);
+        }
+        if closed && let (Some(a), Some(b)) = (points.last(), points.first()) {
+            stroke(p, at(*a), at(*b), weight, col);
+        }
+    }
+}
+
+/// One mobile dock destination. Active tabs use a heavier glyph as well as a brighter label.
 pub(super) fn draw_nav_item(
     ui: &mut Canvas<'_, '_>,
     hits: &mut Vec<HitRect>,
@@ -1757,57 +2089,99 @@ pub(super) fn draw_nav_item(
     active: bool,
     icon: RailIcon,
     label: &str,
-) -> Option<std::ops::Range<usize>> {
+    portrait_icons: bool,
+) {
     let hit = HitRect { id, x, y, w, h };
-    let mut piece = None;
     if let Some(p) = ui.paint() {
-        let hovered = hit.contains(p.cursor);
-        let r = 10.0;
-        if active {
-            let start = p.batch.vertices.len();
-            p.rounded(x, y, w, h, r, color::with_alpha(palette::accent(), 0.20));
-            let edge = color::with_alpha(palette::accent_star(), 0.68);
-            p.border(x, y, w, h, r, edge);
-            piece = Some(start..p.batch.vertices.len());
-        } else if hovered {
-            p.rounded(x, y, w, h, r, palette::surface_hover());
+        // A touch cursor lingers at its last position. Portrait tabs read as
+        // selected by page, never by a sticky hover plate under another glyph.
+        let hovered = !portrait_icons && hit.contains(p.cursor);
+        if !active && hovered {
+            p.rounded(x, y, w, h, 10.0, palette::surface());
         }
-        let ink = if active {
+        let ink = if active || hovered {
             palette::text()
-        } else if hovered {
-            palette::body()
         } else {
-            palette::muted()
+            palette::dim()
         };
-        let icon_col = if active { palette::accent_star() } else { ink };
-        let icon_sz = (h * 0.46).clamp(13.0, 15.0);
-        let (lbl_sz, gap) = (12.0, 6.0);
         let face = if active { Face::SemiBold } else { Face::Medium };
-        let label = if w >= 72.0 {
-            let room = (w - 16.0 - icon_sz - gap).max(0.0);
-            truncate_to_fit(p, face, lbl_sz, label, room)
+        let lbl_sz = 11.0;
+        let label = truncate_to_fit(p, face, lbl_sz, label, w - 6.0);
+        let lw = p.measure(face, lbl_sz, &label);
+        let icon_cx = x + w * 0.5;
+        // Optical sizes rather than identical viewboxes: the open book and roof
+        // occupy less of the path than the jersey. Keep their touch target fixed.
+        let (icon_y, label_y) = if portrait_icons {
+            super::phone_dock::nav_ink_offsets(h)
         } else {
-            String::new()
+            (-7.5, 4.0)
         };
-        let lw = if label.is_empty() {
-            0.0
+        if portrait_icons {
+            let cy = y + h * 0.5 + icon_y;
+            use super::contour_icons::{Icon, draw};
+            // Contour's selected atlas tile is missing the optical core. Use the
+            // same procedural magnifier for both states so selecting only adds the
+            // core and weight, with no lens movement.
+            if matches!(icon, RailIcon::Search) {
+                draw_portrait_magnifier(p, icon_cx, cy, ink, active);
+            } else {
+                let glyph = match (icon, active) {
+                    (RailIcon::Home, false) => Icon::Home,
+                    (RailIcon::Home, true) => Icon::HomeActive,
+                    (RailIcon::Mods, false) => Icon::Profiles,
+                    (RailIcon::Mods, true) => Icon::ProfilesActive,
+                    (RailIcon::Skins, false) => Icon::Skins,
+                    (RailIcon::Skins, true) => Icon::SkinsActive,
+                    (RailIcon::Search, _) => unreachable!("portrait Search draws its optical core"),
+                };
+                if !draw(p, glyph, icon_cx, cy, 26.0, ink) {
+                    let size = match icon {
+                        RailIcon::Home => 27.5,
+                        RailIcon::Mods => 28.0,
+                        _ => 25.0,
+                    };
+                    draw_dock_icon(p, icon_cx, cy, size, ink, icon, active);
+                }
+            }
         } else {
-            p.measure(face, lbl_sz, &label) + gap
-        };
-        let start_x = x + ((w - icon_sz - lw) * 0.5).round();
-        let (icon_cx, icon_cy) = (start_x + icon_sz * 0.5, y + h * 0.5);
-        match icon {
-            RailIcon::Home => draw_icon_home(p, icon_cx, icon_cy, icon_sz, icon_col),
-            RailIcon::Mods => draw_icon_profiles(p, icon_cx, icon_cy, icon_sz, icon_col),
-            RailIcon::Skins => draw_icon_skins(p, icon_cx, icon_cy, icon_sz, icon_col),
-            RailIcon::Settings => draw_icon_settings(p, icon_cx, icon_cy, icon_sz, icon_col),
+            let size = if h >= 48.0 { 23.0 } else { 20.0 };
+            draw_dock_icon(p, icon_cx, y + h * 0.5 + icon_y, size, ink, icon, active);
         }
         if !label.is_empty() {
-            p.text_line(face, lbl_sz, h, start_x + icon_sz + gap, y, ink, &label);
+            p.text_line(
+                face,
+                lbl_sz,
+                14.0,
+                x + (w - lw) * 0.5,
+                y + h * 0.5 + label_y,
+                ink,
+                &label,
+            );
         }
     }
     hits.push(hit);
-    piece
+}
+
+/// Filled mobile Profiles marker. It conveys a pinned item, not a press target.
+pub(super) fn draw_phone_pin(p: &mut Ui, cx: f32, cy: f32, size: f32, ink: u32) {
+    use super::contour_icons::{Icon, draw};
+    if draw(p, Icon::Pin, cx, cy, size, ink) { return; }
+    let s = size / 24.0;
+    let k = p.density / p.batch.scale;
+    let at = |[x, y]: [f32; 2]| [cx + (x - 12.0) * s, cy + (y - 12.0) * s];
+    stroke(p, at([9.0, 15.0]), at([3.0, 21.0]), 2.5 * s, ink);
+    // The canonical pin silhouette, filled for readability at metadata size.
+    for points in [
+        [[15.0, 3.0], [21.0, 9.0], [18.0, 10.0], [14.0, 6.0]],
+        [[14.0, 6.0], [18.0, 10.0], [14.0, 15.0], [9.0, 10.0]],
+        [[9.0, 10.0], [14.0, 15.0], [14.0, 19.0], [5.0, 10.0]],
+    ] {
+        let xy = points.map(|point| {
+            let [x, y] = at(point);
+            [x * k, y * k]
+        });
+        p.batch.fill_quad(p.atlas, xy, ink);
+    }
 }
 
 pub(super) fn draw_scrollbar(
@@ -1894,27 +2268,6 @@ pub(super) fn effective_profile_state(profile: &Profile, setup: &Setup) -> Profi
         }
     } else {
         profile.state.clone()
-    }
-}
-
-pub(super) fn profile_badge_parts(
-    state: &ProfileState,
-    selected: bool,
-    col_success: u32,
-    col_danger: u32,
-) -> (String, u32) {
-    match state {
-        ProfileState::Available => (tr("Needs install").to_owned(), palette::accent_star()),
-        ProfileState::Installing(p) => {
-            let pct = (stage_fraction(p) * 100.0).round() as u32;
-            (
-                trf("Installing {pct}%", &[("pct", &pct.to_string())]),
-                palette::accent(),
-            )
-        }
-        ProfileState::Installed if selected => (tr("Ready").to_owned(), col_success),
-        ProfileState::Installed => (tr("Installed").to_owned(), palette::muted()),
-        ProfileState::Failed(_) => (tr("Failed").to_owned(), col_danger),
     }
 }
 

@@ -1,6 +1,4 @@
 //! Run the declaring guest through Wasmtime and the generated Host imports.
-#[path = "support/no_hooks.rs"]
-mod no_hooks;
 use mod_api::__private::game::BackendRefOf;
 use mod_api::*;
 struct World(
@@ -15,6 +13,7 @@ impl Host for World {
 }
 impl Backend for World {}
 mod_api::impl_backend_areas!(World, except(levels));
+impl mod_api::prelude::LevelsClientBackend for World {}
 mod_api::impl_host_areas!(World, except(levels, keys));
 impl mod_api::prelude::LevelsHost for World {
     fn is_loaded(&self, id: &str) -> bool {
@@ -111,9 +110,7 @@ fn real_wasm_datapack_reads_preserve_values_and_ordering() {
         use horizon_mod_package::manifest::Package;
         use horizon_mod_wasm::{WasmPackage, load};
         let path = std::env::var("HORIZON_WASM_FIXTURE").unwrap();
-        let mut manifest = Package::read(std::path::Path::new(&path)).unwrap().manifest;
-        // This fixture variant exercises ordinary hooks and Parts, not game points.
-        manifest.inject.clear();
+        let manifest = Package::read(std::path::Path::new(&path)).unwrap().manifest;
         let info = PackageInfo::new(
             manifest.id.clone(),
             manifest.version.clone(),

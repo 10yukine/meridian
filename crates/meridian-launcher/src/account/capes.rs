@@ -30,6 +30,8 @@ fn texture(url: &str) -> Option<String> {
 const MAX_ART_BYTES: u64 = 256 * 1024;
 const MAX_ART_ENTRIES: usize = 64;
 const MAX_ART_WORKERS: usize = 4;
+// Public, validated texture bytes only; at most 24 MiB on disk.
+const MAX_DISK_ART_ENTRIES: usize = 96;
 
 enum ArtStatus {
     Loading,
@@ -49,7 +51,7 @@ impl ArtCache {
             .any(|(_, status)| matches!(status, ArtStatus::Loading))
     }
 
-    pub(crate) fn get(&self, url: &str) -> Option<crate::CapeArt> {
+    pub(crate) fn get(&self, root: &std::path::Path, url: &str) -> Option<crate::CapeArt> {
         // Validate again at the network boundary, including exact HTTPS normalization.
         if texture(url).as_deref() != Some(url) {
             return None;
@@ -85,10 +87,19 @@ impl ArtCache {
         let cache = self.0.clone();
         let url = url.to_owned();
         let worker_url = url.clone();
+        let disk = disk_art_path(root, url.as_str());
         if std::thread::Builder::new()
             .name("launcher-cape-art".into())
             .spawn(move || {
-                let art = fetch_art(&worker_url);
+                let art = disk.as_deref().and_then(load_disk_art).or_else(|| {
+                    let (png, art) = fetch_art(&worker_url)?;
+                    if let Some(path) = disk.as_deref() {
+                        // Serialize cache maintenance across the at most four workers.
+                        let _serial = cache.lock().unwrap();
+                        keep_disk_art(path, &png);
+                    }
+                    Some(art)
+                });
                 if let Some((_, status)) = cache
                     .lock()
                     .unwrap()
@@ -117,7 +128,41 @@ impl ArtCache {
     }
 }
 
-fn fetch_art(url: &str) -> Option<crate::CapeArt> {
+fn disk_art_path(root: &std::path::Path, url: &str) -> Option<std::path::PathBuf> {
+    if texture(url).as_deref() != Some(url) {
+        return None;
+    }
+    let hash = url.strip_prefix("https://textures.minecraft.net/texture/")?;
+    (hash.len() <= 128).then(|| root.join("cape-art").join(format!("{hash}.png")))
+}
+
+fn load_disk_art(path: &std::path::Path) -> Option<crate::CapeArt> {
+    use std::io::Read;
+    let mut png = Vec::new();
+    std::fs::File::open(path).ok()?.take(MAX_ART_BYTES + 1).read_to_end(&mut png).ok()?;
+    decode_art(&png)
+}
+
+fn keep_disk_art(path: &std::path::Path, png: &[u8]) {
+    let Some(dir) = path.parent() else { return };
+    let mut old = std::fs::read_dir(dir).into_iter().flatten().filter_map(Result::ok)
+        .filter_map(|e| {
+            let meta = e.metadata().ok()?;
+            let name = e.path();
+            (e.file_type().ok()?.is_file() && name.extension()?.to_str()? == "png"
+                && name.file_stem()?.to_str()?.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| (meta.modified().ok(), name))
+        }).collect::<Vec<_>>();
+    if old.len() >= MAX_DISK_ART_ENTRIES && !path.exists() {
+        old.sort_unstable_by_key(|(modified, _)| *modified);
+        for (_, file) in old.iter().take(old.len() + 1 - MAX_DISK_ART_ENTRIES) {
+            if std::fs::remove_file(file).is_err() { return; }
+        }
+    }
+    let _ = crate::sources::write_file(path, png);
+}
+
+fn fetch_art(url: &str) -> Option<(Vec<u8>, crate::CapeArt)> {
     use std::io::Read;
     let response = ureq::AgentBuilder::new()
         .redirects(0)
@@ -132,7 +177,8 @@ fn fetch_art(url: &str) -> Option<crate::CapeArt> {
         .take(MAX_ART_BYTES + 1)
         .read_to_end(&mut png)
         .ok()?;
-    decode_art(&png)
+    let art = decode_art(&png)?;
+    Some((png, art))
 }
 
 fn decode_art(png: &[u8]) -> Option<crate::CapeArt> {

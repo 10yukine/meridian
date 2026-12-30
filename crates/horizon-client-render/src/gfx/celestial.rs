@@ -18,6 +18,7 @@ impl Celestial {
         shader: &wgpu::ShaderModule,
         vertex: &[Option<wgpu::VertexBufferLayout<'_>>],
         (format, linear): (wgpu::TextureFormat, bool),
+        depth_compare: wgpu::CompareFunction,
     ) -> Self {
         let component = |src_factor, dst_factor, operation| wgpu::BlendComponent {
             src_factor,
@@ -36,7 +37,7 @@ impl Celestial {
                 layout: Some(layout),
                 vertex: wgpu::VertexState {
                     module: shader,
-                    entry_point: Some("vs_entity"),
+                    entry_point: Some("vs_sky"),
                     compilation_options: Default::default(),
                     buffers: vertex,
                 },
@@ -47,7 +48,7 @@ impl Celestial {
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: wgpu::TextureFormat::Depth32Float,
                     depth_write_enabled: Some(false),
-                    depth_compare: Some(wgpu::CompareFunction::Always),
+                    depth_compare: Some(depth_compare),
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
@@ -69,10 +70,15 @@ impl Celestial {
                 cache: None,
             })
         };
+        let after_solid = depth_compare == wgpu::CompareFunction::Equal;
         // RenderPipelines.CELESTIAL: additive (src alpha, one), with the colour premultiplied
         // in fs_sky_celestial. The frame's alpha is left alone: nothing reads it here.
         let added = pipeline(
-            "Celestial bodies",
+            if after_solid {
+                "Celestial bodies (after solid)"
+            } else {
+                "Celestial bodies"
+            },
             "fs_sky_celestial",
             added_blend,
             wgpu::ColorWrites::ALL,
@@ -84,7 +90,11 @@ impl Celestial {
             let min = component(F::One, F::One, Op::Min);
             [
                 pipeline(
-                    "The sun onto the sky",
+                    if after_solid {
+                        "The sun onto the sky (after solid)"
+                    } else {
+                        "The sun onto the sky"
+                    },
                     "fs_sky_sun",
                     wgpu::BlendState {
                         color: affine,
@@ -93,7 +103,11 @@ impl Celestial {
                     wgpu::ColorWrites::COLOR,
                 ),
                 pipeline(
-                    "The sun's clip",
+                    if after_solid {
+                        "The sun's clip (after solid)"
+                    } else {
+                        "The sun's clip"
+                    },
                     "fs_sky_sun_clip",
                     wgpu::BlendState {
                         color: min,

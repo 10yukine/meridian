@@ -45,7 +45,7 @@ impl LateSky {
             sky: sky("Late sky", "vs_sky", "fs_sky_base", &[], None)?,
             sunrise: sky(
                 "Late sunrise fan",
-                "vs_sunrise_late",
+                "vs_sunrise_depth",
                 "fs_sunrise",
                 sunrise.0,
                 Some(sunrise.1),

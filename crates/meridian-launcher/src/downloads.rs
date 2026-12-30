@@ -1,4 +1,5 @@
 //! Bounded, streaming HTTP/2 + segmented Range downloader adapted from `launcher/src/downloads.rs`.
+use crate::download_gate::{DownloadGate, Permit, Wait};
 use futures_util::{StreamExt, stream};
 use reqwest::{Client, Response, StatusCode, Url, header};
 use sha2::Digest;
@@ -22,6 +23,38 @@ pub(crate) const CANCELLED: &str = "Download cancelled. Retry to continue.";
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 
 pub(crate) type ProgressFn = Arc<dyn Fn(u64) + Send + Sync>;
+
+tokio::task_local! {
+    static SETUP_GATE: Arc<DownloadGate>;
+}
+
+/// A scoped gate applies only to one setup job's transfer futures. Background
+/// or profile catalogue downloads do not inherit it implicitly.
+pub(crate) async fn gated_setup<T>(
+    gate: Option<Arc<DownloadGate>>,
+    future: impl std::future::Future<Output = T>,
+) -> T {
+    if let Some(gate) = gate { SETUP_GATE.scope(gate, future).await } else { future.await }
+}
+
+async fn admit_setup<'a>(
+    gate: Option<&'a DownloadGate>,
+    cancel: &AtomicBool,
+) -> Result<Option<Permit<'a>>, Failure> {
+    let Some(gate) = gate else { return Ok(None); };
+    loop {
+        if cancel.load(Relaxed) {
+            return Err(Failure::permanent(CANCELLED));
+        }
+        match gate.admit() {
+            Ok(permit) => return Ok(Some(permit)),
+            Err(Wait::Paused) => tokio::time::sleep(Duration::from_millis(25)).await,
+            Err(Wait::Cancelled) => return Err(Failure::permanent(CANCELLED)),
+            Err(Wait::Complete) => return Err(Failure::permanent("Setup download is already complete.")),
+        }
+    }
+}
+
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Checksum {
@@ -121,6 +154,14 @@ pub(crate) struct Downloader {
     sweeps: Mutex<Sweeps>,
 }
 
+/// What a download says when nothing answers.
+pub(crate) const OFFLINE: &str = "No internet connection. Connect and try again.";
+
+/// Without internet, which file it was doesn't matter.
+pub(crate) fn plain(error: String) -> String {
+    if error.contains(OFFLINE) { OFFLINE.into() } else { error }
+}
+
 #[derive(Debug)]
 struct Failure {
     message: String,
@@ -168,7 +209,12 @@ impl From<reqwest::Error> for Failure {
                 || e.is_body()
                 || e.is_decode()
                 || e.is_request(),
-            ..Self::permanent(e.without_url())
+            ..if e.is_connect() {
+                eprintln!("Meridian: {:?}", e.without_url());
+                Self::permanent(OFFLINE)
+            } else {
+                Self::permanent(e.without_url())
+            }
         }
     }
 }
@@ -303,6 +349,7 @@ impl Downloader {
         cancel: &AtomicBool,
         on_bytes: Option<&ProgressFn>,
     ) -> Result<(), Failure> {
+        let gate = SETUP_GATE.try_with(Arc::clone).ok();
         let mut copied = 0u64;
         let mut validator = validator.map(str::to_owned);
         let (start, end, total) = bounds.unwrap_or((
@@ -322,6 +369,7 @@ impl Downloader {
             }
             let ranged = bounds.is_some() || (copied > 0 && validator.is_some() && total > 0);
             let result = async {
+                let admission = admit_setup(gate.as_deref(), cancel).await?;
                 let mut connection = self
                     .request(
                         &artifact.url,
@@ -330,6 +378,7 @@ impl Downloader {
                         validator.as_deref(),
                     )
                     .await?;
+                drop(admission);
                 let response = &mut connection.response;
                 if ranged {
                     let expected = format!("bytes {}-{end}/{total}", start + copied);
@@ -373,7 +422,11 @@ impl Downloader {
                 let mut writer = BufWriter::with_capacity(self.config.buffer, file);
                 let mut received = 0u64;
                 let body = async {
-                    while let Some(chunk) = response.chunk().await? {
+                    loop {
+                        // A pause is acknowledged only after this chunk's write and
+                        // byte accounting complete. Other Tokio tasks keep running.
+                        let _admission = admit_setup(gate.as_deref(), cancel).await?;
+                        let Some(chunk) = response.chunk().await? else { break; };
                         if cancel.load(Relaxed) {
                             return Err(Failure::permanent(CANCELLED));
                         }
@@ -416,6 +469,7 @@ impl Downloader {
         cancel: &AtomicBool,
         on_bytes: Option<&ProgressFn>,
     ) -> Result<(), Failure> {
+        let gate = SETUP_GATE.try_with(Arc::clone).ok();
         if let Some(size) = artifact.size.filter(|&size| {
             size >= self.config.threshold
                 && size > self.config.minimum_segment
@@ -426,10 +480,12 @@ impl Downloader {
                 if cancel.load(Relaxed) {
                     return Err(Failure::permanent(CANCELLED));
                 }
-                match self
+                let admission = admit_setup(gate.as_deref(), cancel).await?;
+                let response = self
                     .request(&artifact.url, artifact.allow_redirects, Some((0, 0)), None)
-                    .await
-                {
+                    .await;
+                drop(admission);
+                match response {
                     Err(e) if e.retry && attempt < self.config.retries => {
                         self.pause(attempt, e.after).await;
                         attempt += 1;
@@ -448,6 +504,7 @@ impl Downloader {
                         == Some(expected.as_str())
                 {
                     let validator = strong_etag(&probe.response);
+                    let admission = admit_setup(gate.as_deref(), cancel).await?;
                     let valid = probe
                         .response
                         .chunk()
@@ -455,6 +512,7 @@ impl Downloader {
                         .is_ok_and(|c| c.is_some_and(|c| c.len() == 1))
                         && probe.response.chunk().await.is_ok_and(|c| c.is_none());
                     drop(probe);
+                    drop(admission);
                     if valid {
                         fs::OpenOptions::new()
                             .write(true)
@@ -527,6 +585,7 @@ impl Downloader {
         on_bytes: Option<&ProgressFn>,
     ) -> Result<bool, String> {
         let start = Instant::now();
+        let gate = SETUP_GATE.try_with(Arc::clone).ok();
         let mut fetched = false;
         // Retries and the single-stream fallback fetch bytes again: never report more than `size`.
         let capped = on_bytes.zip(artifact.size).map(|(cb, size)| cap_progress(cb, size));
@@ -578,6 +637,10 @@ impl Downloader {
                         "Downloaded size or checksum did not match.",
                     ));
                 }
+                if cancel.load(Relaxed) {
+                    return Err(Failure::permanent(CANCELLED));
+                }
+                let _admission = admit_setup(gate.as_deref(), cancel).await?;
                 if cancel.load(Relaxed) {
                     return Err(Failure::permanent(CANCELLED));
                 }
@@ -698,7 +761,8 @@ impl Downloader {
             while let Some(result) = stream.next().await {
                 match result {
                     Ok(_) => {}
-                    Err(e) if e == CANCELLED => return Err(e),
+                    // Offline, thousands of files would each run through their retries first.
+                    Err(e) if e == CANCELLED || e.contains(OFFLINE) => return Err(e),
                     Err(e) => {
                         errors += 1;
                         first.get_or_insert(e);
@@ -972,6 +1036,17 @@ mod tests {
         dir
     }
 
+    #[tokio::test]
+    async fn a_failed_connection_reads_as_no_internet() {
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+        let error = Client::new().get(format!("http://{closed}/")).send().await.unwrap_err();
+        let failure = Failure::from(error);
+        assert!(failure.retry);
+        assert_eq!(failure.message, OFFLINE);
+        assert_eq!(plain(format!("Mojang's 26.3 version file {OFFLINE}")), OFFLINE);
+        assert_eq!(plain("The disk is full.".into()), "The disk is full.");
+    }
+
     async fn serve_payload(payload: Vec<u8>, support_range: bool) -> (String, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1063,6 +1138,53 @@ mod tests {
     }
 
     #[test]
+    fn scoped_pause_stops_progress_then_resumes_verified_loopback_transfer() {
+        use crate::download_gate::State;
+        let dir = temp_dir("scoped-pause");
+        let payload: Vec<_> = (0..(2 * 1024 * 1024 + 137)).map(|i| (i % 251) as u8).collect();
+        let dest = dir.join("out.bin");
+        let sha256 = format!("{:x}", sha2::Sha256::digest(&payload));
+        let dl = Downloader::new(Config { threshold: u64::MAX, ..Config::default() }).unwrap();
+        run(async {
+            let (url, server) = serve_payload(payload.clone(), false).await;
+            let artifact = Artifact {
+                url, path: dest.clone(), checksum: Checksum::Sha256(sha256),
+                size: Some(payload.len() as u64), allow_redirects: false,
+            };
+            let gate = Arc::new(DownloadGate::default());
+            let count = Arc::new(AtomicU64::new(0));
+            let report_gate = Arc::clone(&gate);
+            let report_count = Arc::clone(&count);
+            let report: ProgressFn = Arc::new(move |n| {
+                if report_count.fetch_add(n, Relaxed) == 0 {
+                    assert!(report_gate.pause());
+                }
+            });
+            let cancel = AtomicBool::new(false);
+            let transfer = gated_setup(Some(Arc::clone(&gate)), dl.download_one(&artifact, &cancel, Some(&report)));
+            let control = async {
+                while gate.state() != State::Paused {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                let before = count.load(Relaxed);
+                assert!(before > 0 && before < payload.len() as u64);
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                assert_eq!(count.load(Relaxed), before);
+                assert!(!dest.exists());
+                assert!(gate.resume());
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(transfer, control)
+            }).await.expect("gated transfer hung");
+            assert!(result.unwrap());
+            assert_eq!(count.load(Relaxed), payload.len() as u64);
+            server.abort();
+        });
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn falls_back_to_single_stream_when_range_ignored() {
         let dir = temp_dir("fallback");
         let payload: Vec<u8> = (0..300_000u32).map(|i| (i % 199) as u8).collect();
@@ -1131,6 +1253,25 @@ mod tests {
         capped(60); // a restart fetching the same bytes again
         capped(60);
         assert_eq!(total.load(Relaxed), 100);
+    }
+
+    #[tokio::test]
+    async fn without_internet_the_first_failed_file_ends_the_batch() {
+        let dir = temp_dir("offline");
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+        let files: Vec<_> = (0..40).map(|i| Artifact {
+            url: format!("http://{closed}/{i}"),
+            path: dir.join(i.to_string()),
+            checksum: Checksum::Sha256("0".repeat(64)),
+            size: Some(1),
+            allow_redirects: false,
+        }).collect();
+        let dl = Downloader::new(Config { retries: 0, ..Config::default() }).unwrap();
+        let no = AtomicBool::new(false);
+        let error = dl.batch_paced(&files, Arc::new(Pacer::new(1, 1)), &no, &no, None).await.unwrap_err();
+        assert!(!error.contains("files failed"), "{error}");
+        assert_eq!(plain(error), OFFLINE);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

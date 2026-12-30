@@ -4,23 +4,37 @@
 //! (`horizon_client::mobile_launcher`) in a process of their own, before any game starts. Play
 //! writes the hand-off (`launcher_backend::launch`); the platform then starts the app again, and
 //! that process plays. On Windows (R1) the same host runs in a window of its own: Play starts
-//! the game as a child process of this same executable and the launcher steps aside until it ends.
+//! the game as a child process of this same executable and the launcher shows a read-only session bar.
 use super::*;
 use horizon_client::launcher_backend::{
-    Account, AppearanceSync, ImportKind, Real, Setup, Stage, VANILLA, VERSION, controls_art,
+    Account, AppearanceSync, ImportKind, Setup, Stage, VANILLA, VERSION, controls_art,
     diagnostics, files,
+    engines,
     launch::{self, Launch},
     native_mods, profile_dir,
 };
-#[cfg(target_os = "android")]
-use horizon_client::mobile_launcher::SafeInsets;
 #[cfg(windows)]
 use horizon_client::mobile_launcher::CursorKind;
+#[cfg(target_os = "android")]
+use horizon_client::mobile_launcher::SafeInsets;
+#[cfg(not(all(target_os = "android", feature = "offline-qa")))]
+use horizon_client::launcher_backend::Real;
 use horizon_client::mobile_launcher::{Action, MobileLauncher, PendingOpenPrompt};
+
+const OFFLINE_QA: bool = cfg!(all(target_os = "android", feature = "offline-qa"));
 use horizon_client::ui_theme::Ui;
 use horizon_client_render::android_runtime;
 use horizon_client_render::gamepad::{Button, PadState};
 use winit::event::{MouseButton, Touch, TouchPhase};
+
+#[cfg(target_os = "android")]
+#[path = "mobile_launcher_host/add_ime_viewport.rs"]
+mod add_ime_viewport;
+#[cfg(all(target_os = "android", feature = "offline-qa"))]
+#[path = "mobile_launcher_host/qa_ime.rs"]
+mod qa_ime;
+#[cfg(all(target_os = "android", feature = "offline-qa"))]
+pub use qa_ime::{QaImeWindow, QaViewFrame};
 
 /// The game's arguments from Settings as the game reads them (`Options::validate`): one it
 /// doesn't take stops Play here, with the reason, instead of the game closing as it starts.
@@ -32,9 +46,46 @@ fn check_game_args(args: &[String]) -> std::result::Result<(), String> {
     command.args(args);
     let launch = horizon_mod_package::selection::LaunchArguments::for_command(&command)
         .map_err(|e| e.to_string())?;
-    crate::game::Options::validate(launch)
-        .map(drop)
-        .map_err(|e| e.to_string())
+    let options = crate::game::Options::validate(launch).map_err(|e| e.to_string())?;
+    #[cfg(any(windows, target_os = "android"))]
+    if options.is_some_and(|options| {
+        options.session_stdin || options.headless || options.dedicated.is_some()
+    }) {
+        return Err("The launcher cannot use --session-stdin, --headless or --dedicated.".into());
+    }
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod launcher_stop_tests {
+    #[test]
+    fn launcher_rejects_arguments_that_compete_for_stdin_or_skip_client() {
+        for arg in ["--session-stdin", "--headless", "--dedicated"] {
+            assert!(super::check_game_args(&[arg.to_owned()]).is_err(), "{arg}");
+        }
+        assert!(super::check_game_args(&["--render-distance".into(), "8".into()]).is_ok());
+    }
+}
+
+#[cfg(any(test, all(target_os = "android", not(feature = "offline-qa"))))]
+fn installed_ime_dismissed(seen: &mut Option<u64>, ticket: Option<u64>, height: u32) -> bool {
+    let visible = if height > 0 { ticket } else { None };
+    let before = std::mem::replace(seen, visible);
+    height == 0 && ticket.is_some() && before == ticket
+}
+
+#[cfg(test)]
+#[test]
+fn installed_ime_releases_only_after_the_same_focus_was_visible() {
+    let mut seen = None;
+    assert!(!installed_ime_dismissed(&mut seen, Some(7), 0));
+    assert!(!installed_ime_dismissed(&mut seen, Some(7), 310));
+    assert!(installed_ime_dismissed(&mut seen, Some(7), 0));
+    assert!(!installed_ime_dismissed(&mut seen, Some(7), 0));
+    assert!(!installed_ime_dismissed(&mut seen, Some(7), 310));
+    assert!(!installed_ime_dismissed(&mut seen, Some(8), 0));
+    assert!(!installed_ime_dismissed(&mut seen, Some(8), 310));
+    assert!(!installed_ime_dismissed(&mut seen, None, 0));
 }
 
 /// How fast a controller moves the pointer at full tilt, in window pixels a second.
@@ -46,6 +97,7 @@ const PAD_DEADZONE: f32 = 0.25;
 const MAX_FILE_WAIT: Duration = Duration::from_secs(10);
 /// How long Play waits for a sign-in it restarted before it says why it can't start.
 const PLAY_SIGN_IN_WAIT: Duration = Duration::from_secs(30);
+const SIGNING_IN: &str = "Signing in… Play starts when it's ready.";
 /// How far a finger or mouse drag moves, in UI pixels, before it scrolls instead of tapping
 /// (Android's touch slop is 8 dp).
 const DRAG: f64 = 8.0;
@@ -60,6 +112,12 @@ struct Finger {
     down: (f64, f64),
     last: (f64, f64),
     dragging: bool,
+    /// It stopped a list that still glided, so it doesn't tap either.
+    caught: bool,
+    #[cfg(target_os = "android")]
+    row_hold: Option<(String, (f32, f32), Instant)>,
+    #[cfg(target_os = "android")]
+    row_hold_consumed: bool,
 }
 
 enum GameFiles {
@@ -89,12 +147,41 @@ struct FileTransferJob {
     job: std::thread::JoinHandle<std::result::Result<FileTransferOutcome, String>>,
 }
 
+#[cfg(windows)]
+fn launcher_icon(accent: u32) -> Option<winit::window::Icon> {
+    let bytes = horizon_client::window::icon_png()?;
+    let mut reader = png::Decoder::new(std::io::Cursor::new(bytes)).read_info().ok()?;
+    let mut rgba = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut rgba).ok()?;
+    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+        return None;
+    }
+    // Preserve neutral pillars, edge blending and alpha. Only tint the violet orbit and star.
+    let [_, red, green, blue] = accent.to_be_bytes();
+    for pixel in rgba.chunks_exact_mut(4) {
+        let base = pixel[1];
+        let chroma = pixel[2].saturating_sub(base);
+        if chroma > 24 && pixel[2] > pixel[0] {
+            for (channel, tint) in pixel.iter_mut().zip([red, green, blue]) {
+                *channel = base.saturating_add((u16::from(chroma) * u16::from(tint) / 255) as u8);
+            }
+        }
+    }
+    winit::window::Icon::from_rgba(rgba, info.width, info.height).ok()
+}
+
 struct Host {
-    root: std::path::PathBuf,
+    root: Option<std::path::PathBuf>,
     window: Option<Arc<Window>>,
+    #[cfg(windows)]
+    icon_accent: Option<u32>,
     renderer: Option<Renderer>,
     gui: UiResources,
     screen: MobileLauncher,
+    #[cfg(target_os = "android")]
+    pending_share: Option<i64>,
+    #[cfg(target_os = "android")]
+    pending_cover: Option<(i64, std::sync::mpsc::Receiver<Option<String>>, Box<Action>)>,
     /// The pointer (or finger) in physical pixels.
     pointer: (f64, f64),
     finger: Option<Finger>,
@@ -102,11 +189,23 @@ struct Host {
     keyboard: bool,
     /// How far the keyboard covers the window, in pixels (polled: the window doesn't shrink).
     ime: u32,
+    #[cfg(all(target_os = "android", not(feature = "offline-qa")))]
+    installed_ime_visible_ticket: Option<u64>,
+    #[cfg(target_os = "android")]
+    add_ime: add_ime_viewport::AddImeViewport,
+    #[cfg(target_os = "android")]
+    unobscured_cutout: android_runtime::LauncherInsets,
+    #[cfg(all(target_os = "android", feature = "offline-qa"))]
+    qa_ime: qa_ime::Probe,
+    #[cfg(all(target_os = "android", feature = "offline-qa"))]
+    qa_ime_reader: fn() -> Option<QaImeWindow>,
+    #[cfg(all(target_os = "android", feature = "offline-qa"))]
+    qa_ime_resumed: bool,
     /// The display cutout's insets (left, top, right, bottom) in pixels, as last given to the
     /// launcher: the window reaches under a notch, the controls stay clear of it. `None` until
     /// the first frame gives them.
     #[cfg(target_os = "android")]
-    cutout: Option<[u32; 4]>,
+    cutout: Option<android_runtime::LauncherInsets>,
     /// The controller last time, and when the pointer last moved by it: its cursor shows while
     /// it's in use, a finger hides it.
     pad: PadState,
@@ -139,9 +238,13 @@ struct Host {
     /// Play was pressed while the account's sign-in had failed (no network at launch): it was
     /// restarted, and Play goes on when it's ready.
     play_pending: Option<Instant>,
-    /// The game, while it plays: the launcher's window is hidden until it ends (a PC).
+    /// The account this Play goes on as because its sign-in found no connection.
+    play_offline: Option<horizon_client::launcher_backend::OfflinePlayer>,
+    /// The game, while it plays: only the session Stop control stays active.
     #[cfg(windows)]
     child: Option<std::process::Child>,
+    #[cfg(windows)]
+    child_started: Option<Instant>,
     /// Ctrl is held, without Alt (a PC's shortcuts).
     #[cfg(windows)]
     ctrl: bool,
@@ -156,18 +259,22 @@ struct Host {
 
 /// Shows the launcher in `root` (the app's folder) until the player plays or leaves: true when
 /// the hand-off for the game is written.
+#[cfg(not(all(target_os = "android", feature = "offline-qa")))]
 pub fn run(root: &std::path::Path) -> Result<bool> {
     let started = Instant::now();
     horizon_client::spans::startup::init(started);
-    // Horizon's look, as the game's start gives it (`entry::start`): with it the design
-    // system's fonts, built in, so the launcher's text shows before any game files exist.
-    crate::entry::horizon_look::give();
+    // The menus' look (the design system's colours and built-in fonts, so the launcher's text
+    // shows before any game files exist) is given by whoever starts the launcher, before it
+    // runs: `horizon_game::give_menu_look()` from `meridian-android`'s `android_main` and from
+    // `horizon_game::meridian_main`. This crate can't name `horizon-game`.
     let settings = Settings::load(&Game::options_path());
     // The player's language, from the strings compiled in: there may be no prepared ones yet.
     horizon_client::lang::set(horizon_client::lang::Language::load(
         &[],
         &settings.language,
     ));
+    // Before anything is fetched. The game has its own process, and keeps none.
+    horizon_core::disk_cache::set_dir(root.join(launch::LAUNCHER_CACHE));
     let backend = Real::new(root.to_path_buf());
     eprintln!(
         "Meridian: launcher backend after {} ms",
@@ -177,8 +284,14 @@ pub fn run(root: &std::path::Path) -> Result<bool> {
     screen.set_pack_root(root.to_path_buf());
     // A PC's shell: the sidebar, the account at the top right, Play on Home.
     #[cfg(windows)]
-    screen.set_desktop(true);
-    if launch::closed_unexpectedly(root) {
+    {
+        screen.set_desktop(true);
+        screen.start_update_check();
+    }
+    let closed = launch::closed_unexpectedly(root);
+    if let Some(refusal) = launch::take_refusal(root) {
+        screen.note(refusal);
+    } else if closed {
         screen.note(horizon_client::launcher_backend::i18n::tr(
             "The game closed unexpectedly last time.",
         ));
@@ -198,16 +311,62 @@ pub fn run(root: &std::path::Path) -> Result<bool> {
         "Meridian: launcher atlas after {} ms",
         started.elapsed().as_millis()
     );
+    run_screen(Some(root.to_path_buf()), screen, gui, settings, started)
+}
+
+#[cfg(all(target_os = "android", feature = "offline-qa"))]
+pub fn run_offline_qa(qa_ime_reader: fn() -> Option<QaImeWindow>) -> Result<()> {
+    let screen = MobileLauncher::new_offline_qa();
+    let gui = UiResources {
+        atlas: HudAtlas::launcher(),
+        panorama: Arc::new(horizon_client::gfx::panorama::Faces::colour([0; 4])),
+        splashes: Arc::from(""),
+    };
+    // Never assign a pack root or read settings. The shared event loop only draws and routes UI.
+    let started = Instant::now();
+    run_screen(None, screen, gui, Settings::default(), started, qa_ime_reader)?;
+    Ok(())
+}
+
+fn run_screen(
+    root: Option<std::path::PathBuf>,
+    screen: MobileLauncher,
+    gui: UiResources,
+    settings: Settings,
+    started: Instant,
+    #[cfg(all(target_os = "android", feature = "offline-qa"))]
+    qa_ime_reader: fn() -> Option<QaImeWindow>,
+) -> Result<bool> {
+    #[cfg(target_os = "android")]
+    let _scope = horizon_client::ui_theme::AndroidLauncherFrameScope::enter();
     let mut host = Host {
-        root: root.to_path_buf(),
+        root,
         window: None,
+        #[cfg(windows)]
+        icon_accent: None,
         renderer: None,
         gui,
         screen,
         pointer: (0.0, 0.0),
+        #[cfg(target_os = "android")]
+        pending_share: None,
+        #[cfg(target_os = "android")]
+        pending_cover: None,
         finger: None,
         keyboard: false,
         ime: 0,
+        #[cfg(all(target_os = "android", not(feature = "offline-qa")))]
+        installed_ime_visible_ticket: None,
+        #[cfg(target_os = "android")]
+        add_ime: add_ime_viewport::AddImeViewport::default(),
+        #[cfg(target_os = "android")]
+        unobscured_cutout: android_runtime::LauncherInsets::default(),
+        #[cfg(all(target_os = "android", feature = "offline-qa"))]
+        qa_ime: qa_ime::Probe::default(),
+        #[cfg(all(target_os = "android", feature = "offline-qa"))]
+        qa_ime_reader,
+        #[cfg(all(target_os = "android", feature = "offline-qa"))]
+        qa_ime_resumed: false,
         #[cfg(target_os = "android")]
         cutout: None,
         pad: PadState::default(),
@@ -228,8 +387,11 @@ pub fn run(root: &std::path::Path) -> Result<bool> {
         file_transfer: None,
         play_requested_at: None,
         play_pending: None,
+        play_offline: None,
         #[cfg(windows)]
         child: None,
+        #[cfg(windows)]
+        child_started: None,
         #[cfg(windows)]
         ctrl: false,
         #[cfg(windows)]
@@ -239,6 +401,14 @@ pub fn run(root: &std::path::Path) -> Result<bool> {
         runtime_warmed: false,
         error: None,
     };
+    // A shared file a closed launcher was still asking about, and a picked one it was still
+    // importing (up to 8 GiB).
+    if let Some(root) = &host.root {
+        files::drop_opened_file(root);
+        for suffix in ["", ".part", ".name"] {
+            let _ = std::fs::remove_file(root.join(format!("picked-import.bin{suffix}")));
+        }
+    }
     let result = super::event_loop::new_event_loop()?.run_app(&mut host);
     // Do not let a normal launcher exit interrupt an import transaction.
     if let Some(transfer) = host.file_transfer.take() {
@@ -248,14 +418,14 @@ pub fn run(root: &std::path::Path) -> Result<bool> {
     host.error.map_or(Ok(host.play), Err)
 }
 
-/// A PC lays the launcher out at 1024x576 dp and scales it to the window (1024x576 is 1.0,
-/// 1280x720 is 1.25, 1920x1080 is 1.875): the same page at any 16:9 size.
+/// Respect the display's DPI while leaving enough room on smaller monitors.
 #[cfg(windows)]
-fn desktop_density(size: winit::dpi::PhysicalSize<u32>) {
+fn desktop_density(size: winit::dpi::PhysicalSize<u32>, scale: f64) {
     if size.width == 0 || size.height == 0 {
         return;
     }
-    let density = horizon_client::mobile_launcher::desktop_density(size.width, size.height);
+    let density =
+        horizon_client::mobile_launcher::desktop_density(size.width, size.height, scale as f32);
     horizon_client::ui_theme::set_min_density(density);
     horizon_client::ui_theme::set_max_density(density);
 }
@@ -274,9 +444,18 @@ impl Host {
             .map_or([1280, 720], |r| [r.config.width, r.config.height])
     }
 
-    /// A batch of the window's size; while the keyboard is up, the screens lay out above it.
+    /// Only ordinary text routes reflow. Add and Name keep the original Detail shell.
     fn batch(&self) -> HudBatch {
         let size = self.size();
+        #[cfg(target_os = "android")]
+        if let Some(ticket) = self.screen.android_overlay_sheet_ticket() {
+            let shell = if self.add_ime.ticket == Some(ticket) && self.add_ime.shell[0] == size[0] {
+                self.add_ime.shell
+            } else {
+                size
+            };
+            return HudBatch::new(shell, self.settings.gui_scale_inputs());
+        }
         let mut batch = HudBatch::new(size, self.settings.gui_scale_inputs());
         if self.ime > 0 {
             batch.height = (size[1].saturating_sub(self.ime) as f32 / batch.scale)
@@ -294,7 +473,10 @@ impl Host {
             self.pointer.1 as f32 / batch.scale,
         );
         let mut ui = Ui::new(&self.gui.atlas, &mut batch, cursor);
+        // Hit tests use a disposable batch. finish() would drain the atlas patches
+        // needed by the next rendered frame into this batch, which is never submitted.
         let result = f(&mut self.screen, &mut ui);
+        #[cfg(not(target_os = "android"))]
         ui.finish();
         result
     }
@@ -303,15 +485,37 @@ impl Host {
         if self.renderer.is_none() {
             return;
         }
-        let mut batch = self.batch();
+        #[cfg(windows)]
+        if let Some(window) = &self.window
+            && self.icon_accent != Some(self.screen.theme_rgb())
         {
+            use winit::platform::windows::WindowExtWindows;
+            let accent = self.screen.theme_rgb();
+            if let Some(icon) = launcher_icon(accent) {
+                window.set_window_icon(Some(icon.clone()));
+                window.set_taskbar_icon(Some(icon));
+            } else {
+                eprintln!("Meridian: cannot decode themed icon, keeping the executable icon");
+            }
+            self.icon_accent = Some(accent);
+        }
+        let mut batch = self.batch();
+        for attempt in 0..2 {
             let cursor = (
                 self.pointer.0 as f32 / batch.scale,
                 self.pointer.1 as f32 / batch.scale,
             );
             let mut ui = Ui::new(&self.gui.atlas, &mut batch, cursor);
             self.screen.draw(&mut ui);
+            if cfg!(target_os = "android") && attempt == 0 && horizon_client::ui_theme::recycle_full_page(&self.gui.atlas) {
+                // Earlier vertices still refer to the old page: throw them away before
+                // reusing it. One replay max even if a single scene exceeds the page.
+                drop(ui);
+                batch = self.batch();
+                continue;
+            }
             ui.finish();
+            break;
         }
         if self.pad_used.is_some() {
             // The controller's pointer: a white square in a dark frame.
@@ -336,6 +540,9 @@ impl Host {
             return;
         };
         let mut frame = loading_frame(&batch);
+        // The launcher paints its whole window: no title panorama or world passes under it.
+        frame.title = false;
+        frame.gui_only = true;
         // A launcher pop-up blurs the page behind it (`MobileLauncher` marks where: `blur_at`), at
         // vanilla's default menu blur.
         if batch.blur_at > 0 {
@@ -343,17 +550,29 @@ impl Host {
         }
         match renderer.render(&frame) {
             Ok(true) => {
+                #[cfg(target_os = "android")]
+                self.screen.android_launcher_frame_presented();
                 if !std::mem::replace(&mut self.shown, true) {
+                    // Confirm a Windows update only once a frame has actually been presented.
+                    #[cfg(windows)]
+                    horizon_client::launcher_backend::update::desktop::acknowledge_launch();
                     eprintln!(
                         "Meridian: launcher shown after {} ms",
                         self.started.elapsed().as_millis()
                     );
                 }
             }
-            // Not shown (the first frame often isn't, nor one in the background): the glyphs
-            // it rasterized never reached the atlas, so draw them again next frame.
+            #[cfg(not(target_os = "android"))]
             Ok(false) => horizon_client::ui_theme::reset_atlas(),
+            #[cfg(not(target_os = "android"))]
             Err(e) => eprintln!("Meridian: launcher frame failed: {e}"),
+            #[cfg(target_os = "android")]
+            skipped => {
+                // The atlas might never have seen these uploads. Preserve their order and
+                // re-submit them, including resource-pack glyphs, on the next real frame.
+                if let Err(e) = skipped { eprintln!("Meridian: launcher frame failed: {e}"); }
+                horizon_client::ui_theme::retry_uploads(&self.gui.atlas, batch.patches);
+            }
         }
     }
 
@@ -362,8 +581,32 @@ impl Host {
             return;
         }
         // Any click means the player moved on from the wait for sign-in.
-        self.play_pending = None;
-        match self.with_ui(|screen, ui| screen.click(ui)) {
+        let waited = self.play_pending.take().is_some();
+        // A new Play tries to sign in again.
+        self.play_offline = None;
+        let action = self.with_ui(|screen, ui| screen.click(ui));
+        if waited {
+            // The message no longer promises that Play starts.
+            self.screen.drop_note(horizon_client::launcher_backend::i18n::tr(SIGNING_IN));
+        }
+        #[cfg(target_os = "android")]
+        self.sync_add_ime(self.ime);
+        if OFFLINE_QA {
+            // Never launch a platform activity here. PickSkin receives only embedded bytes.
+            match action {
+                #[cfg(all(target_os = "android", feature = "offline-qa"))]
+                Some(Action::PickSkin) => self.screen.receive_offline_qa_skin(),
+                Some(_) => self.screen.note("Offline QA: external actions are disabled."),
+                None => {}
+            }
+            self.sync_keyboard(true);
+            return;
+        }
+        self.handle_launcher_action(action, event_loop);
+    }
+
+    fn handle_launcher_action(&mut self, action: Option<Action>, event_loop: &ActiveEventLoop) {
+        match action {
             Some(Action::Play) => {
                 if self.file_transfer.is_some()
                     || self.pending_import.is_some()
@@ -378,24 +621,54 @@ impl Host {
                         .note("Wait for the pack download to finish before playing.");
                     return;
                 }
-                if let Err(error) = check_game_args(&launch::game_args(&self.root)) {
+                let root = self.root.as_ref().expect("production launcher root");
+                let args = launch::game_args(root);
+                if let Err(error) = check_game_args(&args) {
                     self.screen.game_args_refused(error);
+                    return;
+                }
+                let profile = self.screen.backend().selected_profile();
+                let game = self.screen.backend().profile_game(&profile);
+                if !self.screen.backend().offered_games().contains(&game.as_str()) {
+                    self.screen.note(engines::unavailable(&game));
+                    return;
+                }
+                // Another engine prepares its own mods, when its game starts.
+                let own_engine = game == horizon_core::VANILLA_VERSION;
+                let named = self.screen.backend().profile_is_named_vanilla(&profile);
+                if named {
+                    // An app update may have renewed this engine's mods since the profile's copies.
+                    launch::renew_named_vanilla_mods(root, &profile, &game);
+                    if let Err(error) = launch::check_named_vanilla_launch(root, &profile, &args) {
+                        self.screen.note(error);
+                        return;
+                    }
+                }
+                let profile_dir = profile_dir(root, &profile);
+                if own_engine {
+                    if named {
+                        launch::seed_named_vanilla_mods(root, &profile_dir);
+                    } else {
+                        launch::seed_builtin_mods(root, &profile_dir);
+                    }
+                }
+                // Before the queued skin or cape, which is uploaded with this session.
+                if self.session_or_wait().is_none() {
                     return;
                 }
                 self.screen.start_play_appearance_sync();
                 self.play_compile_retried = false;
-                let profile_dir = horizon_client::launcher_backend::profile_dir(
-                    &self.root,
-                    &self.screen.backend().selected_profile(),
-                );
-                launch::seed_builtin_mods(&self.root, &profile_dir);
+                // The other engine may have been prepared since the game files were seen to.
+                if !own_engine && matches!(self.game_files, GameFiles::Done) {
+                    self.game_files = GameFiles::Pending;
+                }
                 self.prepare_game_files();
                 if self.mod_compile.is_some() {
                     self.screen.set_compiling_mods(true);
                     self.screen.note(horizon_client::launcher_backend::i18n::tr(
                         "Compiling mods…",
                     ));
-                } else if android_runtime::mods_need_compile(&profile_dir) {
+                } else if own_engine && android_runtime::mods_need_compile(&profile_dir) {
                     let compile_dir = profile_dir.clone();
                     match std::thread::Builder::new()
                         .name("Meridian mod compile".into())
@@ -444,13 +717,69 @@ impl Host {
                     eprintln!("Meridian: no clipboard to copy the game log to");
                 }
             }
+            #[cfg(target_os = "android")]
+            Some(Action::ShareProfileCover { prior, width, height, rgba }) => {
+                let (ticket, url) = match prior.as_ref() {
+                    Action::ShareProfileLink { ticket, url, .. } |
+                    Action::ShareProfileCard { ticket, link: Some((url, _)), .. } => (*ticket, url.clone()),
+                    _ => return,
+                };
+                if self.pending_cover.is_some() {
+                    self.handle_launcher_action(Some(*prior), event_loop);
+                    return;
+                }
+                let (send, receive) = std::sync::mpsc::sync_channel(1);
+                let job = std::thread::Builder::new().name("Meridian cover thumbnail".into())
+                    .spawn(move || {
+                        let rich = horizon_client::mobile_launcher::share_cover::upload(&url, width, height, &rgba);
+                        let _ = send.send(rich);
+                    });
+                if job.is_ok() {
+                    self.pending_cover = Some((ticket, receive, prior));
+                } else {
+                    self.handle_launcher_action(Some(*prior), event_loop);
+                }
+            }
+            #[cfg(target_os = "android")]
+            Some(Action::ShareProfileCard { png, link, destination, ticket }) => {
+                use horizon_client::mobile_launcher::ProfileCardShareDestination as D;
+                let dest = match destination {
+                    D::More => 0, D::Discord => 1, D::CopyImage => 2,
+                    D::Facebook => 3, D::SaveImage => 4, D::Messenger => 5,
+                };
+                let (url, caption) = link.as_ref().map_or(("", ""), |(url, caption)| (url.as_str(), caption.as_str()));
+                if android_runtime::share_profile_card(&png, url, caption, dest, ticket) {
+                    self.pending_share = Some(ticket);
+                } else {
+                    self.screen.finish_card_share(ticket, -1);
+                }
+            }
+            #[cfg(not(target_os = "android"))]
+            Some(Action::ShareProfileCard { .. }) => {}
+            #[cfg(target_os = "android")]
+            Some(Action::ShareProfileLink { ticket, url, caption, destination }) => {
+                if android_runtime::share_profile_link(&url, &caption, destination, ticket) {
+                    self.pending_share = Some(ticket);
+                } else {
+                    self.screen.finish_card_share(ticket, -1);
+                }
+            }
+            #[cfg(not(target_os = "android"))]
+            Some(Action::ShareProfileLink { .. }) => {}
             Some(Action::ExportDiagnostics) => self.start_diagnostics_export(),
+            Some(Action::PickProfileIcon) => {
+                use horizon_client::launcher_backend::profile_art::{MAX_BYTES, PICKED_FILE};
+                if !android_runtime::pick_import("image/*", PICKED_FILE, MAX_BYTES) {
+                    self.screen.icon_picker_unavailable();
+                }
+            }
             Some(Action::PickSkin) => {
                 if !android_runtime::pick_file() {
                     self.screen.no_file_picker();
                 }
             }
             Some(Action::ImportFile(kind)) => self.start_import(kind),
+            Some(Action::CopyProfileRecipe(recipe)) => self.copy_profile_recipe(recipe),
             Some(Action::ConfirmPendingOpen) => self.confirm_pending_open(),
             Some(Action::CancelPendingOpen) => self.cancel_pending_open(),
             Some(Action::ExportWorld(world)) => self.start_world_export(world),
@@ -459,7 +788,7 @@ impl Host {
         }
         if self.screen.needs_full_atlas()
             && !horizon_client::ui_theme::pack_font_ready(&self.gui.atlas)
-            && matches!(self.screen.backend().setup(), Setup::Ready)
+            && self.screen.backend().main_files_ready()
         {
             self.use_full_atlas();
         }
@@ -471,7 +800,7 @@ impl Host {
     /// built and a renderer made for it (about a second, once), as the loading screen swaps its
     /// atlas. Without one, the launcher's atlas stays, with its modern font.
     fn use_full_atlas(&mut self) {
-        let (Ok(atlas), Some(window)) = (full_atlas(&self.root), self.window.clone()) else {
+        let (Ok(atlas), Some(window)) = (full_atlas(self.root.as_ref().expect("production launcher root")), self.window.clone()) else {
             return;
         };
         // A window takes one surface at a time (Android: ERROR_NATIVE_WINDOW_IN_USE_KHR).
@@ -486,6 +815,7 @@ impl Host {
             self.renderer.as_ref(),
             self.settings.horizon.api,
             false,
+            horizon_client::graphics::RayTracingMode::Off,
         ) {
             Ok(renderer) => {
                 self.renderer = Some(renderer);
@@ -507,11 +837,11 @@ impl Host {
     /// Check the Bedrock art first, since replacing it can invalidate the prepared data file.
     fn prepare_game_files(&mut self) {
         if !matches!(self.game_files, GameFiles::Pending)
-            || !matches!(self.screen.backend().setup(), Setup::Ready)
+            || !self.screen.backend().main_files_ready()
         {
             return;
         }
-        let root = self.root.clone();
+        let root = self.root.as_ref().expect("production launcher root").clone();
         let resources = launch::resources_dir(&root);
         let job = std::thread::Builder::new()
             .name("Meridian game files".into())
@@ -526,6 +856,15 @@ impl Host {
                         false
                     }
                 };
+                // Another engine's touch controls draw with the same art, in its own folder.
+                for game in engines::offered() {
+                    if game != engines::MAIN
+                        && engines::ready(&root, game)
+                        && let Err(error) = controls_art::fetch(&engines::resources_dir(&root, game))
+                    {
+                        eprintln!("Meridian: control artwork for {game}: {error}");
+                    }
+                }
                 horizon_threads::idle_current();
                 // The data file only once the art is settled: replacing art invalidates it.
                 if art {
@@ -565,12 +904,17 @@ impl Host {
             return;
         }
         let selected = self.screen.backend().selected_profile();
-        if self.mod_warmed_profile.as_deref() == Some(selected.as_str()) {
+        if self.screen.backend().profile_is_named_vanilla(&selected)
+            || self.mod_warmed_profile.as_deref() == Some(selected.as_str())
+        {
             return;
         }
         self.mod_warmed_profile = Some(selected.clone());
-        let dir = profile_dir(&self.root, &selected);
-        launch::seed_builtin_mods(&self.root, &dir);
+        if self.screen.backend().profile_game(&selected) != horizon_core::VANILLA_VERSION {
+            return;
+        }
+        let dir = profile_dir(self.root.as_ref().expect("production launcher root"), &selected);
+        launch::seed_builtin_mods(self.root.as_ref().expect("production launcher root"), &dir);
         if !android_runtime::mods_need_compile(&dir) {
             return;
         }
@@ -600,7 +944,7 @@ impl Host {
         if self.diagnostics_export.is_some() {
             return;
         }
-        let root = self.root.clone();
+        let root = self.root.as_ref().expect("production launcher root").clone();
         let exits = android_runtime::exit_reasons();
         let backend = self.screen.backend();
         let players: Vec<String> = backend
@@ -665,12 +1009,14 @@ impl Host {
                 if path.to_str().is_some_and(android_runtime::share_file) {
                     Ok(name)
                 } else {
-                    Err(horizon_client::launcher_backend::i18n::tr(if cfg!(windows) {
-                        "Couldn't open the folder"
-                    } else {
-                        "Couldn't open the share sheet"
-                    })
-                    .into())
+                    Err(
+                        horizon_client::launcher_backend::i18n::tr(if cfg!(windows) {
+                            "Couldn't open the folder"
+                        } else {
+                            "Couldn't open the share sheet"
+                        })
+                        .into(),
+                    )
                 }
             }
             Err(error) => Err(error),
@@ -684,21 +1030,26 @@ impl Host {
         if self.pending_import.is_some() || self.file_transfer.is_some() {
             return;
         }
+        let profile_id = self.screen.import_profile(kind);
+        if self.screen.blocked_named_vanilla_import(kind, &profile_id) {
+            self.screen.file_transfer_finished(Some(Err(
+                horizon_client::launcher_backend::NAMED_VANILLA_MODS.into(),
+            )));
+            return;
+        }
         for suffix in ["", ".part", ".name", ".cancelled", ".error", ".error.part"] {
-            let _ = std::fs::remove_file(self.root.join(format!("{DEST}{suffix}")));
+            let _ = std::fs::remove_file(self.root.as_ref().expect("production launcher root").join(format!("{DEST}{suffix}")));
         }
         let (mime, max_bytes) = match kind {
-            ImportKind::World | ImportKind::ResourcePack => {
-                ("application/zip", files::MAX_PACK_BYTES)
-            }
+            ImportKind::World => ("application/zip", files::MAX_WORLD_BYTES),
+            ImportKind::ResourcePack => ("application/zip", files::MAX_PACK_BYTES),
             ImportKind::ShaderPack | ImportKind::Mod | ImportKind::NativeBundle => {
                 ("*/*", files::MAX_PACK_BYTES)
             }
             ImportKind::TouchLayout => ("*/*", files::MAX_TOUCH_LAYOUT_BYTES),
         };
         if android_runtime::pick_import(mime, DEST, max_bytes) {
-            let profile_id = self.screen.import_profile(kind);
-            let profile_dir = profile_dir(&self.root, &profile_id);
+            let profile_dir = profile_dir(self.root.as_ref().expect("production launcher root"), &profile_id);
             self.pending_import = Some(PendingImport {
                 kind,
                 dest: DEST,
@@ -716,8 +1067,8 @@ impl Host {
         if self.pending_import.is_some() || self.file_transfer.is_some() {
             return;
         }
-        let root = self.root.clone();
-        let profile_home = profile_dir(&self.root, &self.screen.backend().selected_profile());
+        let root = self.root.as_ref().expect("production launcher root").clone();
+        let profile_home = profile_dir(self.root.as_ref().expect("production launcher root"), &self.screen.backend().selected_profile());
         let job = std::thread::Builder::new()
             .name("Meridian world export".into())
             .spawn(move || {
@@ -727,6 +1078,7 @@ impl Host {
         match job {
             Ok(job) => {
                 self.file_transfer = Some(FileTransferJob { job });
+                self.screen.file_transfer_started(None);
             }
             Err(error) => {
                 self.screen
@@ -736,8 +1088,7 @@ impl Host {
     }
 
     fn remove_pending_open_files(&self) {
-        let _ = std::fs::remove_file(self.root.join("pending-open.bin"));
-        let _ = std::fs::remove_file(self.root.join("pending-open.name"));
+        files::drop_opened_file(self.root.as_ref().expect("production launcher root"));
     }
 
     fn spawn_import_job(
@@ -748,7 +1099,17 @@ impl Host {
         profile_id: String,
         profile_dir: std::path::PathBuf,
         display_name: String,
+        // Higher for a world the player picked than for one another app sent.
+        world_limit: u64,
     ) {
+        if self.screen.blocked_named_vanilla_import(kind, &profile_id) {
+            let _ = std::fs::remove_file(&src);
+            let _ = std::fs::remove_file(&name_path);
+            self.screen.file_transfer_finished(Some(Err(
+                horizon_client::launcher_backend::NAMED_VANILLA_MODS.into(),
+            )));
+            return;
+        }
         let mod_job = if kind == ImportKind::Mod {
             match self.screen.backend().import_mod_job(
                 profile_id.clone(),
@@ -766,12 +1127,12 @@ impl Host {
         } else {
             None
         };
-        let app_root = self.root.clone();
+        let app_root = self.root.as_ref().expect("production launcher root").clone();
         let job = std::thread::Builder::new()
             .name("Meridian file import".into())
             .spawn(move || {
                 let res = match kind {
-                    ImportKind::World => files::import_world(&src, &profile_dir, &display_name)
+                    ImportKind::World => files::import_world(&src, &profile_dir, &display_name, world_limit)
                         .map(|folder| {
                             FileTransferOutcome::Message(format!("Imported world: {folder}"))
                         }),
@@ -821,11 +1182,57 @@ impl Host {
         match job {
             Ok(job) => {
                 self.file_transfer = Some(FileTransferJob { job });
+                self.screen.file_transfer_started(Some(kind));
             }
             Err(error) => {
                 self.screen
                     .file_transfer_finished(Some(Err(format!("Could not start import: {error}"))));
             }
+        }
+        self.dirty = true;
+    }
+
+    fn copy_profile_recipe(&mut self, recipe: horizon_client::launcher_backend::profile_recipe::ProfileRecipe) {
+        if OFFLINE_QA || !horizon_client::launcher_backend::profile_recipe::android_links_enabled()
+            || self.file_transfer.is_some()
+        {
+            self.screen.file_transfer_finished(None);
+            return;
+        }
+        let Some(copy) = self.screen.backend().profile_recipe_copy_job(recipe) else {
+            self.screen.file_transfer_finished(Some(Err("Profile copying is unavailable.".into())));
+            return;
+        };
+        match std::thread::Builder::new().name("profile-recipe-copy".into()).spawn(move || {
+            copy().map(|_| FileTransferOutcome::Message("Profile copied. Find it in Profiles.".into()))
+        }) {
+            Ok(job) => {
+                self.file_transfer = Some(FileTransferJob { job });
+                self.screen.file_transfer_started(None);
+            }
+            Err(_) => self.screen.file_transfer_finished(Some(Err("Could not start profile copying.".into()))),
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn poll_profile_link(&mut self) {
+        use horizon_client::launcher_backend::profile_recipe::{self, ProfileRecipe};
+        if !profile_recipe::android_links_enabled() || !self.shown || self.screen.has_pending_open()
+            || self.pending_import.is_some() || self.file_transfer.is_some() || self.pending_open_probe.is_some()
+            || self.staged_open.is_some() || self.play_pending.is_some() || self.play_requested_at.is_some()
+        { return; }
+        let Some(link) = android_runtime::take_profile_link() else { return; };
+        match ProfileRecipe::from_share_url(&link) {
+            Ok(recipe) => {
+                self.screen.set_pending_open(PendingOpenPrompt {
+                    kind: ImportKind::ResourcePack, // Unused for profile recipes.
+                    display_name: recipe.name().to_owned(),
+                    detail: String::new(),
+                    recipe: Some(recipe),
+                    replaces: false,
+                });
+            }
+            Err(message) => self.screen.file_transfer_finished(Some(Err(message))),
         }
         self.dirty = true;
     }
@@ -836,8 +1243,8 @@ impl Host {
             return;
         };
         let profile_id = self.screen.import_profile(staged.kind);
-        let profile_dir = profile_dir(&self.root, &profile_id);
-        let name_path = self.root.join("pending-open.name");
+        let profile_dir = profile_dir(self.root.as_ref().expect("production launcher root"), &profile_id);
+        let name_path = self.root.as_ref().expect("production launcher root").join("opening.name");
         self.spawn_import_job(
             staged.kind,
             bin_path,
@@ -845,6 +1252,7 @@ impl Host {
             profile_id,
             profile_dir,
             staged.display_name,
+            files::MAX_PACK_BYTES,
         );
     }
 
@@ -856,7 +1264,7 @@ impl Host {
 
     fn poll_file_transfer(&mut self) {
         if let Some(pending) = &self.pending_import {
-            let cancelled = self.root.join(format!("{}.cancelled", pending.dest));
+            let cancelled = self.root.as_ref().expect("production launcher root").join(format!("{}.cancelled", pending.dest));
             if cancelled.is_file() {
                 let _ = std::fs::remove_file(&cancelled);
                 self.pending_import = None;
@@ -864,7 +1272,7 @@ impl Host {
                 self.dirty = true;
                 return;
             }
-            let err_file = self.root.join(format!("{}.error", pending.dest));
+            let err_file = self.root.as_ref().expect("production launcher root").join(format!("{}.error", pending.dest));
             if err_file.is_file() {
                 let msg = std::fs::read_to_string(&err_file)
                     .ok()
@@ -877,10 +1285,10 @@ impl Host {
                 self.dirty = true;
                 return;
             }
-            let picked = self.root.join(pending.dest);
+            let picked = self.root.as_ref().expect("production launcher root").join(pending.dest);
             if picked.is_file() {
                 let pending = self.pending_import.take().unwrap();
-                let name_path = self.root.join(format!("{}.name", pending.dest));
+                let name_path = self.root.as_ref().expect("production launcher root").join(format!("{}.name", pending.dest));
                 let display_name = files::read_staged_name(&name_path, "import");
                 self.spawn_import_job(
                     pending.kind,
@@ -889,6 +1297,7 @@ impl Host {
                     pending.profile_id,
                     pending.profile_dir,
                     display_name,
+                    files::MAX_WORLD_BYTES,
                 );
             }
         }
@@ -904,6 +1313,7 @@ impl Host {
             {
                 Ok((staged, bin_path)) => {
                     self.screen.set_pending_open(PendingOpenPrompt {
+                        recipe: None,
                         kind: staged.kind,
                         display_name: staged.display_name.clone(),
                         detail: staged.detail.clone(),
@@ -923,11 +1333,31 @@ impl Host {
             && self.staged_open.is_none()
             && !self.screen.has_pending_open()
         {
-            let bin = self.root.join("pending-open.bin");
-            if bin.is_file() {
-                let name_path = self.root.join("pending-open.name");
+            let root = self.root.as_ref().expect("production launcher root").clone();
+            // The activity's note that a shared file couldn't be copied.
+            let failed = root.join("pending-open.bin.error");
+            let gave_up = root.join("pending-open.bin.cancelled");
+            if failed.is_file() || gave_up.is_file() {
+                let message = std::fs::read_to_string(&failed)
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "Could not read the selected file.".to_owned());
+                let _ = std::fs::remove_file(&failed);
+                let _ = std::fs::remove_file(&gave_up);
+                self.screen.file_transfer_finished(Some(Err(message)));
+                self.dirty = true;
+            } else if let Some(taken) = files::take_shared_file(&root) {
+                let (bin, name_path) = match taken {
+                    Ok(paths) => paths,
+                    Err(error) => {
+                        self.screen.file_transfer_finished(Some(Err(error)));
+                        self.dirty = true;
+                        return;
+                    }
+                };
                 let profile_home =
-                    profile_dir(&self.root, &self.screen.import_profile(ImportKind::Mod));
+                    profile_dir(self.root.as_ref().expect("production launcher root"), &self.screen.import_profile(ImportKind::Mod));
                 match std::thread::Builder::new()
                     .name("Meridian stage probe".into())
                     .spawn(move || {
@@ -976,15 +1406,24 @@ impl Host {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "world.zip".into());
-                if android_runtime::share_file(&path_str) {
+                let opened = android_runtime::share_file(&path_str);
+                // The phone's save screen is open now: Android says what came of it.
+                if opened && cfg!(target_os = "android") {
+                    self.screen.file_transfer_finished(None);
+                    self.dirty = true;
+                    return;
+                }
+                if opened {
                     Ok(format!("Exported: {name}"))
                 } else {
-                    Err(horizon_client::launcher_backend::i18n::tr(if cfg!(windows) {
-                        "Couldn't open the folder"
-                    } else {
-                        "Couldn't open the share sheet"
-                    })
-                    .into())
+                    Err(
+                        horizon_client::launcher_backend::i18n::tr(if cfg!(windows) {
+                            "Couldn't open the folder"
+                        } else {
+                            "Couldn't open the share sheet"
+                        })
+                        .into(),
+                    )
                 }
             }
             Err(e) => Err(e),
@@ -996,36 +1435,54 @@ impl Host {
 
     /// The selected profile with the account's session or offline name, for the next process.
     fn hand_off(&mut self, event_loop: &ActiveEventLoop) {
-        if let Err(error) = check_game_args(&launch::game_args(&self.root)) {
+        #[cfg(windows)]
+        if self.screen.pack_download_busy()
+            || matches!(self.screen.backend().setup(), Setup::Running(_))
+            || self.screen.backend().profiles().iter().any(|profile| {
+                matches!(
+                    &profile.state,
+                    horizon_client::launcher_backend::ProfileState::Installing(_)
+                )
+            })
+        {
+            self.screen
+                .note("Wait for installs to finish before playing.");
+            return;
+        }
+        if let Err(error) = check_game_args(&launch::game_args(self.root.as_ref().expect("production launcher root"))) {
             self.screen.game_args_refused(error);
             return;
         }
+        let Some((session, offline)) = self.session_or_wait() else {
+            return;
+        };
+        // Spent: a PC's launcher stays open, and its next Play tries to sign in again.
+        self.play_offline = None;
         let backend = self.screen.backend();
-        let session = match backend.game_session() {
-            Ok(session) => session,
-            // The online account isn't ready: a failed start-up sign-in is restarted and Play
-            // goes on when it's done (`poll_play_pending`); otherwise the note says why.
-            Err(error) => {
-                eprintln!("Meridian: not playing yet: {error}");
-                let i18n = horizon_client::launcher_backend::i18n::tr;
-                if self.screen.retry_sign_in() {
-                    self.play_pending = Some(Instant::now());
-                    self.screen.note(i18n("Signing in… Play starts when it's ready."));
-                } else {
-                    self.screen.note(i18n(&error));
-                }
+        let (name, uuid) = match (offline, backend.account()) {
+            (Some(player), _) => (Some(player.name), Some(player.uuid)),
+            (None, Some(Account::Offline { name })) if session.is_none() => (Some(name), None),
+            _ => (None, None),
+        };
+        let profile = backend.selected_profile();
+        let vanilla_only = backend.profile_is_named_vanilla(&profile);
+        if vanilla_only {
+            let root = self.root.as_ref().expect("production launcher root");
+            // Play may have prepared the other engine again since it renewed the profile's mods.
+            launch::renew_named_vanilla_mods(root, &profile, &backend.profile_game(&profile));
+            if let Err(error) = launch::check_named_vanilla_launch(root, &profile, &launch::game_args(root)) {
+                self.screen.note(error);
                 self.dirty = true;
                 return;
             }
-        };
-        let name = match backend.account() {
-            Some(Account::Offline { name }) if session.is_none() => Some(name),
-            _ => None,
-        };
+        }
         let launch = Launch {
-            profile: backend.selected_profile(),
+            game: backend.profile_game(&profile),
+            profile,
+            vanilla_only,
             name,
             session: session.is_some(),
+            uuid,
         };
         // A PC plays in a child process and the launcher stays: only the session is written.
         #[cfg(windows)]
@@ -1033,17 +1490,60 @@ impl Host {
             let _ = event_loop;
             if let Err(error) = self.spawn_game(&launch, session.as_ref()) {
                 eprintln!("Meridian: could not start the game: {error}");
-                self.screen.note(format!("Could not start the game: {error}"));
+                self.screen
+                    .note(format!("Could not start the game: {error}"));
             }
         }
         #[cfg(not(windows))]
-        match launch::write(&self.root, &launch, session.as_ref()) {
+        match launch::write(self.root.as_ref().expect("production launcher root"), &launch, session.as_ref()) {
             Ok(()) => {
                 self.play = true;
                 event_loop.exit();
             }
-            Err(error) => eprintln!("Meridian: could not hand the game its profile: {error}"),
+            Err(error) => {
+                eprintln!("Meridian: could not hand the game its profile: {error}");
+                self.screen
+                    .note(format!("Could not start the game: {error}"));
+                self.dirty = true;
+            }
         }
+    }
+
+    /// The session Play goes on with, and the online account it goes on as without one (neither
+    /// for an offline name). When the online account isn't ready, a failed or expired sign-in is
+    /// restarted and Play goes on when it's done (`poll_play_pending`); otherwise the note says
+    /// why.
+    #[allow(clippy::type_complexity)]
+    fn session_or_wait(
+        &mut self,
+    ) -> Option<(
+        Option<horizon_client::launcher_backend::GameSession>,
+        Option<horizon_client::launcher_backend::OfflinePlayer>,
+    )> {
+        let backend = self.screen.backend();
+        let error = match backend.game_session() {
+            Ok(session) => return Some((session, None)),
+            Err(error) => error,
+        };
+        // This Play already waited for the sign-in: it isn't tried again.
+        if let Some(player) = &self.play_offline {
+            return Some((None, Some(player.clone())));
+        }
+        eprintln!("Meridian: not playing yet: {error}");
+        let i18n = horizon_client::launcher_backend::i18n::tr;
+        // A restore still running isn't restarted, only waited for.
+        let starting = matches!(backend.sign_in(), horizon_client::launcher_backend::SignIn::Starting);
+        if self.screen.retry_sign_in() || starting {
+            self.play_pending = Some(Instant::now());
+            self.screen.note(i18n(SIGNING_IN));
+        } else if let Some(player) = self.screen.backend().offline_player() {
+            self.play_offline = Some(player.clone());
+            return Some((None, Some(player)));
+        } else {
+            self.screen.note(i18n(&error));
+        }
+        self.dirty = true;
+        None
     }
 
     /// Play waiting on a restarted sign-in: goes on once there is a session, and says why if the
@@ -1053,7 +1553,8 @@ impl Host {
         let backend = self.screen.backend();
         let Err(error) = backend.game_session() else {
             self.play_pending = None;
-            self.hand_off(event_loop);
+            // Play from the top: what is queued for the account goes up first.
+            self.handle_launcher_action(Some(Action::Play), event_loop);
             return;
         };
         let sign_in = backend.sign_in();
@@ -1062,6 +1563,12 @@ impl Host {
             return;
         }
         self.play_pending = None;
+        // No connection: the account saved here plays on without one.
+        if let Some(player) = backend.offline_player() {
+            self.play_offline = Some(player);
+            self.handle_launcher_action(Some(Action::Play), event_loop);
+            return;
+        }
         let reason = match sign_in {
             horizon_client::launcher_backend::SignIn::Failed(reason) => reason,
             _ => error,
@@ -1072,22 +1579,25 @@ impl Host {
     }
 
     /// Starts the game as this executable again (no arguments, `HORIZON_RESOURCES` set: it plays),
-    /// in the profile's folder with its output in `logs/game-output.log`, and hides the launcher.
+    /// in the profile's folder with its output in `logs/game-output.log`.
     #[cfg(windows)]
     fn spawn_game(
         &mut self,
         launch: &Launch,
         session: Option<&horizon_client::launcher_backend::GameSession>,
     ) -> std::io::Result<()> {
-        launch::write_for_pc(&self.root, launch, session)?;
-        let env = launch::game_env(&self.root, launch);
+        launch::write_for_pc(self.root.as_ref().expect("production launcher root"), launch, session)?;
+        let env = launch::game_env(self.root.as_ref().expect("production launcher root"), launch);
         std::fs::create_dir_all(&env.dir)?;
         // A new profile plays the way Vanilla does (options, graphics).
-        if let Err(error) = launch::inherit_settings(&self.root, &env.dir) {
-            eprintln!("Meridian: profile {} keeps the default settings: {error}", launch.profile);
+        if let Err(error) = launch::inherit_settings(self.root.as_ref().expect("production launcher root"), &env.dir) {
+            eprintln!(
+                "Meridian: profile {} keeps the default settings: {error}",
+                launch.profile
+            );
         }
-        launch::seed_builtin_mods(&self.root, &env.dir);
-        let logs = self.root.join("logs");
+        launch::seed_builtin_mods(self.root.as_ref().expect("production launcher root"), &env.dir);
+        let logs = self.root.as_ref().expect("production launcher root").join("logs");
         std::fs::create_dir_all(&logs)?;
         let output = std::fs::OpenOptions::new()
             .create(true)
@@ -1096,18 +1606,20 @@ impl Host {
         let child = std::process::Command::new(std::env::current_exe()?)
             .current_dir(&env.dir)
             .envs(env.vars)
-            .stdin(std::process::Stdio::null())
+            .env("MERIDIAN_LAUNCHER_STOP_STDIN", "1")
+            .stdin(std::process::Stdio::piped())
             .stdout(output.try_clone()?)
             .stderr(output)
             .spawn()?;
         self.child = Some(child);
-        if let Some(window) = &self.window {
-            window.set_visible(false);
-        }
+        let started = Instant::now();
+        self.child_started = Some(started);
+        self.screen.set_game_running(Some(started));
+        self.dirty = true;
         Ok(())
     }
 
-    /// The launcher while the game plays: nothing drawn, the game looked at twice a second. When
+    /// The launcher while the game plays: refresh the live clock twice a second. When
     /// it ends the window comes back, with a note if it didn't end well. True while it plays.
     #[cfg(windows)]
     fn wait_for_game(&mut self, event_loop: &ActiveEventLoop) -> bool {
@@ -1119,15 +1631,23 @@ impl Host {
                 event_loop.set_control_flow(ControlFlow::WaitUntil(
                     Instant::now() + Duration::from_millis(500),
                 ));
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
                 return true;
             }
             Ok(Some(status)) => Some(status.success()),
             Err(error) => {
                 eprintln!("Meridian: lost the game's process: {error}");
-                None
+                event_loop.set_control_flow(ControlFlow::WaitUntil(
+                    Instant::now() + Duration::from_millis(500),
+                ));
+                return true;
             }
         };
         self.child = None;
+        self.child_started = None;
+        self.screen.set_game_running(None);
         // What Play said ("Compiling mods…") is over with.
         self.screen.clear_note();
         if ended == Some(false) {
@@ -1137,11 +1657,30 @@ impl Host {
         }
         if let Some(window) = &self.window {
             window.set_visible(true);
+            window.set_minimized(false);
             window.focus_window();
             window.request_redraw();
         }
         self.dirty = true;
         false
+    }
+
+    #[cfg(windows)]
+    fn request_game_stop(&mut self) {
+        use std::io::Write;
+        let result = self
+            .child
+            .as_mut()
+            .and_then(|child| child.stdin.as_mut())
+            .ok_or_else(|| std::io::Error::other("game stop pipe is unavailable"))
+            .and_then(|pipe| pipe.write_all(&[1]));
+        if let Err(error) = result {
+            eprintln!("Meridian: could not request game shutdown: {error}");
+            self.screen
+                .note("Could not request game shutdown. Try again or close the game window.");
+            self.screen.set_game_running(self.child_started);
+        }
+        self.dirty = true;
     }
 
     /// The phone's keyboard up while a text field has the focus (again on a tap, after Back put
@@ -1153,6 +1692,110 @@ impl Host {
             window.set_ime_allowed(wanted);
             self.keyboard = wanted;
         }
+    }
+
+    #[cfg(all(target_os = "android", not(feature = "offline-qa")))]
+    fn observe_installed_search_ime(&mut self, height: u32) -> bool {
+        let ticket = self.screen.android_installed_search_ime_ticket();
+        // The OS can consume Back to dismiss a docked IME without forwarding
+        // the key. Count the visible-to-hidden edge only for the same focus
+        // session; a new or floating/unmeasured editor still owns its first key.
+        if installed_ime_dismissed(&mut self.installed_ime_visible_ticket, ticket, height)
+            && self.screen.release_android_installed_search_ime()
+        {
+            self.sync_keyboard(false);
+            self.dirty = true;
+            return true;
+        }
+        false
+    }
+
+    #[cfg(target_os = "android")]
+    fn sync_add_ime(&mut self, ime: u32) {
+        let surface = self.size();
+        let ticket = self.screen.android_overlay_sheet_ticket();
+        if self.add_ime.update(ticket, surface, ime) {
+            self.cutout = None;
+            self.dirty = true;
+        }
+        self.dirty |= self.screen.set_android_overlay_ime_occlusion(self.add_ime.obscured);
+    }
+
+    #[cfg(all(target_os = "android", feature = "offline-qa"))]
+    fn reset_qa_ime(&mut self) {
+        self.qa_ime.invalidate();
+        self.reset_qa_ime_viewport();
+    }
+
+    #[cfg(all(target_os = "android", feature = "offline-qa"))]
+    fn resize_qa_ime(&mut self, surface: [u32; 2]) {
+        self.qa_ime.resized(surface);
+        self.reset_qa_ime_viewport();
+    }
+
+    #[cfg(all(target_os = "android", feature = "offline-qa"))]
+    fn reset_qa_ime_viewport(&mut self) {
+        self.screen.set_offline_qa_add_ime_measured(false);
+        self.screen.set_offline_qa_profile_create_ime_measured(false);
+        self.ime = 0;
+        self.cutout = None;
+        self.dirty = true;
+    }
+
+    #[cfg(all(target_os = "android", feature = "offline-qa"))]
+    fn poll_qa_ime(&mut self, now: Instant) -> u32 {
+        let surface = self.size();
+        // Create and Profiles search reflow. Add and Detail Name have independent
+        // focus generations and keep a stable shell under the visible modal.
+        let target = self.screen.android_add_find_ime_ticket()
+            .map(|ticket| ticket.wrapping_mul(8).wrapping_add(4))
+            .or_else(|| self.screen.android_add_sheet_ticket()
+                .map(|ticket| ticket.wrapping_mul(8)))
+            .or_else(|| self.screen.android_profile_create_ime_ticket()
+                .map(|ticket| ticket.wrapping_mul(8).wrapping_add(1)))
+            .or_else(|| self.screen.android_profile_search_ime_ticket()
+                .map(|ticket| ticket.wrapping_mul(8).wrapping_add(2)))
+            .or_else(|| self.screen.android_installed_search_ime_ticket()
+                .map(|ticket| ticket.wrapping_mul(8).wrapping_add(3)))
+            .or_else(|| self.screen.android_profile_name_ime_ticket()
+                .map(|ticket| ticket.wrapping_mul(8).wrapping_add(5)))
+            .filter(|_| self.qa_ime_resumed && self.renderer.is_some())
+            .map(|sheet| qa_ime::Target { sheet, surface });
+        let read = self.qa_ime_reader;
+        self.qa_ime.poll(target, now, |reply| {
+            if let Some(app) = horizon_client::ANDROID_APP.get() {
+                app.run_on_java_main_thread(Box::new(move || {
+                    let value = read();
+                    let _ = reply.try_send((Instant::now(), value));
+                }));
+            }
+        });
+        // A system Back may close the IME without reaching the launcher as a key.
+        if target.is_some_and(|target| target.sheet % 8 == 3)
+            && self.qa_ime.settled_dismissal(now)
+            && self.screen.release_android_installed_search_ime()
+        {
+            self.sync_keyboard(false);
+            self.dirty = true;
+        }
+        if target.is_some_and(|target| target.sheet % 8 == 4)
+            && self.qa_ime.settled_dismissal(now)
+            && self.screen.release_android_detail_add_ime()
+        {
+            self.sync_keyboard(false);
+            self.dirty = true;
+        }
+        if target.is_some_and(|target| target.sheet % 8 == 5)
+            && self.qa_ime.settled_dismissal(now)
+            && self.screen.release_android_profile_name_ime()
+        {
+            self.sync_keyboard(false);
+            self.dirty = true;
+        }
+        let value = self.qa_ime.current(now);
+        self.dirty |= self.screen.set_offline_qa_add_ime_measured(value.is_some());
+        self.dirty |= self.screen.set_offline_qa_profile_create_ime_measured(value.is_some());
+        value.map_or(0, |reading| reading.overlap)
     }
 
     /// A finger or mouse drag past [`DRAG`] scrolls the page by as much as it moves; one that
@@ -1170,33 +1813,81 @@ impl Host {
         let density = f64::from(self.with_ui(|_, ui| ui.density));
         match (phase, &mut self.finger) {
             (TouchPhase::Started, _) => {
+                #[cfg(target_os = "android")]
+                if let Some(finger) = self.finger.as_mut().filter(|finger| finger.id != id) {
+                    finger.row_hold_consumed |= finger.row_hold.take().is_some();
+                    self.dirty |= self.screen.stop_android_profile_row_flash();
+                    return;
+                }
+                self.dirty |= self.screen.finish_phone_news_drag(false, 0.0, 0.0);
+                self.screen.finish_phone_detail_pull(false);
+                if clear_pointer {
+                    self.screen.press(((at.0 / density) as f32, (at.1 / density) as f32));
+                    self.dirty = true;
+                }
+                #[cfg(target_os = "android")]
+                let row_hold = if clear_pointer {
+                    let now = Instant::now();
+                    let hold = self.with_ui(|screen, ui| {
+                        screen.start_android_profile_row_flash(ui, now)
+                            .map(|id| (id, (ui.w, ui.h), now + Duration::from_millis(500)))
+                    });
+                    self.dirty |= hold.is_some();
+                    hold
+                } else {
+                    None
+                };
                 self.finger = Some(Finger {
                     id,
                     down: at,
                     last: at,
                     dragging: false,
+                    caught: self.screen.catch_glide(),
+                    #[cfg(target_os = "android")]
+                    row_hold,
+                    #[cfg(target_os = "android")]
+                    row_hold_consumed: false,
                 });
             }
             (TouchPhase::Moved, Some(finger)) if finger.id == id => {
+                #[cfg(target_os = "android")]
+                if finger.row_hold_consumed { return; }
                 let moved = (at.0 - finger.down.0).hypot(at.1 - finger.down.1);
                 if !finger.dragging && moved >= DRAG * density {
                     finger.dragging = true;
+                    self.screen.release(false);
+                    #[cfg(target_os = "android")]
+                    if clear_pointer {
+                        finger.row_hold = None;
+                        self.dirty |= self.screen.stop_android_profile_row_flash();
+                    }
                     // Include the threshold-crossing motion in the first scroll update.
                     // Where it went down decides what it moves (on Mods: a list's pages or the tabs).
                     let down = (finger.down.0 / density, finger.down.1 / density);
                     self.screen.drag_from((down.0 as f32, down.1 as f32));
                 }
                 if finger.dragging {
-                    self.screen.scroll(
+                    self.screen.drag(
                         ((at.0 - finger.last.0) / density) as f32,
                         ((at.1 - finger.last.1) / density) as f32,
+                        Instant::now(),
                     );
                     finger.last = at;
                 }
             }
             (TouchPhase::Ended, Some(finger)) if finger.id == id => {
-                let tapped = !finger.dragging;
+                let tapped = !finger.dragging && !finger.caught;
+                if finger.dragging { self.screen.let_go(Instant::now()); }
+                #[cfg(target_os = "android")]
+                let tapped = tapped && !finger.row_hold_consumed;
+                let dx = ((at.0 - finger.last.0) / density) as f32;
+                let dy = ((at.1 - finger.last.1) / density) as f32;
+                self.dirty |= self.screen.finish_phone_news_drag(finger.dragging, dx, dy);
+                self.screen.finish_phone_detail_pull_with_offset(finger.dragging, dx, dy);
                 self.finger = None;
+                self.screen.release(tapped);
+                #[cfg(target_os = "android")]
+                if clear_pointer { self.dirty |= self.screen.stop_android_profile_row_flash(); }
                 if tapped {
                     self.click(event_loop);
                 }
@@ -1205,7 +1896,12 @@ impl Host {
                     self.pointer = (-1.0, -1.0);
                 }
             }
-            (TouchPhase::Cancelled, _) => {
+            (TouchPhase::Cancelled, Some(finger)) if finger.id == id => {
+                self.screen.release(false);
+                #[cfg(target_os = "android")]
+                if clear_pointer { self.dirty |= self.screen.stop_android_profile_row_flash(); }
+                self.dirty |= self.screen.finish_phone_news_drag(false, 0.0, 0.0);
+                self.screen.finish_phone_detail_pull(false);
                 self.finger = None;
                 if clear_pointer {
                     self.pointer = (-1.0, -1.0);
@@ -1272,6 +1968,13 @@ impl Host {
 
 impl ApplicationHandler for Host {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(all(target_os = "android", feature = "offline-qa"))]
+        {
+            self.qa_ime_resumed = true;
+            self.reset_qa_ime();
+        }
+        // Perhaps with a connection again.
+        self.screen.reload_home_lists();
         if let Some(window) = &self.window {
             // Back on screen after `suspended`: a new surface for the same window.
             let size = window.inner_size();
@@ -1292,7 +1995,8 @@ impl ApplicationHandler for Host {
         #[cfg(windows)]
         let attributes = {
             use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
-            let icon = winit::window::Icon::from_resource(1, None).ok();
+            self.icon_accent = None;
+            let icon = winit::window::Icon::from_resource(1, Some(winit::dpi::PhysicalSize::new(64, 64))).ok();
             attributes
                 .with_window_icon(icon.clone())
                 .with_taskbar_icon(icon)
@@ -1313,6 +2017,7 @@ impl ApplicationHandler for Host {
                     None,
                     self.settings.horizon.api,
                     false,
+                    horizon_client::graphics::RayTracingMode::Off,
                 )?;
                 Ok((window, renderer))
             });
@@ -1324,9 +2029,16 @@ impl ApplicationHandler for Host {
             Ok((window, renderer)) => {
                 // Android's density (420 dpi: 2.625), not the fit of a 1040x700 window (~1.5).
                 #[cfg(not(windows))]
-                horizon_client::ui_theme::set_min_density(window.scale_factor() as f32);
+                {
+                    let (scale, size) = (window.scale_factor() as f32, window.inner_size());
+                    let font = std::env::var("MERIDIAN_FONT_SCALE").ok().and_then(|v| v.parse().ok());
+                    let short = size.width.min(size.height) as f32 / scale;
+                    horizon_client::ui_theme::set_min_density(
+                        scale * horizon_client::mobile_launcher::text_scale(font.unwrap_or(1.0), short),
+                    );
+                }
                 #[cfg(windows)]
-                desktop_density(window.inner_size());
+                desktop_density(window.inner_size(), window.scale_factor());
                 window.request_redraw();
                 self.window = Some(window);
                 self.renderer = Some(renderer);
@@ -1339,6 +2051,18 @@ impl ApplicationHandler for Host {
     }
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "android")]
+        {
+            self.dirty |= self.screen.finish_phone_news_drag(false, 0.0, 0.0);
+            self.screen.finish_phone_detail_pull(false);
+            self.dirty |= self.screen.stop_android_profile_row_flash();
+            self.finger = None;
+        }
+        #[cfg(all(target_os = "android", feature = "offline-qa"))]
+        {
+            self.qa_ime_resumed = false;
+            self.reset_qa_ime();
+        }
         if let Some(renderer) = &mut self.renderer {
             renderer.suspend();
         }
@@ -1348,27 +2072,90 @@ impl ApplicationHandler for Host {
         let Some(window) = self.window.clone().filter(|w| w.id() == id) else {
             return;
         };
+        #[cfg(windows)]
+        if self.child.is_some() {
+            match event {
+                WindowEvent::CloseRequested => window.set_minimized(true),
+                WindowEvent::Resized(size) => {
+                    if let Some(renderer) = &mut self.renderer {
+                        renderer.resize(size.width, size.height);
+                    }
+                    desktop_density(size, window.scale_factor());
+                    window.request_redraw();
+                }
+                WindowEvent::ScaleFactorChanged { .. } => {
+                    desktop_density(window.inner_size(), window.scale_factor());
+                    window.request_redraw();
+                }
+                WindowEvent::RedrawRequested => self.draw(),
+                WindowEvent::CursorMoved { position, .. } => {
+                    self.pointer = (position.x, position.y);
+                    window.request_redraw();
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Released,
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    self.with_ui(|screen, ui| {
+                        let _ = screen.click(ui);
+                    });
+                    if self.screen.requested_game_stop() {
+                        self.request_game_stop();
+                    }
+                    window.request_redraw();
+                }
+                _ => {}
+            }
+            return;
+        }
         if !matches!(event, WindowEvent::RedrawRequested) {
             self.dirty = true;
         }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
+                #[cfg(all(target_os = "android", feature = "offline-qa"))]
+                self.resize_qa_ime([size.width, size.height]);
+                #[cfg(target_os = "android")]
+                {
+                    self.cutout = None;
+                    // Repack the launcher's atlas before the first frame at the new size.
+                    // A portrait shelf can otherwise run out of space on the larger landscape cover.
+                    horizon_client::ui_theme::reset_atlas();
+                }
                 if let Some(r) = &mut self.renderer {
                     r.resize(size.width, size.height);
                 }
+                #[cfg(target_os = "android")]
+                self.sync_add_ime(0); // the old overlap belongs to the old surface
                 #[cfg(windows)]
                 {
-                    desktop_density(size);
+                    desktop_density(size, window.scale_factor());
                     self.sync_cursor();
                 }
                 window.request_redraw();
             }
             #[cfg(windows)]
             WindowEvent::ScaleFactorChanged { .. } => {
-                desktop_density(window.inner_size());
+                desktop_density(window.inner_size(), window.scale_factor());
                 self.sync_cursor();
                 window.request_redraw();
+            }
+            #[cfg(all(target_os = "android", feature = "offline-qa"))]
+            WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Focused(false) => {
+                self.dirty |= self.screen.finish_phone_news_drag(false, 0.0, 0.0);
+                self.screen.finish_phone_detail_pull(false);
+                self.dirty |= self.screen.stop_android_profile_row_flash();
+                self.finger = None;
+                self.reset_qa_ime();
+            }
+            #[cfg(all(target_os = "android", not(feature = "offline-qa")))]
+            WindowEvent::Focused(false) => {
+                self.dirty |= self.screen.finish_phone_news_drag(false, 0.0, 0.0);
+                self.screen.finish_phone_detail_pull(false);
+                self.dirty |= self.screen.stop_android_profile_row_flash();
+                self.finger = None;
             }
             #[cfg(windows)]
             WindowEvent::ModifiersChanged(modifiers) => {
@@ -1392,8 +2179,9 @@ impl ApplicationHandler for Host {
             WindowEvent::DroppedFile(path) => {
                 // Only the Skins page takes a dropped file, as its picked skin.
                 if self.screen.showing_skins()
-                    && let Err(error) =
-                        horizon_client::launcher_backend::desktop_picker::stage_skin(&path, &self.root)
+                    && let Err(error) = horizon_client::launcher_backend::desktop_picker::stage_skin(
+                        &path, self.root.as_ref().expect("production launcher root"),
+                    )
                 {
                     eprintln!("Meridian: dropped skin not taken: {error}");
                 }
@@ -1403,11 +2191,7 @@ impl ApplicationHandler for Host {
                 self.pointer = (position.x, position.y);
                 #[cfg(windows)]
                 {
-                    if self
-                        .finger
-                        .as_ref()
-                        .is_some_and(|f| f.id == MOUSE_DRAG_ID)
-                    {
+                    if self.finger.as_ref().is_some_and(|f| f.id == MOUSE_DRAG_ID) {
                         self.pointer_drag(
                             event_loop,
                             TouchPhase::Moved,
@@ -1418,6 +2202,17 @@ impl ApplicationHandler for Host {
                     }
                     // A PC's pointer is a hand over what takes a click.
                     self.sync_cursor();
+                }
+            }
+            #[cfg(windows)]
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Right,
+                ..
+            } if self.finger.is_none() => {
+                if self.with_ui(|screen, ui| screen.desktop_profile_context(ui)) {
+                    self.sync_cursor();
+                    window.request_redraw();
                 }
             }
             #[cfg(windows)]
@@ -1440,11 +2235,7 @@ impl ApplicationHandler for Host {
                 button: MouseButton::Left,
                 ..
             } => {
-                if self
-                    .finger
-                    .as_ref()
-                    .is_some_and(|f| f.id == MOUSE_DRAG_ID)
-                {
+                if self.finger.as_ref().is_some_and(|f| f.id == MOUSE_DRAG_ID) {
                     self.pointer_drag(
                         event_loop,
                         TouchPhase::Ended,
@@ -1467,11 +2258,7 @@ impl ApplicationHandler for Host {
             }
             #[cfg(windows)]
             WindowEvent::Focused(false) => {
-                if self
-                    .finger
-                    .as_ref()
-                    .is_some_and(|f| f.id == MOUSE_DRAG_ID)
-                {
+                if self.finger.as_ref().is_some_and(|f| f.id == MOUSE_DRAG_ID) {
                     self.pointer_drag(
                         event_loop,
                         TouchPhase::Cancelled,
@@ -1497,7 +2284,10 @@ impl ApplicationHandler for Host {
                 // other Ctrl key types a character.
                 #[cfg(windows)]
                 if self.ctrl {
-                    if event.physical_key == PhysicalKey::Code(KeyCode::KeyV)
+                    if event.physical_key == PhysicalKey::Code(KeyCode::KeyK) && !event.repeat {
+                        self.screen.search_shortcut();
+                        window.request_redraw();
+                    } else if event.physical_key == PhysicalKey::Code(KeyCode::KeyV)
                         && self.screen.wants_text()
                     {
                         let text =
@@ -1513,10 +2303,86 @@ impl ApplicationHandler for Host {
                     }
                     return;
                 }
+                #[cfg(target_os = "android")]
+                if event.logical_key
+                    == winit::keyboard::Key::Named(winit::keyboard::NamedKey::BrowserBack)
+                    || event.physical_key == PhysicalKey::Code(KeyCode::Escape)
+                {
+                    // Give an unmeasured or floating keyboard first refusal too.
+                    // Don't let a stale probe from the previous focus eat a second Back.
+                    if self.screen.android_profile_name_sheet_open() {
+                        self.screen.escape();
+                        self.sync_keyboard(false);
+                        self.dirty = true;
+                        return;
+                    }
+                    #[cfg(feature = "offline-qa")]
+                    {
+                        let now = Instant::now();
+                        let naming = self.screen.android_profile_create_ime_ticket().is_some();
+                        let library = self.screen.android_profile_search_ime_ticket().is_some();
+                        let installed = self.screen.android_installed_search_ime_ticket().is_some();
+                        let add_find = self.screen.android_add_find_ime_ticket().is_some();
+                        let unmeasured_input = (naming || library || installed || add_find)
+                            && self.qa_ime.current(now).is_none()
+                            && self.screen.wants_text();
+                        if self.qa_ime.owns_back(now) || unmeasured_input {
+                            // A visible (even floating) IME or an in-flight name sample can
+                            // own Back. Hide it without discarding the draft. Legacy Add keeps its existing behavior.
+                            window.set_ime_allowed(false);
+                            if naming {
+                                self.screen.release_offline_qa_profile_create_ime();
+                                self.keyboard = false;
+                            }
+                            if library {
+                                self.screen.release_android_profile_search_ime();
+                                self.keyboard = false;
+                            }
+                            if installed {
+                                self.screen.release_android_installed_search_ime();
+                                self.keyboard = false;
+                            }
+                            if self.screen.release_android_detail_add_ime() {
+                                self.keyboard = false;
+                            }
+                            self.dirty = true;
+                            return;
+                        }
+                    }
+                    #[cfg(not(feature = "offline-qa"))]
+                    let installed_already_hidden = self.observe_installed_search_ime(
+                        android_runtime::launcher_ime_height(),
+                    );
+                    #[cfg(feature = "offline-qa")]
+                    let installed_already_hidden = false;
+                    if self.screen.release_android_installed_search_ime()
+                        || self.screen.release_android_detail_add_ime()
+                    {
+                        window.set_ime_allowed(false);
+                        self.keyboard = false;
+                    } else if installed_already_hidden || self.ime == 0 {
+                        self.screen.escape();
+                    } else if self.screen.release_android_profile_search_ime() {
+                        window.set_ime_allowed(false);
+                        self.keyboard = false;
+                    }
+                    self.sync_keyboard(false);
+                    self.dirty = true;
+                    return;
+                }
                 #[cfg(windows)]
                 if event.physical_key == PhysicalKey::Code(KeyCode::Escape) {
                     self.screen.escape();
                     self.sync_cursor();
+                    return;
+                }
+                // External keyboards can turn the focused phone model, never an unfocused
+                // page or a field being edited through the platform input method.
+                if self.ime == 0
+                    && matches!(event.physical_key, PhysicalKey::Code(KeyCode::ArrowLeft | KeyCode::ArrowRight))
+                    && self.screen.rotate_focused_preview(event.physical_key == PhysicalKey::Code(KeyCode::ArrowRight))
+                {
+                    window.request_redraw();
                     return;
                 }
                 match event.physical_key {
@@ -1542,95 +2408,214 @@ impl ApplicationHandler for Host {
             return;
         }
         let now = Instant::now();
+        #[cfg(target_os = "android")]
+        if self.screen.android_profile_row_flash_deadline().is_some_and(|deadline| now >= deadline) {
+            self.dirty |= self.screen.stop_android_profile_row_flash();
+        }
+        #[cfg(target_os = "android")]
+        if let Some((owner, viewport, down)) = self.finger.as_mut().and_then(|finger| {
+            if finger.row_hold.as_ref().is_none_or(|(_, _, deadline)| now < *deadline) {
+                return None;
+            }
+            let (owner, viewport, _) = finger.row_hold.take()?;
+            Some((owner, viewport, finger.down))
+        }) {
+            // Repaint hit layout from the initiating finger, not a stale global
+            // hover cursor or whichever item now shares a sorted row index.
+            let pointer = std::mem::replace(&mut self.pointer, down);
+            let opened = self.with_ui(|screen, ui| {
+                (ui.w, ui.h) == viewport && screen.hold_android_profile_row(ui, &owner)
+            });
+            self.pointer = pointer;
+            if let Some(finger) = &mut self.finger {
+                // An expired hold cannot also tap a new route/row or the sheet on lift,
+                // even when revalidation prevented its owner menu from opening.
+                finger.row_hold_consumed = true;
+            }
+            self.dirty |= opened;
+        }
         let seconds = now.duration_since(self.last_tick).as_secs_f64().min(0.1);
         self.last_tick = now;
-        let ime = android_runtime::ime_height();
+        #[cfg(all(target_os = "android", feature = "offline-qa"))]
+        let ime = self.poll_qa_ime(now);
+        #[cfg(not(all(target_os = "android", feature = "offline-qa")))]
+        let ime = android_runtime::launcher_ime_height();
+        #[cfg(all(target_os = "android", not(feature = "offline-qa")))]
+        self.observe_installed_search_ime(ime);
+        #[cfg(target_os = "android")]
+        if (ime > 0) != (self.ime > 0) {
+            self.cutout = None;
+        }
         self.dirty |= ime != self.ime;
         self.ime = ime;
         // A PC has no display cutout or home bar: its safe area stays zero.
         #[cfg(target_os = "android")]
-        let cutout = android_runtime::safe_insets();
+        {
+            let before = self.add_ime;
+            self.sync_add_ime(ime);
+            // Back can put the keyboard away without reaching the launcher as a key.
+            if before.obscured > 0
+                && self.add_ime.obscured == 0
+                && before.ticket == self.add_ime.ticket
+                && self.screen.android_add_keyboard_closed()
+            {
+                self.sync_keyboard(false);
+                self.dirty = true;
+            }
+        }
+        #[cfg(target_os = "android")]
+        let cutout = {
+            let platform = if OFFLINE_QA { android_runtime::LauncherInsets::default() }
+                else { android_runtime::launcher_insets() };
+            if ime == 0 && self.add_ime.obscured == 0 {
+                self.unobscured_cutout = platform;
+            }
+            if self.add_ime.obscured != 0 { self.unobscured_cutout } else { platform }
+        };
         #[cfg(target_os = "android")]
         if self.cutout != Some(cutout) {
             self.cutout = Some(cutout);
             self.dirty = true;
+            let [width, height] = if self.add_ime.ticket.is_some() {
+                self.add_ime.shell
+            } else {
+                self.size()
+            };
             let density = self.with_ui(|_, ui| ui.density);
-            let [left, top, right, bottom] = cutout.map(|pixels| pixels as f32 / density);
+            let [left, top, right, bottom] = cutout.safe.map(|pixels| pixels as f32 / density);
             let notch = SafeInsets {
                 top,
                 right,
                 bottom,
                 left,
             };
-            // The iPhone's safe area on every phone (one look everywhere), the notch where deeper.
-            self.screen.set_safe_insets(SafeInsets::PHONE.max(notch));
-        }
-        self.dirty |= self.screen.poll();
-        self.poll_diagnostics_export();
-        self.poll_file_transfer();
-        self.poll_play_pending(event_loop);
-        self.pad_input(event_loop, seconds);
-        self.prepare_game_files();
-        if self.shown && !self.runtime_warmed {
-            self.runtime_warmed = true;
-            self.screen.backend().warm_runtime();
-        }
-        self.warm_mods_in_background();
-        if matches!(&self.game_files, GameFiles::Writing(job) if job.is_finished()) {
-            self.game_files = GameFiles::Done;
-        }
-        if self
-            .mod_compile
-            .as_ref()
-            .is_some_and(|job| job.is_finished())
-        {
-            if let Some(job) = self.mod_compile.take() {
-                let _ = job.join();
+            let mut safe = SafeInsets::android_window(
+                width as f32 / density, height as f32 / density, notch, OFFLINE_QA,
+            );
+            // Only ordinary text routes have an already-shrunken batch. Add owns its
+            // separate inset; the route's original safe area cannot follow the keyboard.
+            if ime > 0 && self.add_ime.ticket.is_none() {
+                safe.bottom = 0.0;
             }
-            // One restart at most: a mod that fails to compile never gets a `.cwasm`, so
-            // `mods_need_compile` stays true; the game compiles or refuses it itself.
-            if self.play_requested_at.is_some() && !self.play_compile_retried {
-                let selected = self.screen.backend().selected_profile();
-                let dir = profile_dir(&self.root, &selected);
-                launch::seed_builtin_mods(&self.root, &dir);
-                if android_runtime::mods_need_compile(&dir)
-                    && let Ok(job) = std::thread::Builder::new()
-                        .name("Meridian mod compile".into())
-                        .spawn(move || android_runtime::precompile_mods(&dir))
-                {
-                    self.play_compile_retried = true;
-                    self.mod_compile = Some(job);
-                    self.screen.set_compiling_mods(true);
-                    self.dirty = true;
+            self.screen.set_safe_insets(safe);
+            self.screen.set_keyboard_open(ime > 0);
+            self.screen.set_android_chrome_insets(
+                cutout.occupied_top.map(|pixels| pixels as f32 / density),
+                cutout.occupied_bottom.map(|pixels| pixels as f32 / density),
+            );
+        }
+        #[cfg(target_os = "android")]
+        if let Some((ticket, receiver, mut prior)) = self.pending_cover.take() {
+            if self.screen.pending_share_ticket() == Some(ticket) {
+                match receiver.try_recv() {
+                    Ok(rich) => {
+                        if let Some(rich) = rich {
+                            match prior.as_mut() {
+                                Action::ShareProfileLink { url, .. } |
+                                Action::ShareProfileCard { link: Some((url, _)), .. } => *url = rich,
+                                _ => {}
+                            }
+                        }
+                        self.handle_launcher_action(Some(*prior), event_loop);
+                        self.dirty = true;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        self.pending_cover = Some((ticket, receiver, prior));
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        self.handle_launcher_action(Some(*prior), event_loop);
+                        self.dirty = true;
+                    }
                 }
             }
-            if self.mod_compile.is_none() {
-                self.screen.set_compiling_mods(false);
+        }
+        #[cfg(target_os = "android")]
+        if let Some(ticket) = self.pending_share {
+            let cancel = self.screen.pending_share_ticket() != Some(ticket);
+            let result = android_runtime::profile_card_status(ticket, cancel);
+            if result != 0 || cancel {
+                self.pending_share = None;
+                self.screen.finish_card_share(ticket, result);
                 self.dirty = true;
             }
         }
-        let appearance_ready = match self.screen.play_appearance_sync() {
-            AppearanceSync::Idle => true,
-            AppearanceSync::Syncing => false,
-            AppearanceSync::Failed(reason) => {
-                if self.play_requested_at.take().is_some() {
-                    self.screen.play_appearance_failed(reason);
+        self.dirty |= self.screen.poll();
+        // The fixture never starts jobs, reads pending receipts, warms game files or hands off.
+        if !OFFLINE_QA {
+            self.poll_diagnostics_export();
+            self.poll_file_transfer();
+            #[cfg(target_os = "android")]
+            self.poll_profile_link();
+            self.poll_play_pending(event_loop);
+            self.pad_input(event_loop, seconds);
+            self.prepare_game_files();
+            if self.shown && !self.runtime_warmed {
+                self.runtime_warmed = true;
+                self.screen.backend().warm_runtime();
+            }
+            self.warm_mods_in_background();
+            if matches!(&self.game_files, GameFiles::Writing(job) if job.is_finished()) {
+                self.game_files = GameFiles::Done;
+            }
+            if self
+                .mod_compile
+                .as_ref()
+                .is_some_and(|job| job.is_finished())
+            {
+                if let Some(job) = self.mod_compile.take() {
+                    let _ = job.join();
+                }
+                // One restart at most: a mod that fails to compile never gets a `.cwasm`, so
+                // `mods_need_compile` stays true; the game compiles or refuses it itself.
+                let selected = self.screen.backend().selected_profile();
+                if self.play_requested_at.is_some()
+                    && !self.play_compile_retried
+                    && self.screen.backend().profile_game(&selected) == horizon_core::VANILLA_VERSION
+                {
+                    let dir = profile_dir(self.root.as_ref().expect("production launcher root"), &selected);
+                    if !self.screen.backend().profile_is_named_vanilla(&selected) {
+                        launch::seed_builtin_mods(self.root.as_ref().expect("production launcher root"), &dir);
+                    }
+                    if !self.screen.backend().profile_is_named_vanilla(&selected)
+                        && android_runtime::mods_need_compile(&dir)
+                        && let Ok(job) = std::thread::Builder::new()
+                            .name("Meridian mod compile".into())
+                            .spawn(move || android_runtime::precompile_mods(&dir))
+                    {
+                        self.play_compile_retried = true;
+                        self.mod_compile = Some(job);
+                        self.screen.set_compiling_mods(true);
+                        self.dirty = true;
+                    }
+                }
+                if self.mod_compile.is_none() {
+                    self.screen.set_compiling_mods(false);
                     self.dirty = true;
                 }
-                false
             }
-        };
-        if appearance_ready
-            && self.mod_compile.is_none()
-            && self.diagnostics_export.is_none()
-            && self.file_transfer.is_none()
-            && self.play_requested_at.is_some_and(|at| {
-                matches!(self.game_files, GameFiles::Done)
-                    || now.saturating_duration_since(at) >= MAX_FILE_WAIT
-            })
-        {
-            self.play_requested_at = None;
-            self.hand_off(event_loop);
+            let appearance_ready = match self.screen.play_appearance_sync() {
+                AppearanceSync::Idle => true,
+                AppearanceSync::Syncing => false,
+                AppearanceSync::Failed(reason) => {
+                    if self.play_requested_at.take().is_some() {
+                        self.screen.play_appearance_failed(reason);
+                        self.dirty = true;
+                    }
+                    false
+                }
+            };
+            if appearance_ready
+                && self.mod_compile.is_none()
+                && self.diagnostics_export.is_none()
+                && self.file_transfer.is_none()
+                && self.play_requested_at.is_some_and(|at| {
+                    matches!(self.game_files, GameFiles::Done)
+                        || now.saturating_duration_since(at) >= MAX_FILE_WAIT
+                })
+            {
+                self.play_requested_at = None;
+                self.hand_off(event_loop);
+            }
         }
         // A frame after input at once; without input, every frame while a controller moves the
         // pointer or page dots pan, ten a second while an install, a sign-in or the game's files move on, and
@@ -1646,6 +2631,8 @@ impl ApplicationHandler for Host {
             || self.diagnostics_export.is_some()
             || self.pending_import.is_some()
             || self.file_transfer.is_some();
+        #[cfg(target_os = "android")]
+        let working = working || self.pending_share.is_some() || self.pending_cover.is_some();
         let next = if pad_moving || self.screen.animating() {
             16
         } else if working {
@@ -1665,6 +2652,13 @@ impl ApplicationHandler for Host {
             self.dirty = false;
             self.next_frame = now + Duration::from_millis(next);
         }
-        event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame));
+        let wake = self.next_frame;
+        #[cfg(target_os = "android")]
+        let wake = wake.min(self.screen.android_profile_row_flash_deadline().unwrap_or(wake))
+            .min(self.finger.as_ref().and_then(|finger| finger.row_hold.as_ref())
+                .map_or(wake, |(_, _, deadline)| *deadline));
+        #[cfg(all(target_os = "android", feature = "offline-qa"))]
+        let wake = wake.min(self.qa_ime.next_check().unwrap_or(wake));
+        event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
     }
 }

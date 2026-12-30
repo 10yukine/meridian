@@ -127,6 +127,30 @@ fn an_install_is_checked_then_recorded_as_the_launchers_own() {
 }
 
 #[test]
+fn a_named_vanilla_profile_takes_no_mods() {
+    let bytes = ruby("1.0");
+    let index = registry("1.0", &bytes, "file:///ruby.hmod");
+    let root = scratch("vanilla-profile");
+    fs::write(
+        root.join("launcher-profiles.json"),
+        r#"{"entries":[
+            {"id":"quiet","name":"Quiet","kind":"vanilla","installed":true,"mods":[]},
+            {"id":"modded","name":"Modded","installed":true,"mods":[]}
+        ],"selected":"quiet"}"#,
+    )
+    .unwrap();
+    let (quiet, modded) = (root.join("profiles/quiet"), root.join("profiles/modded"));
+    fs::create_dir_all(&quiet).unwrap();
+    fs::create_dir_all(&modded).unwrap();
+    let error = install(&index, &quiet, "ruby", &|_, _| panic!("downloaded")).unwrap_err();
+    assert!(error.starts_with("Vanilla profiles play without extra mods."), "{error}");
+    assert_eq!(fs::read_dir(&quiet).unwrap().count(), 0, "nothing written");
+    install(&index, &modded, "ruby", &serve(bytes)).unwrap();
+    assert!(modded.join("horizon-mods/ruby.hmod").is_file());
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn install_holds_the_shared_lock_through_download_and_releases_it_on_error() {
     let bytes = ruby("1.0");
     let index = registry("1.0", &bytes, "file:///ruby.hmod");
@@ -358,4 +382,71 @@ fn code_packages_never_reach_the_content_browser_install_path() {
         bytes
     );
     fs::remove_dir_all(home).unwrap();
+}
+
+/// The game reads the index the launcher's verified list pins, through the
+/// record, before anything else. With no record at all it goes to Meridian's catalogue and,
+/// that unreachable, the kept copy (here an unreachable local path: the test never touches the
+/// network).
+#[test]
+fn the_game_reads_only_the_index_the_launcher_verified() {
+    use horizon_mod_package::index::record::{self, Pin, Record};
+    let home = scratch("v2-read");
+    fs::create_dir_all(home.join("mod-browser")).unwrap();
+    let text = serde_json::to_string(&registry(
+        "1.0.0",
+        &ruby("1.0.0"),
+        "https://example.org/ruby.hmod",
+    ))
+    .unwrap();
+    fs::write(home.join(CACHE), &text).unwrap();
+    let unreachable = home.join("no-such-catalogue.json");
+    let unreachable = unreachable.to_str().unwrap();
+    let kept = load_index_from(&home, None, unreachable).unwrap();
+    assert_eq!(listings(&kept, &home).len(), 1, "the kept copy, offline");
+    fs::remove_file(home.join(CACHE)).unwrap();
+    assert!(load_index_from(&home, None, unreachable).is_err());
+    let pinned = Record {
+        epoch: 1,
+        seq: 1,
+        index: Pin {
+            sha256: index::sha256(text.as_bytes()),
+            size: text.len() as u64,
+        },
+    };
+    record::store(&home, &pinned, text.as_bytes()).unwrap();
+    assert_eq!(listings(&load_index(&home, None).unwrap(), &home).len(), 1);
+    fs::write(record::index_path(&home, &pinned.index.sha256), "{}").unwrap();
+    assert!(load_index(&home, None).is_err());
+    fs::remove_dir_all(&home).unwrap();
+}
+
+/// An install reads the launcher's record again: the index the page showed may be
+/// older, or withdrawn.
+#[test]
+fn an_install_goes_by_the_record_as_it_is_now() {
+    use horizon_mod_package::index::record::{self, Pin, Record};
+    let home = scratch("v2-install");
+    let bytes = ruby("1.0");
+    let text =
+        serde_json::to_string(&registry("1.0", &bytes, "https://example.org/ruby.hmod")).unwrap();
+    let pinned = Record {
+        epoch: 1,
+        seq: 1,
+        index: Pin {
+            sha256: index::sha256(text.as_bytes()),
+            size: text.len() as u64,
+        },
+    };
+    record::store(&home, &pinned, text.as_bytes()).unwrap();
+    let shown = Arc::new(Index::parse(r#"{"schema": 1, "projects": []}"#).unwrap());
+    let (done, now) = install_current(shown.clone(), &home, "ruby", &serve(bytes.clone()));
+    assert_eq!(done.unwrap().version, "1.0");
+    assert!(now.unwrap().project("ruby").is_some());
+    record::clear(&home).unwrap();
+    // No record (Meridian's launcher writes none): the index the page showed stands.
+    let (done, now) = install_current(shown, &home, "ruby", &serve(bytes));
+    assert!(done.unwrap_err().contains("isn't in the mod catalogue"));
+    assert!(now.is_some());
+    fs::remove_dir_all(&home).unwrap();
 }

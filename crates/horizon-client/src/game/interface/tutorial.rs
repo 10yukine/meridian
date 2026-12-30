@@ -284,7 +284,11 @@ impl super::Game<'_> {
             .any(|action| self.keys.held(action))
                 || self
                     .input_move()
-                    .is_some_and(|[left, forward]| left.abs() > 0.3 || forward.abs() > 0.3))
+                    .is_some_and(|[left, forward]| left.abs() > 0.3 || forward.abs() > 0.3)
+                // Meridian: a stick, a phone's on-screen joystick among them, holds no key.
+                || self
+                    .pad_move_axes()
+                    .is_some_and(|[x, y]| x.abs() > 0.3 || y.abs() > 0.3))
         {
             self.tutorial.input();
         }
@@ -305,7 +309,8 @@ impl super::Game<'_> {
                 previous.log |= in_tag("minecraft:logs", &stack.item);
                 previous.plank |= in_tag("minecraft:planks", &stack.item);
             }
-            if let Some(mined) = self.stats.values.get("minecraft:mined")
+            let mined = self.stats.type_map("minecraft:mined");
+            if !mined.is_empty()
                 && let Some(tree) = items
                     .block_tags
                     .get("minecraft:completes_find_tree_tutorial")
@@ -314,7 +319,8 @@ impl super::Game<'_> {
                     .iter()
                     .any(|(id, count)| *count > 0 && tree.contains(id));
             }
-            if let Some(crafted) = self.stats.values.get("minecraft:crafted")
+            let crafted = self.stats.type_map("minecraft:crafted");
+            if !crafted.is_empty()
                 && let Some(planks) = items.item_tags.get("minecraft:planks")
             {
                 previous.crafted_plank = crafted
@@ -561,6 +567,10 @@ impl super::Game<'_> {
                 }
             }
         }
+        // Meridian: on a phone a toast covers a container screen's close button.
+        let hidden = hidden
+            || (cfg!(any(target_os = "android", target_os = "ios"))
+                && matches!(self.screen, super::Screen::Inventory | super::Screen::Creative));
         let atlas = &self.gui.atlas;
         let mut i = 0;
         while i < self.tutorial_toasts.len() {

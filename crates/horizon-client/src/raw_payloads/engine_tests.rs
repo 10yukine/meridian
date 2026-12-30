@@ -44,10 +44,31 @@ fn sync_packet() -> CustomPayload {
 fn engine_only_installation_has_no_mod_declarations_and_needs_no_mod_handler() {
     let local = engine_only();
     assert!(!local.has_mod_declarations());
-    // A client receives the engine channel with no mod callback for it.
+    // A client receives the engine channels with no mod callback for them.
     let entries = accepted(&local, Some(&local.manifest));
-    assert_eq!(entries.len(), 1);
+    assert_eq!(entries.len(), engine::DECLARATIONS.len());
     assert!(local.freeze(&entries, Side::Client).is_ok());
+}
+
+#[test]
+fn lan_appearance_is_optional_bidirectional_play_only_and_reserved() {
+    let id = PayloadId(horizon_protocol::lan_skin::CHANNEL.into());
+    let local = engine_only();
+    let present = accepted(&local, Some(&local.manifest));
+    let absent = accepted(&local, None);
+    for side in [Side::Server, Side::Client] {
+        let online = playing(&local, side, &present);
+        assert!(negotiated(&online, &id.0));
+        assert!(online.epoch().unwrap().can_send(&id).is_ok());
+        let legacy = playing(&local, side, &absent);
+        assert!(!negotiated(&legacy, &id.0));
+        assert!(matches!(
+            legacy.epoch().unwrap().can_send(&id),
+            Err(PayloadSendError::UnsupportedPeer(_))
+        ));
+    }
+    assert!(horizon_protocol::packets::custom_payload::is_reserved_channel(&id.0));
+    assert!(!engine::is_engine(Phase::Configuration, &id.0));
 }
 
 #[test]

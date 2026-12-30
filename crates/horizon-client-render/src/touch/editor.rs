@@ -889,21 +889,28 @@ impl TouchControls {
                 self.settings.layouts[mode] = Settings::default().layouts[mode];
                 self.settings.close[mode] = layout::CLOSE;
                 self.settings.inventory_on_hotbar = true;
+                let keys = &mut self.settings.keys[mode];
+                keys.retain(|k| k.key != "Pick");
+                keys.push(layout::KeyButton::pick(self.settings.mode));
                 editor.selected = None;
                 editor.popup = None;
             }
             Action::PopupClose => editor.popup = None,
             Action::Edit => editor.hub = false,
             Action::Scheme(mode) => {
-                // Meridian: Bedrock's schemes. Each keeps its own layout. Tap to interact acts
-                // where the finger lands; aim crosshair (and the D-pad's Split controls) acts on
-                // the crosshair: a tap places or attacks, a hold breaks or uses, and the attack
-                // and use buttons hide. Picking the scheme in use changes nothing.
+                // The joystick crosshair scheme uses explicit attack and use buttons.
+                // The D-pad's separate Split controls switch keeps its tap/hold behavior.
+                // Reselecting crosshair repairs the old gesture-only preset without
+                // resetting the player's saved placements or other settings.
                 if self.settings.mode != mode {
                     self.settings.mode = mode;
                     self.settings.split_controls = false;
-                    self.settings.crosshair_gestures = mode == Mode::Crosshair;
+                    self.settings.crosshair_gestures = false;
                     editor.selected = None;
+                }
+                if mode == Mode::Crosshair {
+                    self.settings.split_controls = false;
+                    self.settings.crosshair_gestures = false;
                 }
                 editor.popup = None;
             }
@@ -996,10 +1003,10 @@ impl TouchControls {
                 let keys = &mut self.settings.keys[self.settings.mode.index()];
                 // A key already added stays as it is: one button per key.
                 if !keys.iter().any(|k| k.key == key) {
-                    keys.push(layout::KeyButton {
-                        key: key.into(),
-                        place: layout::NEW_KEY,
-                        toggle: false,
+                    keys.push(if key == "Pick" {
+                        layout::KeyButton::pick(self.settings.mode)
+                    } else {
+                        layout::KeyButton { key: key.into(), place: layout::NEW_KEY, toggle: false }
                     });
                     editor.selected = Some(Item::Key(keys.len() - 1));
                 }
@@ -1666,8 +1673,32 @@ mod tests {
 
         pick(&mut t, Mode::Crosshair);
         assert_eq!(t.settings.mode, Mode::Crosshair);
-        assert!(!t.settings.split_controls && t.settings.crosshair_gestures);
-        assert!(t.settings.crosshair() && !t.visible(Control::Use));
+        assert!(!t.settings.split_controls && !t.settings.crosshair_gestures);
+        assert!(t.settings.crosshair() && t.visible(Control::Attack) && t.visible(Control::Use));
+        // Reselecting repairs the persisted gesture-only preset; do not reset customized positions.
+        t.settings.crosshair_gestures = true;
+        t.settings.layouts[Mode::Crosshair.index()][Control::Attack as usize].center[0] = 0.80;
+        let layouts = t.settings.layouts;
+        pick(&mut t, Mode::Crosshair);
+        assert!(!t.settings.crosshair_gestures);
+        assert_eq!(t.settings.layouts, layouts);
+
+        // The rendered controls and actual gameplay hit targets follow the selected scheme.
+        let mut gameplay = TouchControls::default();
+        gameplay.viewport(2400, 1080);
+        gameplay.settings = t.settings.clone();
+        for (control, trigger) in [(Control::Attack, 1), (Control::Use, 0)] {
+            let point = gameplay.placement(control).center;
+            assert_eq!(gameplay.control_at(point), Some(control));
+            gameplay.update(1, point, true, false);
+            assert_eq!(gameplay.poll_state().triggers[trigger], 1.0);
+            gameplay.update(1, point, false, true);
+            assert_eq!(gameplay.poll_state().triggers[trigger], 0.0);
+        }
+        gameplay.update(2, [0.6, 0.4], true, false);
+        gameplay.update(2, [0.6, 0.4], false, true);
+        assert_eq!(gameplay.take_tap(), None);
+
         assert!(t.editing() && t.editor.as_ref().unwrap().hub);
         assert!(!path.exists());
     }
@@ -1723,7 +1754,8 @@ mod tests {
             center(pick_cell(i))
         };
         tap(&mut t, &path, remove);
-        assert!(t.settings.mode_keys().is_empty());
+        assert_eq!(t.settings.mode_keys(), [layout::KeyButton::pick(t.settings.mode)]);
+        t.settings.keys = Default::default();
         tap(&mut t, &path, add);
         tap(&mut t, &path, pick("G"));
         assert_eq!(t.settings.mode_keys().len(), 1);

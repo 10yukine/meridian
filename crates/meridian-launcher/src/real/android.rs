@@ -1,3 +1,4 @@
+use crate::download_gate::{DownloadGate, State as GateState};
 use crate::downloads::{self, Artifact, CANCELLED, Checksum, ProgressFn};
 use super::{AtomicBool, Path, sources};
 use horizon_prepare::java::Jdk;
@@ -32,6 +33,7 @@ enum WarmState {
 pub(super) struct JavaWarm {
     state: Mutex<WarmState>,
     done_cv: Condvar,
+    download_gate: Mutex<Arc<DownloadGate>>,
     downloaded: Arc<AtomicU64>,
     unpacking: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
@@ -43,6 +45,7 @@ impl JavaWarm {
         Self {
             state: Mutex::new(WarmState::Idle),
             done_cv: Condvar::new(),
+            download_gate: Mutex::new(Arc::default()),
             downloaded: Arc::new(AtomicU64::new(0)),
             unpacking: Arc::new(AtomicBool::new(false)),
             cancel: Arc::new(AtomicBool::new(false)),
@@ -56,6 +59,26 @@ impl JavaWarm {
 
     pub(super) fn cancel(&self) {
         self.cancel.store(true, Relaxed);
+    }
+
+    /// Stops the background download and waits for it to end (an unpack finishes first).
+    pub(super) fn stop(&self) {
+        self.cancel.store(true, Relaxed);
+        self.download_gate.lock().unwrap().cancel();
+        let mut state = self.state.lock().unwrap();
+        while matches!(*state, WarmState::Running) {
+            state = self.done_cv.wait(state).unwrap();
+        }
+    }
+
+    /// Warm and first launch share the same gate, including when the warm
+    /// request was already in progress. Only terminal gates get replaced.
+    pub(super) fn begin_download_gate(&self) -> Arc<DownloadGate> {
+        let mut gate = self.download_gate.lock().unwrap();
+        if matches!(gate.state(), GateState::Complete | GateState::Cancelled) {
+            *gate = Arc::default();
+        }
+        Arc::clone(&gate)
     }
 
     pub(super) fn start_if_needed(self: &Arc<Self>, root: PathBuf) {
@@ -73,6 +96,7 @@ impl JavaWarm {
         drop(state);
 
         let warm = Arc::clone(self);
+        let gate = self.begin_download_gate();
         let spawned = std::thread::Builder::new()
             .name("launcher-java-warm".into())
             .spawn(move || {
@@ -84,6 +108,7 @@ impl JavaWarm {
                         &warm.downloaded,
                         &warm.unpacking,
                         &warm.sink,
+                        &gate,
                     )
                 }))
                 .unwrap_or_else(|_| Err("The Java download stopped unexpectedly".into()));
@@ -110,6 +135,7 @@ impl JavaWarm {
         root: &Path,
         setup_cancel: &AtomicBool,
         progress: ProgressFn,
+        gate: &Arc<DownloadGate>,
     ) -> Result<Jdk, String> {
         let native = native_dir()?;
         let helper = native.join("libmeridian_java.so");
@@ -167,12 +193,12 @@ impl JavaWarm {
                 progress(n - skipped);
             }
         }) as ProgressFn)));
-        install_archive(root, setup_cancel, &self.downloaded, &self.unpacking, &sink)?;
+        install_archive(root, setup_cancel, &self.downloaded, &self.unpacking, &sink, gate)?;
         open_jdk(root, &native, helper)
     }
 }
 
-fn native_dir() -> Result<PathBuf, String> {
+pub(crate) fn native_dir() -> Result<PathBuf, String> {
     let mut info = std::mem::MaybeUninit::<libc::Dl_info>::uninit();
     // The package manager installs the Java helper beside libmeridian.
     let found = unsafe { libc::dladdr(native_dir as *const () as *const _, info.as_mut_ptr()) };
@@ -214,6 +240,7 @@ fn install_archive(
     downloaded: &Arc<AtomicU64>,
     unpacking: &AtomicBool,
     sink: &Arc<Mutex<Option<ProgressFn>>>,
+    gate: &Arc<DownloadGate>,
 ) -> Result<(), String> {
     let runtime = root.join(".local/java25");
     if installed(root) {
@@ -241,7 +268,7 @@ fn install_archive(
         })
     };
     let downloader = downloads::shared()?;
-    let fetched = downloads::run(downloader.download_one(&artifact, cancel, Some(&on_bytes)))?;
+    let fetched = downloads::run(downloads::gated_setup(Some(Arc::clone(gate)), downloader.download_one(&artifact, cancel, Some(&on_bytes))))?;
     if !fetched && downloaded.load(Relaxed) == 0 {
         downloaded.store(LENGTH as u64, Relaxed);
         if let Some(cb) = sink.lock().unwrap().as_ref() {

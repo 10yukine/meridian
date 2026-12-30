@@ -1,8 +1,8 @@
 //! Four-stage game installation screen (`Check -> Download -> Verify -> Prepare`) and failure retry.
 
 use super::widgets::{
-    Canvas, HitRect, Tone, draw_button, draw_icon_check, draw_plate, format_progress_stats,
-    palette, stage_fraction, stage_heading, stage_index, stage_name, truncate_to_fit, wrap_lines,
+    Canvas, HitRect, Tone, draw_button, draw_icon_check, draw_plate, draw_question, format_progress_stats,
+    palette, stage_fraction, stage_heading, stage_index, stage_name, truncate_to_fit,
 };
 use super::{ButtonId, MobileLauncher};
 use crate::launcher_backend::{
@@ -64,6 +64,7 @@ impl MobileLauncher {
         let pct = (frac * 100.0).round() as u32;
         let current_idx = stage_index(progress.stage);
 
+        let game = self.backend.profile_game(&self.backend.selected_profile());
         if let Some(p) = ui.paint() {
             let pct_str = format!("{pct}%");
             let pct_w = p.measure(Face::Mono, 15.0, &pct_str);
@@ -71,7 +72,7 @@ impl MobileLauncher {
                 p,
                 Face::Mono,
                 10.0,
-                tr("MINECRAFT 26.3 SETUP"),
+                &tr("MINECRAFT 26.3 SETUP").replace("26.3", &game),
                 (inner_w - pct_w - 12.0).max(60.0),
             );
             p.text_line(
@@ -92,7 +93,7 @@ impl MobileLauncher {
                 palette::accent_star(),
                 &pct_str,
             );
-            let head_text = stage_heading(progress.stage);
+            let head_text = &stage_heading(progress.stage).replace("26.3", &game);
             let head_sz = p.fit(Face::SemiBold, 16.0, head_text, inner_w);
             let heading = truncate_to_fit(p, Face::SemiBold, head_sz, head_text, inner_w);
             p.text_line(
@@ -303,85 +304,13 @@ impl MobileLauncher {
         avail_h: f32,
         stage: Stage,
         error: &str,
-        col_danger: u32,
     ) {
-        let compact_v = avail_h < 300.0;
-        let pad_x = 18.0;
-        let pad_y = if compact_v { 14.0 } else { 18.0 };
-        let inner_x = x + pad_x;
-        let inner_w = w - pad_x * 2.0;
-
-        let lines: Vec<String> = wrap_lines(ui.ro(), Face::Regular, 12.0, error, inner_w)
-            .into_iter()
-            .take(4)
-            .collect();
-        let head_h = 22.0;
-        let line_h = 18.0;
-        let body_h = (lines.len().max(1) as f32) * line_h;
-        let btn_h = 34.0;
-        let needed_h: f32 = pad_y * 2.0 + head_h + 8.0 + body_h + 14.0 + btn_h;
-        let card_h = needed_h.min(avail_h);
-        let cy_top = y + ((avail_h - card_h) * 0.5).max(0.0).round();
-        draw_plate(ui, x, cy_top, w, card_h, col_danger);
-
-        let mut cy = cy_top + pad_y;
-        if let Some(p) = ui.paint() {
-            let head = trf(
-                "Install stopped at {stage}",
-                &[("stage", stage_name(stage))],
-            );
-            let head_sz = p.fit(Face::SemiBold, 16.0, &head, inner_w);
-            let fit_head = truncate_to_fit(p, Face::SemiBold, head_sz, &head, inner_w);
-            p.text_line(
-                Face::SemiBold,
-                head_sz,
-                head_h,
-                inner_x,
-                cy,
-                palette::text(),
-                &fit_head,
-            );
-            cy += head_h + 8.0;
-            for (i, line) in lines.iter().enumerate() {
-                p.text_line(
-                    Face::Regular,
-                    12.0,
-                    line_h,
-                    inner_x,
-                    cy + i as f32 * line_h,
-                    palette::body(),
-                    line,
-                );
-            }
-        }
-
-        let btn_y = cy_top + card_h - pad_y - btn_h;
-        let btn_gap = 8.0;
-        let close_lbl = tr("Close");
-        let close_w = (ui.ro().measure(Face::Medium, ui_theme::sizes().ui, close_lbl) + 28.0)
-            .clamp(76.0, (inner_w * 0.42).max(76.0));
-        let retry_w = (inner_w - btn_gap - close_w).max(90.0);
-        draw_button(
-            ui,
-            hits,
-            ButtonId::RetrySetup,
-            inner_x,
-            btn_y,
-            retry_w,
-            btn_h,
-            Tone::Primary,
-            tr("Retry Install"),
-        );
-        draw_button(
-            ui,
-            hits,
-            ButtonId::CloseInstallModal,
-            inner_x + retry_w + btn_gap,
-            btn_y,
-            close_w,
-            btn_h,
-            Tone::Secondary,
-            close_lbl,
-        );
+        let body = match self.failed_phone_prep_name() {
+            Some(owner) => format!("{owner}: {}", tr(error)),
+            None => tr(error).to_owned(),
+        };
+        draw_question(ui, hits, (x, y, w, avail_h),
+            &trf("Install stopped at {stage}", &[("stage", stage_name(stage))]), &body,
+            (ButtonId::RetrySetup, Tone::Answer, tr("Retry Install")), (ButtonId::CloseInstallModal, tr("Close")));
     }
 }

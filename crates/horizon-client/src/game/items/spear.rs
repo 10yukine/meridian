@@ -7,15 +7,15 @@
 //! `Player.stabAttack`). The hit's feedback (`onKineticHit`) reaches the
 //! players around as entity event 2. A left click jabs instead
 //! (`PiercingWeapon.attack`), which Lunge turns into a dash.
-use super::{Game, view_vector};
+use super::{Game, lan_vehicles::ridden_known_movement, view_vector};
 pub(super) use horizon_client::spear::hits_in_reach;
 use horizon_client::{
     attack_strength::delay,
     collisions::SceneCollisions,
     first_person::Hand,
     items::ItemStack,
-    mobs::Damage,
-    spear::{HIT_FEEDBACK_TICKS, Kinetic, REACH},
+    mobs::{Damage, Mob, equine},
+    spear::{HIT_FEEDBACK_TICKS, Kinetic},
 };
 use horizon_core::{
     geometry::{Aabb, Vec3, traverse_blocks},
@@ -24,6 +24,32 @@ use horizon_core::{
 
 /// The key of this window's own player in `Game::kinetic_feedback`.
 pub(super) const OWN: i32 = i32::MIN;
+
+/// `Entity.getRootVehicle` of the entity `own_id` riding `vehicle`, over
+/// the game's mobs: the bottom of its stack (itself when it rides nothing,
+/// the vehicle itself when no mob in the level is it — a boat, a player).
+fn root_vehicle_of(mobs: &[Mob], own_id: u32, vehicle: Option<u32>) -> u32 {
+    let (mut root, mut next) = (own_id, vehicle);
+    // The bound only guards a broken loop: an acyclic stack over these
+    // mobs is at most as deep as there are mobs.
+    for _ in 0..=mobs.len() {
+        let Some(v) = next else { break };
+        root = v;
+        next = mobs.iter().find(|m| m.id == v).and_then(|m| m.extra.mount);
+    }
+    root
+}
+
+/// `Entity.isPassengerOfSameVehicle`: whether the two entities, each given
+/// by its id and the vehicle it rides, share a root vehicle. The last rule
+/// of `PiercingWeapon.canHitEntity`, for mob and player targets alike.
+pub(super) fn shares_root_vehicle(
+    mobs: &[Mob],
+    a: (u32, Option<u32>),
+    b: (u32, Option<u32>),
+) -> bool {
+    root_vehicle_of(mobs, a.0, a.1) == root_vehicle_of(mobs, b.0, b.1)
+}
 
 /// What a stab reaches along the view: a mob (its index in `mobs`) or
 /// another player (its index in `stab_players`).
@@ -34,33 +60,50 @@ enum Target {
 }
 
 impl Game<'_> {
-    /// `Item.use` of a kinetic weapon: `startUsingItem` with a new
-    /// `recentKineticEnemies`, and `KineticWeapon.makeSound` at the user.
+    /// `Item.use` of a kinetic weapon: `startUsingItem` (which starts with
+    /// a new `recentKineticEnemies` for a stack carrying one), and
+    /// `KineticWeapon.makeSound` at the user.
     pub(super) fn use_spear(&mut self, stack: &ItemStack) -> bool {
         let Some(kinetic) = Kinetic::of(&stack.item) else {
             return false;
         };
-        if self.start_using_item() {
-            let actor = self.lan_acting;
-            self.stabbed.retain(|(who, _), _| *who != actor);
-            if let Some(p) = &self.player {
-                let at = [p.position.x, p.position.y, p.position.z];
-                self.audio.play(kinetic.sound, Some(at), 1.0, 1.0);
-            }
+        if self.start_using_item()
+            && let Some(p) = &self.player
+        {
+            let at = [p.position.x, p.position.y, p.position.z];
+            self.audio.play(kinetic.sound, Some(at), 1.0, 1.0);
         }
         true
     }
 
-    /// `ServerPlayer.getKnownMovement` of the acting player: what they moved
-    /// in the last tick. A guest's comes with their moves. A rider's is its
-    /// mount's move (`getKnownSpeed`: the vehicle's, or the move the driver's
-    /// client sent for it), so a charge on horseback carries the horse's speed.
+    /// `ServerPlayer.getKnownMovement` of the acting player: what their client
+    /// moved. A guest's comes with its moves, and while it rides, with its
+    /// mount's (`handleMoveVehicle` → `handlePlayerKnownMovement`): a rider
+    /// sends no position of its own, so a charge on horseback carries the
+    /// horse's speed. A passenger that is not at the reins takes the move of
+    /// the one that is (`Entity.getKnownSpeed`), and a ride vanilla hands no
+    /// player the reins of takes the vehicle's own move of the tick, its
+    /// `lastKnownSpeed`: a mount nobody saddled, a pig or a strider whose
+    /// rider holds no stick, anything else `/ride` puts a player on — the mobs
+    /// `Game::mob_speed` reads. A vehicle `self.mobs` does not hold (a boat, a
+    /// minecart) keeps no such source here yet: `ridden_known_movement` says
+    /// which cases that leaves. The window's own player follows its mount
+    /// instead (`positionRider`).
     pub(super) fn known_player_movement(&self) -> Vec3 {
-        if let Some(i) = self
-            .riding
-            .and_then(|v| self.mobs.iter().position(|m| m.id == v))
+        if let (Some(conn), Some(vehicle), Some(host)) =
+            (self.lan_acting, self.riding, self.lan.as_ref())
         {
-            return self.mob_speed(i).scale(1.0 / 20.0);
+            // `Entity.getKnownSpeed`: without a controlling player, the mob's
+            // own move applies to every passenger. Check that before treating
+            // the first guest's client movement as the vehicle's movement.
+            if let Some(i) = self.mobs.iter().position(|m| m.id == vehicle)
+                && !equine::controlled(&self.mobs[i])
+            {
+                return self.mob_speed(i).scale(1.0 / 20.0);
+            }
+            if let Some(movement) = ridden_known_movement(&host.hub.guests, conn, vehicle) {
+                return movement;
+            }
         }
         if self.lan_acting.is_some() {
             return self.known_movement;
@@ -107,25 +150,39 @@ impl Game<'_> {
         .flatten()
     }
 
-    /// The boxes of the mobs a spear can hit: alive, and not the vehicle
-    /// ridden (`PiercingWeapon.canHitEntity`), with their index.
+    /// The boxes of the mobs a spear can hit: alive, and not sharing the
+    /// acting player's root vehicle (`PiercingWeapon.canHitEntity`'s
+    /// `isPassengerOfSameVehicle`: the vehicle ridden and every stack on
+    /// it), with their index.
     pub(super) fn hittable_mob_boxes(&self) -> Vec<(usize, Aabb)> {
+        let own = self.player.as_ref().map_or(0, |p| p.entity_id as u32);
         (self.mobs.iter().enumerate())
-            .filter(|(_, m)| m.alive() && !m.removed && self.riding != Some(m.id))
+            .filter(|(_, m)| {
+                m.alive()
+                    && !m.removed
+                    && !shares_root_vehicle(&self.mobs, (own, self.riding), (m.id, m.extra.mount))
+            })
             .map(|(i, m)| (i, m.bounds()))
             .collect()
     }
 
-    /// `ProjectileUtil.getHitEntitiesAlong` with the spear's `AttackRange`:
-    /// the mobs and the other players along the view, nearest first.
-    fn stab_targets(&self, eye: Vec3, look: Vec3, movement: Vec3) -> Vec<Target> {
-        // AttackRange.effectiveMinRange and effectiveMaxRange for a player.
-        let (min, max) = if self.creative {
-            (REACH.min_creative, REACH.max_creative)
-        } else {
-            (REACH.min, REACH.max)
-        };
-        let reach = (min, max, REACH.hitbox_margin);
+    /// `ProjectileUtil.getHitEntitiesAlong` with `LivingEntity.getAttackRangeWith(stack)`
+    /// (`KineticWeapon.damageEntities`, `PiercingWeapon.attack`): the `attack_range`
+    /// of the stack stabbed with — a component patch on the spear replaces the
+    /// builtin reach, and one removed (`!minecraft:attack_range`) falls back to
+    /// `AttackRange.defaultFor` (0 to the entity interaction range, no margin).
+    /// The mobs and the other players along the view, nearest first.
+    fn stab_targets(
+        &self,
+        stack: &ItemStack,
+        eye: Vec3,
+        look: Vec3,
+        movement: Vec3,
+    ) -> Vec<Target> {
+        let reach = self
+            .attack_range_component(stack)
+            .map(|range| super::hand::attack_reach(&range, self.creative))
+            .unwrap_or((0.0, self.entity_interaction_range() as f32, 0.0));
         let clip = |from, to| self.clip_collider(from, to);
         let mobs = self.mobs.len();
         let mut boxes = self.hittable_mob_boxes();
@@ -167,7 +224,7 @@ impl Game<'_> {
         let actor = self.lan_acting;
         let mut affected = false;
         let mut on_players = Vec::new();
-        for target in self.stab_targets(eye, look, movement) {
+        for target in self.stab_targets(stack, eye, look, movement) {
             let (entity, target_motion) = match target {
                 Target::Mob(i) => (self.mobs[i].id, self.mob_speed(i)),
                 Target::Player(k) => {
@@ -183,7 +240,6 @@ impl Game<'_> {
             if recent {
                 continue;
             }
-            self.stabbed.insert(key, now);
             let target_speed = look.dot(target_motion);
             let relative = (attacker_speed - target_speed).max(0.0);
             // An entity factor of 1 for a player.
@@ -195,12 +251,23 @@ impl Game<'_> {
                 let amount = 1.0 + (relative * f64::from(kinetic.damage_multiplier)).floor() as f32;
                 match target {
                     Target::Mob(i) => {
-                        affected |= self.stab_mob(i, amount, damages, pushes, dismounts)
+                        if self.stab_mob(i, amount, damages, pushes, dismounts) {
+                            self.stabbed.insert(key, now);
+                            affected = true;
+                        }
                     }
-                    Target::Player(k) => on_players
-                        .extend(self.queue_player_stab(k, amount, damages, pushes, dismounts)),
+                    Target::Player(k) => {
+                        self.stabbed.insert(key, now);
+                        on_players
+                            .extend(self.queue_player_stab(k, amount, damages, pushes, dismounts));
+                    }
                 }
             }
+            // A contact whose speed meets no condition is no stab: it
+            // does not start the contact cooldown, so the same target
+            // can still be charged a tick later at full speed (#21285).
+            // On horseback the first contact is the accelerating mount's,
+            // and marking it let the rider gallop past undamaged.
         }
         if affected {
             self.spear_hit_feedback(&kinetic);
@@ -239,6 +306,19 @@ impl Game<'_> {
             self.mobs[index].kind.id.trim_start_matches("minecraft:")
         );
         let id = self.mobs[index].id;
+        let at = self.mobs[index].position;
+        let dimension = self.dim.id();
+        let mut canceled = false;
+        self.native_attack_entity(
+            dimension,
+            id as i32,
+            &kind,
+            [at.x, at.y, at.z],
+            &mut canceled,
+        );
+        if canceled {
+            return false;
+        }
         let Some(p) = self.player.as_ref() else {
             return false;
         };
@@ -272,7 +352,9 @@ impl Game<'_> {
             let source = Damage::spear(from);
             let level = crate::game::entity::damage_level_of!(self, &attack);
             self.mobs[index].knockback_full(level, 0.4, xd, zd, &source, total, false);
-            let (strength, _) = self.extra_knockback(&kind, 0.0);
+            let victim = self.mobs[index].position;
+            let (strength, _) =
+                self.extra_knockback(&kind, Some([victim.x, victim.y, victim.z]), 0.0);
             if strength > 0.0 {
                 let level = crate::game::entity::damage_level_of!(self, &attack);
                 self.mobs[index].knockback_full(
@@ -288,7 +370,10 @@ impl Game<'_> {
             // ...and the attacker stops sprinting.
             self.stop_sprint_after_extra_knockback();
         }
-        let dismounted = dismounts && self.mobs[index].extra.mount.is_some();
+        // `Player.stabAttack`: `!target.is(CANNOT_BE_DISMOUNTED_BY_ITEM_USAGE)`.
+        let dismounted = dismounts
+            && !self.mobs[index].kind.flags.cannot_be_dismounted_by_item_usage
+            && self.mobs[index].extra.mount.is_some();
         if dismounted {
             self.dismount_mob(id);
         }
@@ -305,13 +390,13 @@ impl Game<'_> {
         if magic_boost > 0.0 {
             self.critical_hit(self.lan_acting, id as i32, feet, width, height, true);
         }
-        self.combat.last_hurt_mob = Some((id, self.world.game_time));
+        self.set_player_hurt_target(Some(id));
         // itemAttackInteraction: hurtEnemy (statistic, wear), and the
         // post-attack enchantments when the target was hurt.
         if let Some(stack) = self.held().cloned() {
             self.award_stat("used", &stack.item, 1);
             if hurt {
-                self.post_attack(index);
+                self.post_attack(index, Some(&stack), "minecraft:spear");
             }
             self.weapon_wear(&stack);
         }
@@ -348,13 +433,14 @@ impl Game<'_> {
             // The players a server serves are sent them too (the window of the server thread).
             self.lan_send_particles(super::lan_particles::QueuedParticle {
                 dimension: self.dim.id(),
-                options: indicator,
+                options: indicator.into(),
                 state: None,
                 at: [feet[0], feet[1] + height * 0.5, feet[2]],
                 spread: [0.1, 0.0, 0.1],
                 speed: [0.2; 3],
                 count: (actual * 0.5) as u32 as i32,
                 randomization: 0,
+                force: false,
             });
         }
     }
@@ -372,7 +458,8 @@ impl Game<'_> {
     /// (Lunge), the hit sound and the swing. Gives the sound of the jab
     /// (`makeSound`), which everyone but the user hears from the server.
     pub(super) fn jab(&mut self) -> Option<&'static str> {
-        let kinetic = self.held().and_then(|s| Kinetic::of(&s.item))?;
+        let stack = self.held()?.clone();
+        let kinetic = Kinetic::of(&stack.item)?;
         let eye = self.eye_position()?;
         let eye = Vec3::new(eye[0], eye[1], eye[2]);
         let look = view_vector(self.yaw, self.pitch);
@@ -382,7 +469,7 @@ impl Game<'_> {
         let movement = self.known_player_movement();
         let mut hit = false;
         let mut on_players = Vec::new();
-        for target in self.stab_targets(eye, look, movement) {
+        for target in self.stab_targets(&stack, eye, look, movement) {
             match target {
                 Target::Mob(i) => hit |= self.stab_mob(i, damage, true, true, false),
                 Target::Player(k) => {
@@ -470,33 +557,51 @@ impl Game<'_> {
             self.kinetic_hit_feedback(if own { OWN } else { id }, &kinetic, [at.x, at.y, at.z]);
         }
     }
+}
 
-    /// Synchronize look rotation before sending a spear jab so the server
-    /// raycasts along the player's updated look direction.
-    pub(in crate::game) fn remote_sync_look(&mut self) {
-        let (yaw, pitch) = (self.yaw, self.pitch);
-        let (riding, controls) = (self.riding.is_some(), self.controls_camera());
-        if let Some(p) = self.player.as_ref()
-            && let Some(r) = self.remote.as_mut()
-        {
-            let pos = [p.position.x, p.position.y, p.position.z];
-            let (g, c) = (p.ground.on_ground, p.collision.horizontal);
-            let pkt = if riding {
-                Some(horizon_protocol::packets::play::Serverbound::MovePlayerRot(
-                    horizon_protocol::packets::play::MovePlayerRot {
-                        yaw,
-                        pitch,
-                        flags: u8::from(g) | u8::from(c) << 1,
-                    },
-                ))
-            } else if controls {
-                r.position_sender.update(pos, (yaw, pitch), g, c)
-            } else {
-                None
-            };
-            if let Some(pkt) = pkt {
-                r.session.send(pkt);
-            }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use horizon_client::motion::PlayerMotion;
+
+    /// `Player.stabAttack` on a riding mob: a type in
+    /// `#cannot_be_dismounted_by_item_usage` keeps its vehicle while the
+    /// damage and the knockback still land; a type outside it is dismounted.
+    #[test]
+    #[ignore = "daily"]
+    fn a_players_spear_stab_keeps_an_immune_rider_mounted() {
+        let mut resources = None;
+        let mut game = crate::game::native_machines::tests::server_game(&mut resources);
+        game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
+        game.yaw = 0.0;
+        for immune in [true, false] {
+            let base = game.res.mob_types().get("minecraft:cow").unwrap();
+            let mut kind = (**base).clone();
+            kind.flags.cannot_be_dismounted_by_item_usage = immune;
+            let kind = std::sync::Arc::new(kind);
+            let at = Vec3::new(0.5, 64.0, 0.5);
+            let vehicle = Mob::new(2, kind.clone(), at, 0.0);
+            let mut rider = Mob::new(3, kind, at, 0.0);
+            rider.extra.mount = Some(2);
+            game.mobs = [vehicle, rider].into_iter().collect();
+            let health = game.mobs[1].health;
+            let affected = game.stab_mob(1, 2.0, true, true, true);
+            assert!(affected, "immune={immune}");
+            assert!(
+                game.mobs[1].health < health,
+                "the damage lands, immune={immune}"
+            );
+            let v = game.mobs[1].velocity;
+            assert_ne!(
+                (v.x, v.y, v.z),
+                (0.0, 0.0, 0.0),
+                "the knockback lands, immune={immune}"
+            );
+            assert_eq!(
+                game.mobs[1].extra.mount,
+                immune.then_some(2),
+                "immune={immune}"
+            );
         }
     }
 }

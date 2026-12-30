@@ -136,6 +136,39 @@ add_case('unrelated_fields', {}, {'type': 'minecraft:all_of', 'terms': [],
 # Setting a container's future loot table binds a holder but does not invoke it during validation.
 add_case('deferred_loot_reference', {
     'loot_table/table': {'modifier': {'type': 'minecraft:set_loot_table', 'loot_table_id': 'prg:table'}}})
+add_case('bad_recipe_items', {
+    'recipe/bad_input': {'type': 'minecraft:crafting_shapeless', 'ingredients': ['prg:missing_item'],
+                         'result': 'minecraft:stick'},
+    'recipe/bad_ingredient': {'type': 'minecraft:crafting_shapeless', 'ingredients': [42],
+                              'result': 'minecraft:stick'},
+    'recipe/empty_direct': {'type': 'minecraft:crafting_shapeless', 'ingredients': [[]],
+                            'result': 'minecraft:stick'},
+    'recipe/legacy_item': {'type': 'minecraft:crafting_shapeless', 'ingredients': [{'item': 'stone'}],
+                           'result': 'minecraft:stick'},
+    'recipe/bad_key': {'type': 'minecraft:crafting_shaped', 'pattern': ['A'], 'key': {},
+                       'result': 'minecraft:stick'},
+    'recipe/unused_key': {'type': 'minecraft:crafting_shaped', 'pattern': ['A'],
+                          'key': {'A': 'stone', 'B': 'dirt'}, 'result': 'minecraft:stick'},
+    'recipe/empty_pattern': {'type': 'minecraft:crafting_shaped', 'pattern': [' '], 'key': {},
+                             'result': 'minecraft:stick'},
+    'recipe/bad_output': {'type': 'minecraft:stonecutting', 'ingredient': 'minecraft:stone',
+                          'result': {'id': 'prg:missing_result'}},
+    'recipe/bad_patch': {'type': 'minecraft:smelting', 'ingredient': 'minecraft:stone',
+                         'result': {'id': 'minecraft:stick', 'components': {'!minecraft:map_post_processing': {}}}},
+})
+add_case('broken_registries', {
+    'loot_table/bad_pool': {'pools': [{'rolls': 1}]},
+    'predicate/bad_predicate': {'type': 'prg:no_such_condition'},
+    'context_float_provider/bad_float': {'type': 'uniform', 'min': 0},
+    'context_int_provider/bad_int': [],
+    'item_modifier/bad_modifier': {'type': 'set_count'},
+    'slot_source/bad_slot': {'type': 'prg:no_such_slot'},
+    'advancement/bad_criteria': {'criteria': {}},
+    'recipe/bad_input': EXTRA_FILES['bad_recipe_items']['data/prg/recipe/bad_input.json'],
+})
+add_case('soft_skips', {'loot_table/lenient_type': {'type': 'prg:not_a_context'},
+                        'recipe/InvalidName': {'type': 'prg:absent'}})
+VALID_CASES.add('soft_skips')
 # Commands for a Ready server; the last one says the marker only when the reference evaluates true.
 SERVICE = ['datapack list enabled', 'execute if predicate prg:target run say PRG_TARGET_TRUE',
            'execute if predicate prg:ref run say PRG_REF_TRUE', 'say PRG_SERVICE_END']
@@ -234,9 +267,9 @@ def run(kind, case, parent, binary, timeout, reload=False):
     (game / 'server.properties').write_text(''.join(f'{k}={v}\n' for k, v in props.items()))
     (game / 'eula.txt').write_text('eula=true\n')
     java = shutil.which('java')
-    command = ([java, '-Xms256M', '-Xmx2G', '-jar', str(ROOT / '.local/minecraft/26.3/jars/server.jar'), '--nogui']
+    command = ([java, '-Xms256M', '-Xmx2G', '-jar', str(lab.GAME / 'jars/server.jar'), '--nogui']
                if kind == 'java' else
-               [str(binary), '--resources', str(ROOT / '.local/horizon-client/26.3'), '--dedicated', '--nogui'])
+               [str(binary), '--resources', str(lab.RESOURCES), '--dedicated', '--nogui'])
     env = lab.game_env(HORIZON_HOME=out / 'homes/horizon', HORIZON_LAUNCHER_HOME=out / 'homes/launcher',
                        XDG_DATA_HOME=out / 'homes/xdg-data', XDG_CONFIG_HOME=out / 'homes/xdg-config')
     start = time.monotonic()
@@ -340,8 +373,8 @@ def run_integrated(case, parent, binary, timeout):
         XDG_DATA_HOME=out / 'homes/xdg-data', XDG_CONFIG_HOME=out / 'homes/xdg-config',
         HORIZON_COMMAND_SCRIPT=script, HORIZON_COMMAND_OUTPUT=result,
         HORIZON_API_DISCOVERY='http://127.0.0.1:9/', HORIZON_PLAYER_NAME='PredicateProbe',
-        HORIZON_HARNESS_LOADED_FIXTURE='1', HORIZON_HARNESS_TIMEOUT=str(int(timeout)))
-    command = [str(binary), '--resources', str(ROOT / '.local/horizon-client/26.3'),
+        HORIZON_COMMAND_SIMULATION_DISTANCE='2', HORIZON_HARNESS_TIMEOUT=str(int(timeout)))
+    command = [str(binary), '--resources', str(lab.RESOURCES),
                '--world', 'prg', '--seed', '121', '--radius', '2', '--headless']
     with (out / 'server.log').open('w', encoding='utf-8') as log:
         completed = subprocess.run(command, cwd=game, env=env, stdout=log, stderr=subprocess.STDOUT,
@@ -368,6 +401,10 @@ DIAGNOSTICS = {
     'tag_missing': ['Unbound tags in registry ResourceKey[minecraft:root / minecraft:predicate]: [prg:none]'],
 }
 # A lone holder is reported as the list form's first element.
+DIAGNOSTICS['bad_recipe_items'] = ['bad_input', 'bad_output', 'bad_patch', 'bad_ingredient',
+                                   'bad_key', 'unused_key', 'empty_pattern', 'empty_direct', 'legacy_item']
+DIAGNOSTICS['broken_registries'] = ['bad_pool', 'bad_predicate', 'bad_float', 'bad_int',
+                                     'bad_modifier', 'bad_slot', 'bad_criteria', 'bad_input']
 DIAGNOSTICS['single_missing'] = DIAGNOSTICS['missing']
 DIAGNOSTICS['single_cycle'] = DIAGNOSTICS['cycle']
 for _case in ('loot_condition_missing', 'loot_inline_missing', 'modifier_condition_missing',

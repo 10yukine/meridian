@@ -1,4 +1,4 @@
-use crate::{Account, account, ely, valid_offline_name};
+use crate::{Account, AccountDetails, account, ely, valid_offline_name};
 use std::{
     fs,
     io::{self, Write},
@@ -51,6 +51,20 @@ impl Remembered {
         }
     }
 
+    /// Project the saved profile identifiers only; never read credentials or start a restore.
+    pub(super) fn account_details(&self) -> AccountDetails {
+        let mut details = AccountDetails::from(self.account());
+        let provider_uuid = match self {
+            Self::Microsoft { profile, .. } => profile.as_ref().map(|p| p.uuid.as_str()),
+            Self::Ely(session) => Some(session.uuid()),
+            Self::Offline { .. } => None,
+        };
+        if let Some(uuid) = provider_uuid {
+            details.uuid = canonical_profile_uuid(uuid);
+        }
+        details
+    }
+
     pub(super) fn same_player(&self, other: &Self) -> bool {
         match (self, other) {
             (
@@ -65,6 +79,25 @@ impl Remembered {
             _ => self.account() == other.account(),
         }
     }
+}
+
+pub(crate) fn canonical_profile_uuid(text: &str) -> Option<String> {
+    let dashed = match text.len() {
+        32 => false,
+        36 => true,
+        _ => return None,
+    };
+    let mut uuid = 0_u128;
+    for (i, byte) in text.bytes().enumerate() {
+        if dashed && matches!(i, 8 | 13 | 18 | 23) {
+            if byte != b'-' {
+                return None;
+            }
+        } else {
+            uuid = (uuid << 4) | u128::from(char::from(byte).to_digit(16)?);
+        }
+    }
+    (uuid != 0).then(|| horizon_protocol::crypto::uuid_string(uuid))
 }
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -146,6 +179,58 @@ impl Shelf {
             let _ = remove_if_present(&temp);
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod account_detail_tests {
+    use super::*;
+    use crate::LoginMethod;
+
+    #[test]
+    fn provider_identifiers_are_validated_and_canonical() {
+        const UUID: &str = "069a79f4-44e9-4726-a5be-fca90e38aaf5";
+        for valid in ["069A79F444E94726A5BEFCA90E38AAF5", UUID] {
+            assert_eq!(canonical_profile_uuid(valid).as_deref(), Some(UUID));
+        }
+        for bad in [
+            "00000000000000000000000000000000",
+            "069a79f44-4e9-4726-a5be-fca90e38aaf5",
+            "069a79f444e94726a5befca90e38aag5",
+            " 069a79f444e94726a5befca90e38aaf5",
+            "+69a79f444e94726a5befca90e38aaf5",
+        ] {
+            assert!(canonical_profile_uuid(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn current_provider_details_do_not_guess_or_mix_identifier_sources() {
+        let microsoft = |profile| Remembered::Microsoft {
+            profile,
+            refresh_token: String::new(),
+        };
+        let details = microsoft(None).account_details();
+        assert_eq!(details.login_method, LoginMethod::Microsoft);
+        assert_eq!((details.player_name, details.uuid), (None, None));
+
+        let prof = account::Account {
+            name: "Example".into(),
+            uuid: "069a79f444e94726a5befca90e38aaf5".into(),
+            skin: None,
+            cape: None,
+        };
+        let details = microsoft(Some(prof)).account_details();
+        assert_eq!(details.player_name.as_deref(), Some("Example"));
+        assert_eq!(details.uuid.as_deref(), Some("069a79f4-44e9-4726-a5be-fca90e38aaf5"));
+
+        let ely = serde_json::from_str(
+            r#"{"name":"Example","uuid":"550e8400e29b41d4a716446655440000","token":"","client":""}"#,
+        )
+        .unwrap();
+        let details = Remembered::Ely(ely).account_details();
+        assert_eq!(details.login_method, LoginMethod::ElyBy);
+        assert_eq!(details.uuid.as_deref(), Some("550e8400-e29b-41d4-a716-446655440000"));
     }
 }
 

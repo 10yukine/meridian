@@ -72,15 +72,20 @@ fn update_kv_file(
 
 /// Reads `GameOptions` for `profile_home`. Missing files or keys fall back to defaults.
 pub fn load(profile_home: &Path) -> GameOptions {
-    let extras = fs::read_to_string(profile_home.join(EXTRAS_FILE))
-        .map(|s| parse_kv(&s))
-        .unwrap_or_default();
-    let graphics = fs::read_to_string(profile_home.join(GRAPHICS_FILE))
-        .map(|s| parse_kv(&s))
-        .unwrap_or_default();
-    let options = fs::read_to_string(profile_home.join(OPTIONS_FILE))
-        .map(|s| parse_kv(&s))
-        .unwrap_or_default();
+    load_inheriting(profile_home, profile_home)
+}
+
+/// [`load`] for a profile that may not have been played: a file it lacks reads as Vanilla's (in
+/// `vanilla_home`), which it gets a copy of (`launch::inherit_settings`).
+pub(crate) fn load_inheriting(profile_home: &Path, vanilla_home: &Path) -> GameOptions {
+    let read = |file: &str| {
+        let own = profile_home.join(file);
+        let path = if own.exists() { own } else { vanilla_home.join(file) };
+        fs::read_to_string(path).map(|s| parse_kv(&s)).unwrap_or_default()
+    };
+    let extras = read(EXTRAS_FILE);
+    let graphics = read(GRAPHICS_FILE);
+    let options = read(OPTIONS_FILE);
 
     let lod = find_val(&graphics, "lodDistance")
         .and_then(|v| v.parse::<u32>().ok())
