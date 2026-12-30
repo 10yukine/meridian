@@ -27,7 +27,6 @@ def corpus():
     def f32(v): return struct.pack('>f', float(v)).hex()
     def f64(v): return struct.pack('>d', float(v)).hex()
     def box(values): return [f64(v) for v in values]
-    step = [1.0 / 3.0, 0.25, 0.5, 0.75, 1.0]
     unit = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
     offsets = [[0, 0, 0], [-17, -64, 30000000], [2147483647, -2147483648, -2147483648]]
     faces = [0, 1, 2, 3, 4, 5]
@@ -149,10 +148,10 @@ def main():
     inputs.write_text(''.join(json.dumps(value, separators=(',', ':')) + '\n' for value in fixtures), encoding='utf-8')
     fixture_paths = [inputs]
     tested_fixtures = base.source_hashes(fixture_paths)
-    run(['cargo', 'build', '--release', '-p', 'horizon-world', '--example', 'world_probe'], 'compile-rust')
+    run(['cargo', 'build', '--profile', 'fast', '-p', 'horizon-world', '--example', 'world_probe'], 'compile-rust')
     metadata = json.loads(subprocess.check_output(
         ['cargo', 'metadata', '--no-deps', '--format-version', '1'], cwd=lab.ROOT, text=True))
-    binary = Path(metadata['target_directory']) / 'release/examples' / ('world_probe.exe' if os.name == 'nt' else 'world_probe')
+    binary = Path(metadata['target_directory']) / 'fast/examples' / ('world_probe.exe' if os.name == 'nt' else 'world_probe')
     run([binary, 'piston_push_fixture', build], 'rust')
     references = []
     for side, jar in jars.items():

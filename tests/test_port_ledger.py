@@ -1,3 +1,4 @@
+import contextlib
 import io
 import json
 import os
@@ -19,6 +20,14 @@ except ImportError:  # unittest discover -s tests imports this module at top lev
 from tools import port_ledger
 
 SCRIPT = Path(port_ledger.__file__).resolve()
+
+
+def setUpModule():
+    """The builds here keep what they parse in their own output folder, whatever the caller's environment says."""
+    environment = mock.patch.dict(os.environ)
+    environment.start()
+    unittest.addModuleCleanup(environment.stop)
+    os.environ.pop("PORT_LEDGER_PARSED", None)
 
 
 def class_bytes(name: str, parent: str, fields: tuple[str, ...] = (), methods: tuple[str, ...] = ()) -> bytes:
@@ -105,6 +114,107 @@ class PortLedgerJarOnlyTests(unittest.TestCase):
                         self.assertNotIn("Child.sourceOnly", stale)
                         self.assertNotIn("Child.tick", stale)
                         self.assertIn("Child.missing", stale)
+
+
+class PortLedgerParsedStoreTests(unittest.TestCase):
+    """A rebuild parses only the files whose content changed, and gives what a build from nothing gives."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.files = ["crates/example/src/a.rs", "crates/example/src/b.rs"]
+        self.write(self.files[0], "/// Thing.tick\nfn tick() { helper(); }\n")
+        self.write(self.files[1], "fn helper() {}\n")
+        self.write("sources/net/minecraft/test/Thing.java",
+                   "package net.minecraft.test;\n"
+                   "public class Thing { void tick() { int a = 1; } void other() { int b = 2; } }\n")
+
+    def write(self, path, text):
+        path = self.root / path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def build(self, out="output", before_parse=lambda path: None):
+        """The ledger, and the Rust files this build parsed."""
+        read = []
+        parse = port_ledger.parse_rust
+
+        def parse_rust(path):
+            read.append(path)
+            before_parse(path)
+            return parse(path)
+
+        out = self.root / out
+        with mock.patch.multiple(port_ledger, ROOT=self.root, OUT=out, LEDGER=out / "ledger.json",
+                                 MAP_DIR=self.root / "maps", ORACLE_DIR=self.root / "oracles",
+                                 ProcessPoolExecutor=ThreadPoolExecutor, parse_rust=parse_rust), \
+                mock.patch.object(port_ledger, "rust_files", return_value=list(self.files)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            port_ledger.build([str(self.root / "sources")], [], 1)
+        return json.loads((out / "ledger.json").read_text()), read
+
+    def test_only_changed_files_are_parsed_again(self):
+        first, read = self.build()
+        self.assertEqual(read, self.files)
+        again, read = self.build()
+        self.assertEqual((again, read), (first, []))
+        self.write(self.files[1], "\n\n/// Thing.other\nfn other() {}\n")
+        changed, read = self.build()
+        self.assertEqual(read, [self.files[1]])
+        self.assertIn("net/minecraft/test/Thing#other", changed["ported"])
+        self.assertEqual(changed, self.build("fresh")[0])
+
+    def test_a_failed_parse_is_retried_after_the_file_is_readable_again(self):
+        with mock.patch.object(port_ledger, "parse_java", return_value=port_ledger.ParseFailure()):
+            failed, _ = self.build()
+        retry, read = self.build()
+        self.assertEqual(read, [])  # Rust stayed warm. The Java file had to be parsed again.
+        self.assertEqual(retry, self.build("fresh")[0])
+        self.assertNotEqual(failed, retry)
+
+    def test_removed_and_renamed_files_leave_nothing_behind(self):
+        self.build()
+        self.files = ["crates/example/tests/a.rs"]
+        self.write(self.files[0], (self.root / "crates/example/src/a.rs").read_text())
+        moved, read = self.build()
+        self.assertEqual(read, self.files)  # the same text under another path is another result
+        self.assertEqual({fn["file"] for fn in moved["fns"]}, set(self.files))
+        self.assertEqual(moved, self.build("fresh")[0])
+
+    def test_a_file_saved_during_the_build_is_not_kept_under_its_old_content(self):
+        before = (self.root / self.files[1]).read_text()
+
+        def save(path):
+            if path == self.files[1]:
+                self.write(path, "/// Thing.other\nfn other() {}\n")
+
+        self.build(before_parse=save)
+        self.write(self.files[1], before)
+        again, read = self.build()
+        self.assertEqual(read, [self.files[1]])
+        self.assertEqual(again, self.build("fresh")[0])
+
+    def test_a_store_that_cannot_be_replaced_does_not_stop_the_build(self):
+        with mock.patch.object(port_ledger.os, "replace", side_effect=PermissionError("in use")), \
+                contextlib.redirect_stderr(io.StringIO()) as errors:
+            built, _ = self.build()
+        self.assertIn("in use", errors.getvalue())
+        self.assertEqual(list((self.root / "output/parsed").iterdir()), [])
+        self.assertEqual(built, self.build("fresh")[0])
+
+    def test_a_damaged_store_or_another_parser_starts_over(self):
+        first, _ = self.build()
+        store = self.root / "output/parsed/rust.pickle"
+        intact = store.read_bytes()
+        too_long = bytearray(intact)
+        too_long[10] |= 0x80  # a frame length no file can have: OverflowError
+        for damaged in (intact[:40], bytes(too_long), b"", b"not a pickle"):
+            with self.subTest(damaged=damaged[:12]):
+                store.write_bytes(damaged)
+                self.assertEqual(self.build(), (first, self.files))
+        with mock.patch.object(port_ledger, "parser_digest", return_value=["another"]):
+            self.assertEqual(self.build(), (first, self.files))
 
 
 class PortLedgerStaleScanTests(unittest.TestCase):
@@ -288,14 +398,54 @@ class PortLedgerFixTests(unittest.TestCase):
             rust.write_text("fn newport() {}\nfn second() {}\n", encoding="utf-8")
             replies = [subprocess.CompletedProcess([], 0, stdout="base\n", stderr=""),
                        subprocess.CompletedProcess([], 0, stdout="", stderr=""),
-                       subprocess.CompletedProcess([], 0, stdout="crates/newport.rs\n", stderr="")]
+                       subprocess.CompletedProcess([], 0, stdout="crates/newport.rs\0", stderr="")]
             with mock.patch.object(port_ledger, "ROOT", root), \
-                    mock.patch.object(port_ledger.subprocess, "run", side_effect=replies) as run:
+                    mock.patch.object(port_ledger.subprocess, "run", side_effect=replies):
                 mb, ranges = port_ledger.changed_ranges("main")
             self.assertEqual(mb, "base")
             self.assertEqual(ranges["crates/newport.rs"], [(1, 2)])
-            self.assertEqual([c.args[0][:2] for c in run.call_args_list],
-                             [["git", "merge-base"], ["git", "diff"], ["git", "ls-files"]])
+
+    def test_changed_ranges_keeps_utf8_paths_and_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tracked = "crates/example/src/caf\u00e9 part.rs"
+            untracked = "crates/example/src/th\u00e9 part.rs"
+            rust = root / tracked
+            rust.parent.mkdir(parents=True)
+            rust.write_text("pub fn entry() {}\n", encoding="utf-8")
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "add", "--", "crates"], cwd=root, check=True)
+            subprocess.run(["git", "-c", "user.name=Ledger test", "-c", "user.email=test@example.test",
+                            "commit", "--no-gpg-sign", "-qm", "Initial source"], cwd=root, check=True)
+            rust.write_text("/// \u00dd\npub fn entry() {}\n", encoding="utf-8")
+            (root / untracked).write_text("pub fn first() {}\npub fn second() {}\n", encoding="utf-8")
+
+            mapping = root / "map.tsv"
+            mapping.write_text(f"Example.entry\tport\t{tracked}::entry\n", encoding="utf-8")
+            env = dict(os.environ, PORT_LEDGER_ROOT=str(root))
+            script = (
+                'import json; from tools import port_ledger as p; '
+                'files = p.rust_files(); ranges = p.changed_ranges("HEAD")[1]; '
+                'parsed = p.parse_rust(files[0]); '
+                'mapped = p.check_port_map_rust([p.ROOT / "map.tsv"], jobs=1); '
+                'print(json.dumps([files, ranges, parsed["file"], '
+                '[f["name"] for f in parsed["fns"]], mapped["errors"]]))'
+            )
+            # Preserve the C-locale test even when the new path fixture contains Unicode.
+            locales = ([{"PYTHONUTF8": "0"}] if os.name == "nt" else [
+                {"PYTHONUTF8": "1"},
+                {"PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0", "LC_ALL": "C"},
+            ])
+            for locale in locales:
+                with self.subTest(locale=locale):
+                    done = subprocess.run([sys.executable, "-c", script], cwd=SCRIPT.parents[1],
+                                          env=dict(env, **locale), capture_output=True,
+                                          encoding="utf-8", errors="replace")
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.assertEqual(json.loads(done.stdout), [
+                        [tracked], {tracked: [[1, 1]], untracked: [[1, 2]]},
+                        tracked, ["entry"], [],
+                    ])
 
     def test_diff_ledgers_reports_removed_method(self):
         cls, k = "a/b/C", "a/b/C#m"
@@ -304,6 +454,93 @@ class PortLedgerFixTests(unittest.TestCase):
         result = port_ledger.diff_ledgers(old, self.ledger())
         self.assertEqual(result["lost"], ["C.m: ported -> missing"])
         self.assertEqual(result["newly found"], [])
+
+
+class PortLedgerMapRustCheckTests(unittest.TestCase):
+    """Standalone `map-check --rust-only`: moved fns fail, repointed pass, baseline warns and only shrinks."""
+
+    @staticmethod
+    def run_rust_check(root, *args):
+        env = dict(os.environ, PORT_LEDGER_ROOT=str(root), PORT_LEDGER_OUT=str(root / "no-ledger"))
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), "map-check", "--rust-only", *args],
+            cwd=root, env=env, capture_output=True, text=True, timeout=60,
+        )
+
+    def test_moved_function_fails_and_repointed_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old_rs = root / "crates/demo/src/old.rs"
+            new_rs = root / "crates/demo/src/new.rs"
+            old_rs.parent.mkdir(parents=True)
+            old_rs.write_text("pub fn still_here() {}\n", encoding="utf-8")
+            new_rs.write_text(
+                "pub struct Widget;\n"
+                "#[allow(dead_code)]\n"
+                "impl Widget {\n"
+                "    pub fn moved_fn(&self) {}\n"
+                "}\n"
+                "pub trait WidgetExt {\n"
+                "    fn ext_fn(&self);\n"
+                "}\n"
+                "impl WidgetExt for Widget {\n"
+                "    fn ext_fn(&self) {}\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            tsv = root / "tools/port_map/batch.tsv"
+            tsv.parent.mkdir(parents=True)
+            tsv.write_text("Foo.bar\tport\tcrates/demo/src/old.rs::Widget::moved_fn\tredirect\n", encoding="utf-8")
+
+            failed = self.run_rust_check(root)
+            self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+            self.assertIn("no fn moved_fn in crates/demo/src/old.rs", failed.stderr)
+
+            # Wrong owner on the new file also fails.
+            tsv.write_text("Foo.bar\tport\tcrates/demo/src/new.rs::Wrong::moved_fn\tredirect\n", encoding="utf-8")
+            wrong_owner = self.run_rust_check(root)
+            self.assertEqual(wrong_owner.returncode, 1, wrong_owner.stdout + wrong_owner.stderr)
+            self.assertIn("no fn Wrong::moved_fn", wrong_owner.stderr)
+
+            # Repointed to the defining file (with impl type, trait name, or omitted owner) passes.
+            tsv.write_text(
+                "Foo.bar\tport\tcrates/demo/src/new.rs::Widget::moved_fn\timpl type\n"
+                "Foo.baz\tinline\tcrates/demo/src/new.rs::moved_fn\tomitted owner\n"
+                "Foo.ext\tport\tcrates/demo/src/new.rs::WidgetExt::ext_fn\ttrait owner\n"
+                "Foo\thome\tcrates/demo/src/new.rs\thome file\n",
+                encoding="utf-8",
+            )
+            passed = self.run_rust_check(root)
+            self.assertEqual(passed.returncode, 0, passed.stdout + passed.stderr)
+            self.assertIn("0 errors", passed.stdout)
+
+    def test_baseline_row_warns_and_stale_baseline_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rs = root / "crates/demo/src/lib.rs"
+            rs.parent.mkdir(parents=True)
+            rs.write_text("pub fn real_fn() {}\n", encoding="utf-8")
+            tsv = root / "tools/port_map/batch.tsv"
+            tsv.parent.mkdir(parents=True)
+            tsv.write_text("Foo.moved\tport\tcrates/demo/src/lib.rs::gone_fn\tstale\n", encoding="utf-8")
+            baseline = root / "tools/port_map/known-stale.txt"
+            baseline.write_text("tools/port_map/batch.tsv\tFoo.moved\tcrates/demo/src/lib.rs::gone_fn\n", encoding="utf-8")
+
+            warned = self.run_rust_check(root)
+            self.assertEqual(warned.returncode, 0, warned.stdout + warned.stderr)
+            self.assertIn("warning:", warned.stderr)
+            self.assertIn("1 known-stale warnings", warned.stdout)
+
+            # Once the row is fixed, the baseline entry is stale and fails so the list only shrinks.
+            rs.write_text("pub fn real_fn() {}\npub fn gone_fn() {}\n", encoding="utf-8")
+            stale = self.run_rust_check(root)
+            self.assertEqual(stale.returncode, 1, stale.stdout + stale.stderr)
+            self.assertIn("stale baseline entry", stale.stderr)
+
+    def test_repo_port_map_passes_rust_only_check(self):
+        repo_root = Path(port_ledger.__file__).resolve().parents[1]
+        done = self.run_rust_check(repo_root)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
 
 if __name__ == "__main__":

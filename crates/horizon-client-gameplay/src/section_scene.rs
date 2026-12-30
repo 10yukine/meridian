@@ -1,7 +1,10 @@
 //! The world, renderer and mesher state a section-readiness test reads, borrowed field by field.
 use crate::occlusion_culling::opaque;
 use horizon_client::{
-    blocks::BlockFacts, gfx::Renderer, mesher::SectionMesh, streaming::Streaming, world::World,
+    blocks::BlockFacts,
+    gfx::Renderer,
+    streaming::{PendingUploads, Streaming},
+    world::World,
 };
 
 #[derive(Clone, Copy)]
@@ -10,13 +13,18 @@ pub struct SectionScene<'a> {
     pub facts: &'a BlockFacts,
     pub renderer: Option<&'a Renderer>,
     pub streaming: &'a Streaming,
-    pub pending_uploads: &'a [((i32, i32, i32), SectionMesh)],
+    pub pending_uploads: &'a PendingUploads,
 }
 
 impl SectionScene<'_> {
     /// An opaque block whose section has a settled mesh, so it can hide what is behind it.
-    pub fn occluder_ready(&self, pos: [i32; 3]) -> bool {
-        let state = self.world.block(pos[0], pos[1], pos[2]);
+    /// `GHOSTS`: the world has ghost blocks, asked once before the loop that calls this.
+    pub fn occluder_ready<const GHOSTS: bool>(&self, pos: [i32; 3]) -> bool {
+        let state = if GHOSTS {
+            self.world.drawn_block(pos[0], pos[1], pos[2])
+        } else {
+            self.world.block(pos[0], pos[1], pos[2])
+        };
         if !opaque(self.facts.get(state)) {
             return false;
         }
@@ -32,6 +40,6 @@ impl SectionScene<'_> {
             .is_some_and(|renderer| renderer.has_section(section))
             && !self.world.dirty_sections.contains(&section)
             && !self.streaming.is_meshing(section)
-            && !self.pending_uploads.iter().any(|(key, _)| *key == section)
+            && !self.pending_uploads.contains(&section)
     }
 }

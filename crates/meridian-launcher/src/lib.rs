@@ -15,6 +15,43 @@ pub enum Account {
     Offline { name: String },
 }
 
+/// Sign-in provider for the current account. This does not identify an e-mail address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoginMethod {
+    Microsoft,
+    ElyBy,
+    Offline,
+}
+
+/// A local snapshot of the current player's non-secret identity, for Account settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountDetails {
+    pub login_method: LoginMethod,
+    /// A validated player name; never a sign-in name, address, or provider fallback label.
+    pub player_name: Option<String>,
+    /// Lower-case dashed UUID. This is the Minecraft profile ID for Microsoft, the Ely.by
+    /// profile ID for Ely.by, or Minecraft's locally derived OfflinePlayer UUID for Offline.
+    pub uuid: Option<String>,
+}
+
+impl From<Account> for AccountDetails {
+    fn from(account: Account) -> Self {
+        let (login_method, name) = match account {
+            Account::Microsoft { name } => (LoginMethod::Microsoft, name),
+            Account::Ely { name } => (LoginMethod::ElyBy, name),
+            Account::Offline { name } => (LoginMethod::Offline, name),
+        };
+        let player_name = valid_offline_name(&name).then_some(name);
+        let uuid = if login_method == LoginMethod::Offline {
+            use horizon_protocol::crypto::{offline_uuid, uuid_string};
+            player_name.as_deref().map(|name| uuid_string(offline_uuid(name)))
+        } else {
+            None
+        };
+        Self { login_method, player_name, uuid }
+    }
+}
+
 /// Meridian's release version. The Android APK's versionName must match it (Build-Apk.ps1 checks).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -90,13 +127,36 @@ pub enum Setup {
     Ready,
 }
 
+/// A real in-progress game-file transfer. Pausing acknowledges only after
+/// admitted chunks finish; Paused means byte accounting is stationary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetupDownload { Downloading, Pausing, Paused }
+
 /// The profile with no modpack. It plays in the game root itself, so worlds made before profiles
 /// existed stay where they were.
 pub const VANILLA: &str = "vanilla";
 
+/// Profile behavior is independent of its stable owner id. Old non-root entries are Modded,
+/// even if no modules have been installed. The root Vanilla singleton remains special by id.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileKind {
+    #[default]
+    Modded,
+    Vanilla,
+}
+
+impl ProfileKind {
+    pub fn is_vanilla(self) -> bool { self == Self::Vanilla }
+    pub(crate) fn is_modded(&self) -> bool { *self == Self::Modded }
+}
+
+/// Fixed reason used by the UI and both package import paths.
+pub const NAMED_VANILLA_MODS: &str = "Named Vanilla profiles cannot use external mods.";
+
 /// A profile, as PC launchers' installations: a game folder of its own (worlds, settings, mods)
-/// played with a modpack (Horizon's `.hpack`), or with none for [`VANILLA`]. Horizon only runs
-/// 26.3, so profiles differ by their mods, not by version.
+/// played with a modpack (Horizon's `.hpack`), or with none for [`VANILLA`], in the Minecraft
+/// version chosen when it was made ([`engines`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Profile {
     /// Stable id: [`VANILLA`], or the folder name under `profiles/` (see [`profile_dir`]).
@@ -110,6 +170,8 @@ pub struct Profile {
     /// Worlds in its own folder (worlds are separate per profile).
     pub worlds: usize,
     pub state: ProfileState,
+    /// The Minecraft version it plays.
+    pub game: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -362,7 +424,7 @@ pub enum SkinUpload {
 }
 
 /// A cape available on the signed-in Minecraft profile.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Cape {
     pub id: String,
     pub name: String,
@@ -414,6 +476,10 @@ impl GameSession {
 /// The launcher's backend, implemented by [`Real`].
 pub trait Backend: Send {
     fn account(&self) -> Option<Account>;
+    /// Current account's non-secret details. This reads local state only.
+    fn account_details(&self) -> Option<AccountDetails> {
+        self.account().map(AccountDetails::from)
+    }
     /// Starts Microsoft sign-in; [`Self::sign_in`] follows it.
     fn sign_in_microsoft(&mut self);
     /// Starts Ely.by sign-in on a worker. The password and optional OTP
@@ -441,6 +507,9 @@ pub trait Backend: Send {
         false
     }
     fn setup(&self) -> Setup;
+    /// Readiness to launch is separate from the last setup job's result. The raw setup
+    /// state still owns the progress, error, retry and cancellation UI.
+    fn launch_setup<'a>(&self, setup: &'a Setup) -> &'a Setup { setup }
     /// Starts warming the platform runtime (for example, Android OpenJDK) in the background
     /// before Install is tapped.
     fn warm_runtime(&self) {}
@@ -451,6 +520,9 @@ pub trait Backend: Send {
     /// Starts setup, or retries it after a failure.
     fn start_setup(&mut self);
     fn cancel_setup(&mut self);
+    fn setup_download(&self) -> Option<SetupDownload> { None }
+    fn set_setup_download_paused(&mut self, _paused: bool) -> bool { false }
+
     /// The bytes [`Self::free_space`] would free: what only installing the game uses (Mojang's
     /// downloads and the Java that prepares them), which playing never reads. `None` while it
     /// is being measured.
@@ -501,6 +573,11 @@ pub trait Backend: Send {
     /// The account's six saved skin slots on Skins.
     fn skin_slots(&self, _account: &Account) -> [Option<SkinSlot>; SKIN_SLOTS] {
         std::array::from_fn(|_| None)
+    }
+    /// Android's saved arm preference. Never equips a preview, imports a new PNG,
+    /// or publishes to a remote account. The worn model is staged for the next Play.
+    fn set_saved_skin_model(&mut self, _owner: &Account, _slot: usize, _slim: bool) -> Result<(), String> {
+        Err("Skin model could not be saved.".into())
     }
     /// Keeps `png` and `slim` in `slot` (0..6) for the active account and puts it on
     /// ([`Self::use_skin`]).
@@ -557,10 +634,46 @@ pub trait Backend: Send {
             size: 0,
             worlds: 0,
             state: ProfileState::Installed,
+            game: engines::MAIN.into(),
         }]
+    }
+    /// The saved kind. Backends without named Vanilla retain existing profile behavior.
+    fn profile_kind(&self, id: &str) -> ProfileKind {
+        if id == VANILLA { ProfileKind::Vanilla } else { ProfileKind::Modded }
+    }
+    fn profile_is_named_vanilla(&self, id: &str) -> bool {
+        id != VANILLA && self.profile_kind(id).is_vanilla()
+    }
+    /// The Minecraft version `id` plays.
+    fn profile_game(&self, id: &str) -> String {
+        self.profiles()
+            .into_iter()
+            .find(|profile| profile.id == id)
+            .map_or_else(|| engines::MAIN.into(), |profile| profile.game)
+    }
+    /// The games New profile can offer, newest first.
+    fn offered_games(&self) -> Vec<&'static str> {
+        vec![horizon_core::VANILLA_VERSION]
+    }
+    /// The launcher's own base files are in place and nothing is installing: its full atlas and
+    /// the game files it writes need them, whichever profile is selected.
+    fn main_files_ready(&self) -> bool {
+        matches!(self.launch_setup(&self.setup()), Setup::Ready)
+    }
+    /// Creates a separate named Vanilla owner, never the root instance or a modded substitute.
+    fn create_named_vanilla(&mut self, _name: &str, _game: &str) -> Result<String, String> {
+        Err("Named Vanilla profiles are unavailable in this launcher.".into())
     }
     /// Starts installing (or updating) a profile's modpack; [`Self::profiles`] follows it.
     fn install_profile(&mut self, _id: &str) {}
+    /// Recorded foreground gameplay in this profile. Never infer playtime from setup or last-played.
+    fn profile_playtime_seconds(&self, _id: &str) -> Option<u64> {
+        None
+    }
+    /// The profiles that have been played, latest first.
+    fn recently_played(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// The profile Play starts (in [`profile_dir`]).
     fn selected_profile(&self) -> String {
         VANILLA.into()
@@ -578,14 +691,29 @@ pub trait Backend: Send {
         Err("This profile can't be removed.".into())
     }
     /// Makes a profile named `name` (see [`valid_profile_name`]), from `preset`'s mods plus `mods`,
-    /// and returns its id ([`profile_id`]). It needs [`Self::install_profile`] before Play.
+    /// playing `game` (one of [`Self::offered_games`]), and returns its id ([`profile_id`]). It
+    /// needs [`Self::install_profile`] before Play.
     fn create_profile(
         &mut self,
         _name: &str,
         _preset: Option<&str>,
         _mods: &[String],
+        _game: &str,
     ) -> Result<String, String> {
         Err("Profiles are unavailable in this launcher.".into())
+    }
+    /// Produce a portable built-in settings recipe. Does not publish, launch, or copy files.
+    fn export_profile_recipe(&self, _id: &str) -> Result<profile_recipe::ProfileRecipe, String> {
+        Err("Profile recipes are unavailable in this launcher.".into())
+    }
+    /// After explicit confirmation, create a fresh local copy. Never activates an existing profile.
+    fn profile_recipe_copy_job(&self, _recipe: profile_recipe::ProfileRecipe)
+        -> Option<profile_recipe::CopyJob>
+    {
+        None
+    }
+    fn copy_profile_recipe(&mut self, _recipe: &profile_recipe::ProfileRecipe) -> Result<String, String> {
+        Err("Profile recipes are unavailable in this launcher.".into())
     }
     /// Renames a profile; its id and folder stay.
     fn rename_profile(&mut self, _id: &str, _name: &str) -> Result<(), String> {
@@ -620,6 +748,11 @@ pub trait Backend: Send {
         None
     }
 
+    /// Already available face pixels, without starting a cache fill or contacting a provider.
+    fn cached_player_head(&self, _account: &Account) -> Option<Head> {
+        None
+    }
+
     /// A profile's mods (none for Vanilla).
     fn mods(&self, _profile: &str) -> Vec<ProfileMod> {
         Vec::new()
@@ -629,8 +762,18 @@ pub trait Backend: Send {
     }
     /// Searches Horizon's mod registry; [`Self::mod_search`] follows it. Empty `query`: browse.
     fn search_mods(&mut self, _query: &str) {}
+    /// The game the mods search lists for: that of the profile being given mods.
+    fn set_search_game(&mut self, _game: &str) {}
+    /// That game, when the registry has loaded and holds no mods for it.
+    fn search_game_without_mods(&self) -> Option<String> {
+        None
+    }
     fn mod_search(&self) -> ModSearch {
         ModSearch::Idle
+    }
+    /// The exact registry project's published icon; no lookup by display title or local file.
+    fn registry_mod_icon(&self, _id: &str) -> Option<String> {
+        None
     }
     /// Adds a registry mod to a profile, switched on; the profile then needs installing again.
     fn add_mod(&mut self, _profile: &str, _id: &str) -> Result<(), String> {
@@ -674,6 +817,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn details_derive_only_offline_uuids_without_provider_metadata() {
+        let local = |name: &str| AccountDetails::from(Account::Offline { name: name.into() });
+        let steve = local("Steve");
+        assert_eq!(steve.login_method, LoginMethod::Offline);
+        assert_eq!(steve.player_name.as_deref(), Some("Steve"));
+        assert_eq!(steve.uuid.as_deref(), Some("5627dd98-e6be-3c21-b8a8-e92344183641"));
+        assert_ne!(local("steve").uuid, steve.uuid);
+
+        let invalid = local("not@a.player");
+        assert_eq!((invalid.player_name, invalid.uuid), (None, None));
+        for account in [Account::Microsoft { name: "Steve".into() }, Account::Ely { name: "Steve".into() }] {
+            assert_eq!(AccountDetails::from(account).uuid, None);
+        }
+    }
+
+    #[test]
     fn vanilla_plays_in_the_root_and_modpacks_in_their_own_folder() {
         let root = std::path::Path::new("game");
         assert_eq!(profile_dir(root, VANILLA), root);
@@ -711,19 +870,25 @@ mod tests {
 mod account;
 pub mod controls_art;
 pub mod desktop_picker;
+pub mod engines;
 pub mod diagnostics;
+mod download_gate;
 mod downloads;
 mod ely;
 pub mod files;
 pub mod game_settings;
 pub mod i18n;
 pub mod launch;
+#[cfg(any(target_os = "android", test))]
+pub mod playtime;
 mod mojang;
 pub mod native_mods;
+pub mod profile_art;
+pub mod profile_recipe;
 mod real;
 mod sources;
 pub mod update;
 
 pub use account::NOT_APPROVED;
 pub use i18n::{Language, LanguageDownload};
-pub use real::Real;
+pub use real::{Real, decode_picked_skin, engine_prepare};

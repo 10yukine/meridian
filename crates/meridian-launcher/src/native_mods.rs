@@ -440,6 +440,10 @@ fn import_native_bundle_for_build(
     apk_stamp: Option<&str>,
     expected_engine_id: Option<&str>,
 ) -> Result<NativeBuildRecord, String> {
+    let profile_id = profile_id(app_root, profile_home)?;
+    if crate::launch::stored_named_vanilla(app_root, &profile_id)? {
+        return Err(crate::NAMED_VANILLA_MODS.into());
+    }
     let meta =
         fs::metadata(bundle_path).map_err(|e| format!("Could not read native bundle: {e}"))?;
     if meta.len() > MAX_BUNDLE_BYTES {
@@ -448,7 +452,6 @@ fn import_native_bundle_for_build(
     let mut file =
         File::open(bundle_path).map_err(|e| format!("Could not open native bundle: {e}"))?;
     let bundle_digest = trusted_bundle_digest(&mut file, app_root)?;
-    let profile_id = profile_id(app_root, profile_home)?;
     let mut archive = ZipArchive::new(BufReader::new(file))
         .map_err(|e| format!("Invalid native bundle ZIP: {e}"))?;
 

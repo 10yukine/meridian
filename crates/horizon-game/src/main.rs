@@ -9,6 +9,8 @@ static GAME_IDENTITY: [u8; horizon_mod_package::game_identity::MARK.len()] =
 fn main() {
     horizon_guest_stack::run_main(|| {
         std::hint::black_box(&GAME_IDENTITY);
+        // Horizon's mark in this executable's windows, as `horizon-official` gives it.
+        horizon_game::set_icon_png(horizon_theme::ICON_PNG);
         horizon_game::main();
     });
 }

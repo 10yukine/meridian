@@ -4,6 +4,8 @@ param(
     [ValidateSet('release', 'fast')]
     [string]$Profile = 'release',
     [string]$LibraryPath,
+    # The other Minecraft version's engine (libmeridian_264.so), for an app that plays both.
+    [string]$EngineLibraryPath,
     [string]$OutputDirectory,
     [switch]$Release,
     [int]$VersionCode,
@@ -12,6 +14,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
+. (Join-Path $PSScriptRoot 'ProfileLinks.ps1')
+. (Join-Path $PSScriptRoot 'CxxRuntime.ps1')
+$profileLinks = Get-MeridianProfileLinkGate -Release ([bool]$Release) -OptIn $env:MERIDIAN_PROFILE_LINKS_VERIFIED
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
 $cargoOutput = if ($env:CARGO_TARGET_DIR) {
     [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR, $root)
@@ -221,25 +226,34 @@ if (!$LibraryPath) {
     $LibraryPath = Join-Path $cargoOutput "aarch64-linux-android/$Profile/libmeridian.so"
 }
 
-$library = (Resolve-Path -LiteralPath $LibraryPath).Path
-$elf = & $readelf -h -lW $library
-$segments = @($elf -match '^\s*LOAD\s')
-if (!($elf -match '^\s*Machine:\s*AArch64\s*$') -or
-    !($elf -match '^\s*Type:\s*DYN\b') -or $segments.Length -eq 0) {
-    throw "Expected an AArch64 shared library: $library"
-}
-foreach ($segment in $segments) {
-    if ($segment -notmatch '\s0x([0-9a-f]+)\s*$' -or
-        [Convert]::ToInt64($Matches[1], 16) -lt 16384) {
-        throw "The library's LOAD segments must be aligned for 16 KB pages: $segment"
+# Both engines' libraries pass the same checks.
+function Assert-MeridianLibrary([string]$Path, [string[]]$Exports) {
+    $symbols = & $readelf --dyn-syms --wide $Path
+    Assert-MeridianProfileLinkNative -SymbolRows $symbols -Enabled $profileLinks
+    $elf = & $readelf -h -lW $Path
+    $segments = @($elf -match '^\s*LOAD\s')
+    if (!($elf -match '^\s*Machine:\s*AArch64\s*$') -or
+        !($elf -match '^\s*Type:\s*DYN\b') -or $segments.Length -eq 0) {
+        throw "Expected an AArch64 shared library: $Path"
+    }
+    foreach ($segment in $segments) {
+        if ($segment -notmatch '\s0x([0-9a-f]+)\s*$' -or
+            [Convert]::ToInt64($Matches[1], 16) -lt 16384) {
+            throw "The library's LOAD segments must be aligned for 16 KB pages: $segment"
+        }
+    }
+    foreach ($export in $Exports) {
+        if (!($symbols -match "\s+GLOBAL\s+DEFAULT\s+\d+\s+$export\s*$")) {
+            throw "The library does not export ${export}: $Path"
+        }
     }
 }
-if (!((& $readelf --dyn-syms --wide $library) -match '\s+GLOBAL\s+DEFAULT\s+\d+\s+ANativeActivity_onCreate\s*$')) {
-    throw 'The library does not export ANativeActivity_onCreate.'
-}
-if (!((& $readelf --dyn-syms --wide $library) -match '\s+GLOBAL\s+DEFAULT\s+\d+\s+meridian_on_create\s*$')) {
-    throw 'The library does not export meridian_on_create.'
-}
+
+$exports = 'ANativeActivity_onCreate', 'meridian_on_create'
+$library = (Resolve-Path -LiteralPath $LibraryPath).Path
+Assert-MeridianLibrary $library $exports
+$engine = if ($EngineLibraryPath) { (Resolve-Path -LiteralPath $EngineLibraryPath).Path }
+if ($engine) { Assert-MeridianLibrary $engine ($exports + 'meridian_engine_prepare_v1') }
 
 if (!$OutputDirectory) { $OutputDirectory = Join-Path $cargoOutput 'android' }
 [IO.Directory]::CreateDirectory($OutputDirectory) | Out-Null
@@ -262,6 +276,12 @@ $unsigned = Join-Path $work 'unsigned.apk'
 $aligned = Join-Path $work 'aligned.apk'
 $signed = Join-Path $work 'signed.apk'
 $java = Join-Path $work 'libmeridian_java.so'
+# Two engines are compressed to keep the download small; Android unpacks both at install.
+$engineCompression = if ($engine) {
+    [IO.Compression.CompressionLevel]::Optimal
+} else {
+    [IO.Compression.CompressionLevel]::NoCompression
+}
 $classes = Join-Path $work 'classes'
 try {
     if ($Release) {
@@ -275,7 +295,17 @@ try {
         $library = Join-Path $work 'libmeridian.so'
         & $strip --strip-all -o $library $named
         if ($LASTEXITCODE -ne 0) { throw 'llvm-strip failed.' }
+        if ($engine) {
+            $named = Join-Path $symbols "libmeridian_264-$VersionName.so"
+            Copy-Item -LiteralPath $engine -Destination $named -Force
+            $engine = Join-Path $work 'libmeridian_264.so'
+            & $strip --strip-all -o $engine $named
+            if ($LASTEXITCODE -ne 0) { throw 'llvm-strip failed.' }
+        }
     }
+    $runtime = if ($Release) {
+        Copy-MeridianReleaseCxxRuntime -Original $cxx -Stage $work -Strip $strip -Readelf $readelf
+    } else { $cxx }
     & $clang (Join-Path $PSScriptRoot 'Java-Launcher.c') -ldl -o $java
     # MeridianActivity (java/) as classes.dex, with Starling's javac and d8 flags.
     $sources = (Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'java') -Recurse -Filter *.java).FullName
@@ -291,12 +321,17 @@ try {
         $null = $xml.manifest.SetAttribute('versionCode', $android, [string]$VersionCode)
         $null = $xml.manifest.application.SetAttribute('label', $android, 'Meridian')
         $null = $xml.manifest.application.SetAttribute('debuggable', $android, 'false')
-        # The diagnostics provider's authority is the package's own (DiagnosticsProvider.java).
-        $null = $xml.manifest.application.provider.SetAttribute('authorities', $android, 'io.github.u10yukine.meridian.diagnostics')
+        # Private content providers use the installed package name in both build flavors.
+        foreach ($provider in $xml.manifest.application.provider) {
+            $authority = $provider.GetAttribute('authorities', $android)
+            if (!$authority.StartsWith('io.github.u10yukine.meridian.dev.')) { throw 'Unexpected provider authority.' }
+            $provider.SetAttribute('authorities', $android, $authority.Replace('.meridian.dev.', '.meridian.')) | Out-Null
+        }
     }
+    Add-MeridianProfileLinkFilter -Manifest $xml -Enabled $profileLinks -FilterPath (Join-Path $PSScriptRoot 'ProfileLinks.intent-filter.xml')
     $xml.Save($manifest)
     if ($Release) {
-        if ((Get-Content -LiteralPath $manifest -Raw) -match '\.dev\b') { throw 'The release manifest still names the .dev package.' }
+        if ((Get-Content -LiteralPath $manifest -Raw) -match '\bio\.github\.u10yukine\.meridian\.dev\b') { throw 'The release manifest still names the .dev package.' }
         $finalManifest = Get-Content -LiteralPath $manifest -Raw
         if ($finalManifest -match 'debuggable\s*=\s*"true"' -or $finalManifest -notmatch 'debuggable\s*=\s*"false"') { throw 'The release manifest is still debuggable.' }
     }
@@ -306,13 +341,17 @@ try {
     $zip = [IO.Compression.ZipFile]::Open($unsigned, [IO.Compression.ZipArchiveMode]::Update)
     try {
         [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
-            $zip, $library, 'lib/arm64-v8a/libmeridian.so',
-            [IO.Compression.CompressionLevel]::NoCompression
+            $zip, $library, 'lib/arm64-v8a/libmeridian.so', $engineCompression
         ) | Out-Null
+        if ($engine) {
+            [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $zip, $engine, 'lib/arm64-v8a/libmeridian_264.so', $engineCompression
+            ) | Out-Null
+        }
         [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
             $zip, (Join-Path $work 'classes.dex'), 'classes.dex'
         ) | Out-Null
-        foreach ($native in $java, $cxx) {
+        foreach ($native in $java, $runtime) {
             $name = Split-Path -Leaf $native
             [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
                 $zip, $native, "lib/arm64-v8a/$name",

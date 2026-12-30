@@ -29,7 +29,12 @@ pub fn preference(dir: &Path, key: &str) -> Option<String> {
 }
 /// Set (or with None remove) one preference, keeping the others.
 pub(crate) fn set_preference(dir: &Path, key: &str, value: Option<&str>) {
-    let text = std::fs::read_to_string(dir.join("horizon.txt")).unwrap_or_default();
+    let path = dir.join("horizon.txt");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return,
+    };
     let mut lines: Vec<String> = text
         .lines()
         .filter(|l| l.split_once(':').is_none_or(|(k, _)| k.trim() != key))
@@ -40,7 +45,7 @@ pub(crate) fn set_preference(dir: &Path, key: &str, value: Option<&str>) {
     }
     let mut out = lines.join("\n");
     out.push('\n');
-    let _ = std::fs::write(dir.join("horizon.txt"), out);
+    let _ = horizon_core::settings_file::write(&path, &out);
 }
 
 /// The overlays' palette (`menu_style`) in the HUD's colour encoding, plus the
@@ -152,6 +157,22 @@ impl Fonts {
             ],
         })
     }
+    /// OFL Pixelify Sans travels with the launcher. Only the Android launcher needs
+    /// a bootstrap pixel face before the user's Minecraft assets are prepared.
+    fn bootstrap_pixel() -> Option<&'static Self> {
+        #[cfg(any(target_os = "android", test))]
+        {
+            static PIXEL: std::sync::OnceLock<Fonts> = std::sync::OnceLock::new();
+            Some(PIXEL.get_or_init(|| {
+                let medium = include_bytes!("../../horizon-theme/fonts/PixelifySans-Medium.ttf");
+                let semibold = include_bytes!("../../horizon-theme/fonts/PixelifySans-SemiBold.ttf");
+                let f = |b: &'static [u8]| FontRef::try_from_slice(b).expect("bundled Pixelify Sans");
+                Self { faces: [f(medium), f(medium), f(semibold), f(medium)] }
+            }))
+        }
+        #[cfg(not(any(target_os = "android", test)))]
+        { None }
+    }
     fn face(&self, f: Face) -> &FontRef<'static> {
         &self.faces[f as usize]
     }
@@ -180,9 +201,46 @@ pub(crate) fn unformatted(text: &str) -> impl Iterator<Item = char> + '_ {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Key {
     Glyph(Face, u16, u16),
+    BootstrapPixelGlyph(Face, u16, u16),
+    PlatformLine(u64),
     /// A quarter disc (`false`) or a 1px quarter ring of this radius in pixels.
     Corner(u16, bool),
+    Profile([u8; 16], u16, CoverMask),
+    LauncherPhoto,
+    AnnouncementPhoto(bool, [u8; 16]),
+    SharePoster(u64),
+    FacebookShareBadge,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum CoverMask {
+    RoundRect,
+    Album,
+    Discover,
+    MiniPlayer,
+    Circle,
+}
+impl CoverMask {
+    fn from_flags(circle: bool, album: bool) -> Self {
+        if circle { Self::Circle } else if album { Self::Album } else { Self::RoundRect }
+    }
+    fn radius(self, side: f32) -> f32 {
+        match self {
+            Self::Circle => side * 0.5,
+            Self::RoundRect => standard_cover_radius(side),
+            Self::Album => side * 0.017,
+            Self::Discover => discover_art_radius(side),
+            Self::MiniPlayer => side * 0.105,
+        }
+    }
+}
+pub(crate) fn standard_cover_radius(side: f32) -> f32 {
+    side * 0.075
+}
+
+pub(crate) fn discover_art_radius(side: f32) -> f32 {
+    side * 0.025
+}
+
 #[derive(Clone, Copy)]
 struct Cached {
     rect: Option<Rect>,
@@ -196,15 +254,30 @@ struct Cache {
     fonts: Option<Fonts>,
     entries: HashMap<Key, Cached>,
     shelf: (u32, u32, u32),
+    recycle: bool,
+    line_widths: HashMap<u64, f32>,
     pending: Vec<crate::font::Patch>,
-    /// The atlas the entries were uploaded to (a new atlas starts over).
-    atlas: usize,
+    /// Atlas address and launcher partition mode. Neither shelf entries nor
+    /// pending patches may cross a transition between launcher and game.
+    atlas: (usize, bool),
 }
 thread_local! {
     static CACHE: RefCell<Option<Cache>> = const { RefCell::new(None) };
+    static ANDROID_LAUNCHER_FRAME: Cell<bool> = const { Cell::new(false) };
     static PIXEL_FONT: Cell<bool> = const { Cell::new(false) };
     static MIN_DENSITY: Cell<f32> = const { Cell::new(1.0) };
     static MAX_DENSITY: Cell<f32> = const { Cell::new(f32::INFINITY) };
+}
+/// Limit launcher-specific atlas and font decisions to the Android launcher's
+/// event loop. The game uses the same thread and the same themed UI library.
+pub struct AndroidLauncherFrameScope(bool);
+impl AndroidLauncherFrameScope {
+    pub fn enter() -> Self {
+        Self(ANDROID_LAUNCHER_FRAME.with(|flag| flag.replace(true)))
+    }
+}
+impl Drop for AndroidLauncherFrameScope {
+    fn drop(&mut self) { ANDROID_LAUNCHER_FRAME.with(|flag| flag.set(self.0)); }
 }
 /// Meridian: the smallest density `Ui` draws at, the display's own (a phone's ~2.6), so a
 /// phone's launcher has its native apps' size, not a 1040x700 window's squeezed onto it.
@@ -243,7 +316,29 @@ pub(crate) fn save_pixel_font_pref(dir: &Path, pixel: bool) {
 }
 /// Whether this atlas has loaded the resource pack's pixel bitmap font (prepared 26.3 files exist).
 pub fn pack_font_ready(atlas: &HudAtlas) -> bool {
-    atlas.font.glyph('A').rect.is_some()
+    if system_launcher_text() { atlas.font.has_visible_default_glyph('A') }
+    else { atlas.font.glyph('A').rect.is_some() }
+}
+/// Available only in the Android launcher, not the game.
+pub(crate) fn system_launcher_text() -> bool {
+    horizon_client_render::android_runtime::launcher_text::available()
+}
+/// Scripts and sequences that require contextual shaping or bidirectional ordering even
+/// when a bitmap atlas happens to hold images for their individual Unicode scalars.
+pub(crate) fn contextual_script(c: char) -> bool {
+    matches!(c as u32,
+        0x0590..=0x08ff | 0x0900..=0x0fff | 0x1000..=0x109f |
+        0x1780..=0x17ff | 0x1a00..=0x1cff | 0x200c..=0x200f |
+        0x202a..=0x202e | 0x2066..=0x2069 | 0xa840..=0xa87f |
+        0xfb1d..=0xfdff | 0xfe70..=0xfeff | 0x1ee00..=0x1eeff)
+}
+fn use_pixel_pack_for_line(atlas: &HudAtlas, text: &str) -> bool {
+    if !pixel_font() || !pack_font_ready(atlas) { return false; }
+    // Other game/desktop typography stays as before. For Android launcher text a
+    // single Latin A must not select a partial pack for a Japanese or Arabic row.
+    !system_launcher_text() || text.is_ascii() || unformatted(text).all(|ch| {
+        ch.is_whitespace() || (!contextual_script(ch) && atlas.font.has_visible_default_glyph(ch))
+    })
 }
 /// Whether the bundled modern faces cover every non-whitespace character in `text`.
 pub fn bundled_font_covers(text: &str) -> bool {
@@ -261,14 +356,30 @@ pub fn bundled_font_covers(text: &str) -> bool {
 pub fn reset_atlas() {
     CACHE.with(|cache| *cache.borrow_mut() = None);
 }
+/// Discard an *unsubmitted* batch and redraw it against a fresh UI page on overflow.
+pub fn recycle_full_page(atlas: &HudAtlas) -> bool {
+    with_cache(atlas, Cache::next_epoch)
+}
+/// A lost/skipped surface frame may not have applied either UI or resource-pack patches.
+pub fn retry_uploads(atlas: &HudAtlas, mut patches: Vec<crate::font::Patch>) {
+    with_cache(atlas, |c| {
+        patches.append(&mut c.pending);
+        c.pending = patches;
+    });
+}
+fn cache_identity(atlas: &HudAtlas) -> (usize, bool) {
+    (atlas as *const HudAtlas as usize, ANDROID_LAUNCHER_FRAME.with(Cell::get))
+}
 fn with_cache<R>(atlas: &HudAtlas, f: impl FnOnce(&mut Cache) -> R) -> R {
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
-        let id = atlas as *const HudAtlas as usize;
+        let id = cache_identity(atlas);
         let cache = c.get_or_insert_with(|| Cache {
             fonts: Fonts::load(),
             entries: HashMap::new(),
             shelf: (0, 0, 0),
+            recycle: false,
+            line_widths: HashMap::new(),
             pending: Vec::new(),
             atlas: id,
         });
@@ -276,42 +387,125 @@ fn with_cache<R>(atlas: &HudAtlas, f: impl FnOnce(&mut Cache) -> R) -> R {
             cache.atlas = id;
             cache.entries.clear();
             cache.shelf = (0, 0, 0);
+            cache.recycle = false;
             cache.pending.clear();
         }
         f(cache)
     })
 }
-impl Cache {
-    fn region(atlas: &HudAtlas) -> Option<Rect> {
-        atlas.sprites.get("horizon/ui-text").copied()
+fn fade_swatch_color(rgb: u32, progress: f32) -> u32 {
+    let mul = 1. - progress.clamp(0., 1.) * (245. / 255.);
+    let channel = |shift: u32| ((((rgb >> shift) & 255) as f32 * mul).round() as u32) << shift;
+    color::hex(channel(16) | channel(8) | channel(0), 255)
+}
+
+fn poster_preview_pixels(pixels: &[u8], (sw, sh): (u32, u32), (dw, dh): (u32, u32)) -> Vec<u8> {
+    if (sw, sh) == (dw, dh) {
+        return pixels.to_vec();
     }
-    /// Reserve `w x h` pixels; on overflow forget everything and start over.
+    let mut out = Vec::with_capacity(dw as usize * dh as usize * 4);
+    for y in 0..dh {
+        for x in 0..dw {
+            let mut sum = [0u32; 4];
+            let mut count = 0;
+            for sy in y * sh / dh..(y + 1) * sh / dh {
+                for sx in x * sw / dw..(x + 1) * sw / dw {
+                    let p = (sy as usize * sw as usize + sx as usize) * 4;
+                    for (c, dst) in sum.iter_mut().enumerate() {
+                        *dst += pixels[p + c] as u32;
+                    }
+                    count += 1;
+                }
+            }
+            out.extend(sum.map(|v| ((v + count / 2) / count) as u8));
+        }
+    }
+    out
+}
+
+impl Cache {
+    // Reserve a narrow strip of the existing launcher page for these two
+    // always-visible share assets. No extra atlas pixels or shelf allocations:
+    // heavy catalog browsing cannot shrink the poster or evict the brand badge.
+    fn share_slots(atlas: &HudAtlas) -> Option<(Rect, Rect)> {
+        let page = atlas.sprites.get("horizon/ui-text")?;
+        if !ANDROID_LAUNCHER_FRAME.with(Cell::get) || page.w < 2048 || page.h < 1024 {
+            return None;
+        }
+        let aw = atlas.width as f32;
+        let ah = atlas.height as f32;
+        let rect = |y: u32, w: u32, h: u32| Rect {
+            u0: page.u1 - 270.0 / aw,
+            u1: page.u1 - (270 - w) as f32 / aw,
+            v0: page.v0 + y as f32 / ah,
+            v1: page.v0 + (y + h) as f32 / ah,
+            w,
+            h,
+        };
+        Some((rect(0, 270, 480), rect(481, 96, 96)))
+    }
+
+    fn region(atlas: &HudAtlas) -> Option<Rect> {
+        let mut page = atlas.sprites.get("horizon/ui-text").copied()?;
+        if let Some((poster, _)) = Self::share_slots(atlas) {
+            page.u1 = poster.u0 - 1.0 / atlas.width as f32;
+            page.w -= 271;
+        }
+        Some(page)
+    }
+
+    fn upload_fixed(&mut self, atlas: &HudAtlas, rect: Rect, rgba: Vec<u8>) -> Rect {
+        self.pending.push(crate::font::Patch {
+            x: (rect.u0 * atlas.width as f32).round() as u32,
+            y: (rect.v0 * atlas.height as f32).round() as u32,
+            width: rect.w,
+            height: rect.h,
+            rgba,
+        });
+        rect
+    }
+    /// Never recycle a slot while any vertex in the current batch can still sample it.
+    /// A fitting allocation that runs out of space requests a new frame/epoch instead.
+    fn next_epoch(&mut self) -> bool {
+        if !std::mem::take(&mut self.recycle) { return false; }
+        self.entries.clear();
+        self.shelf = (0, 0, 0);
+        true
+    }
     fn place(&mut self, atlas: &HudAtlas, w: u32, h: u32) -> Option<(u32, u32, Rect)> {
         let region = Self::region(atlas)?;
+        if w > region.w || h > region.h { return None; }
         let (mut x, mut y, mut row) = self.shelf;
-        if x + w + 1 > region.w {
+        if x + w > region.w {
             x = 0;
             y += row + 1;
             row = 0;
         }
-        if y + h > region.h || w > region.w {
-            self.entries.clear();
-            self.shelf = (0, 0, 0);
+        if y + h > region.h {
+            if ANDROID_LAUNCHER_FRAME.with(Cell::get) {
+                self.recycle = true;
+            } else {
+                self.entries.clear();
+                self.shelf = (0, 0, 0);
+            }
             return None;
         }
         self.shelf = (x + w + 1, y, row.max(h));
         Some((x, y, region))
     }
     fn upload(&mut self, atlas: &HudAtlas, w: u32, h: u32, alpha: &[f32]) -> Option<Rect> {
+        let rgba = alpha
+            .iter()
+            .flat_map(|a| [255, 255, 255, (a.clamp(0.0, 1.0) * 255.0).round() as u8])
+            .collect();
+        self.upload_rgba(atlas, w, h, rgba)
+    }
+    fn upload_rgba(&mut self, atlas: &HudAtlas, w: u32, h: u32, rgba: Vec<u8>) -> Option<Rect> {
         let (x, y, region) = self.place(atlas, w, h)?;
         let (ax, ay) = (
             (region.u0 * atlas.width as f32).round() as u32 + x,
             (region.v0 * atlas.height as f32).round() as u32 + y,
         );
-        let rgba = alpha
-            .iter()
-            .flat_map(|a| [255, 255, 255, (a.clamp(0.0, 1.0) * 255.0).round() as u8])
-            .collect();
         self.pending.push(crate::font::Patch {
             x: ax,
             y: ay,
@@ -329,13 +523,44 @@ impl Cache {
             h,
         })
     }
-    fn glyph(&mut self, atlas: &HudAtlas, face: Face, id: ab_glyph::GlyphId, px: f32) -> Cached {
+    fn platform_line(
+        &mut self, atlas: &HudAtlas, text: &str, px: f32, face: Face, paint: bool
+    ) -> Option<(f32, Option<Rect>)> {
+        use std::hash::{Hash, Hasher};
+        use horizon_client_render::android_runtime::launcher_text::shape;
+        let q = (px * 4.).round() as u16;
+        let locale = crate::launcher_backend::i18n::current().code();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (text, locale, q, face).hash(&mut h);
+        let id = h.finish();
+        let key = Key::PlatformLine(id);
+        if let Some(cached) = self.entries.get(&key) {
+            return Some((cached.left, cached.rect));
+        }
+        if !paint && let Some(w) = self.line_widths.get(&id) {
+            return Some((*w, None));
+        }
+        let line = shape(text, locale, q, face as u8, paint)?;
+        if self.line_widths.len() >= 512 { self.line_widths.clear(); }
+        self.line_widths.insert(id, line.advance);
+        if !paint { return Some((line.advance, None)); }
+        let rgba = line.alpha.iter().flat_map(|a| [255, 255, 255, *a]).collect();
+        let rect = self.upload_rgba(atlas, line.width, line.height, rgba)?;
+        self.entries.insert(key, Cached { rect: Some(rect), left: line.advance, top: 0. });
+        Some((line.advance, Some(rect)))
+    }
+
+    fn typefaces(&self, pixel: bool) -> Option<&Fonts> {
+        if pixel { Fonts::bootstrap_pixel() } else { self.fonts.as_ref() }
+    }
+    fn glyph(&mut self, atlas: &HudAtlas, face: Face, id: ab_glyph::GlyphId, px: f32, pixel: bool) -> Cached {
         let size = (px * 4.0).round() as u16;
-        let key = Key::Glyph(face, id.0, size);
+        let key = if pixel { Key::BootstrapPixelGlyph(face, id.0, size) }
+            else { Key::Glyph(face, id.0, size) };
         if let Some(c) = self.entries.get(&key) {
             return *c;
         }
-        let Some(fonts) = &self.fonts else {
+        let Some(fonts) = self.typefaces(pixel) else {
             return Cached {
                 rect: None,
                 left: 0.0,
@@ -508,7 +733,10 @@ impl<'a> Ui<'a> {
     }
     /// Move rasterized glyphs into the batch's atlas uploads (real frames only).
     pub fn finish(self) {
-        let pending = with_cache(self.atlas, |c| std::mem::take(&mut c.pending));
+        let pending = with_cache(self.atlas, |c| {
+            c.next_epoch(); // no more vertices will be recorded in this frame
+            std::mem::take(&mut c.pending)
+        });
         self.batch.patches.extend(pending);
         // Pack glyphs `layout` borrowed from the resource pack's font.
         self.batch.patches.extend(self.atlas.font.take_patches());
@@ -590,6 +818,20 @@ impl<'a> Ui<'a> {
         self.raw_fill(x1 - r, y0 + r, x1, y1 - r, color);
         self.corners(x0, y0, x1, y1, r, false, color);
     }
+    /// Round mask and continuous per-vertex colour; no overlapping scanlines.
+    pub(crate) fn rounded_vertical_fade(
+        &mut self, x: f32, y: f32, side: f32, rgb: u32,
+    ) {
+        let first = self.batch.vertices.len();
+        let y0 = self.px_y(y) / self.scale;
+        let y1 = self.px_y(y + side) / self.scale;
+        self.rounded(x, y, side, side, side / 2., color::hex(0xffffff, 255));
+        let height = (y1 - y0).max(1.);
+        for vertex in &mut self.batch.vertices[first..] {
+            vertex.color = fade_swatch_color(rgb, (vertex.pos[1] - y0) / height);
+        }
+    }
+
     /// A 1px rounded border.
     pub(crate) fn border(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: u32) {
         if color >> 24 == 0 {
@@ -635,15 +877,37 @@ impl<'a> Ui<'a> {
         mut emit: impl FnMut(f32, f32, f32, f32, Rect),
     ) -> f32 {
         with_cache(atlas, |c| {
-            if pixel_font() && pack_font_ready(atlas) {
+            if use_pixel_pack_for_line(atlas, text) {
                 return pack_layout(atlas, density, line, px, text, &mut emit);
+            }
+            // Android shapes scripts missing from Geist before Minecraft assets are installed.
+            // Use logical Unicode here; Android performs its own shaping and bidi reordering.
+            if system_launcher_text() && !text.is_ascii()
+                && (unformatted(text).any(contextual_script) || c.fonts.as_ref().is_none_or(|fonts|
+                    unformatted(text).any(|ch| !ch.is_whitespace() && fonts.face(face).glyph_id(ch).0 == 0)))
+            {
+                let plain: std::borrow::Cow<'_, str> = if text.contains('§') {
+                    std::borrow::Cow::Owned(unformatted(text).collect())
+                } else { std::borrow::Cow::Borrowed(text) };
+                if let Some((advance, rect)) = c.platform_line(atlas, &plain, px, face, line.is_some()) {
+                    if let (Some(h), Some(rect)) = (line, rect) {
+                        emit(-3.0, ((h * density - rect.h as f32) * 0.5).round(),
+                            rect.w as f32, rect.h as f32, rect);
+                    }
+                    return advance;
+                }
             }
             if c.fonts.is_none() {
                 return pack_layout(atlas, density, line, px, text, &mut emit);
             }
             let visual = visual_text(text);
+            // Choose one family for the whole line so kerning, fit and paint agree.
+            // Unsupported scripts stay on their existing platform/Geist/pack path.
+            let pixel = pixel_font() && ANDROID_LAUNCHER_FRAME.with(Cell::get)
+                && Fonts::bootstrap_pixel().is_some_and(|f| visual.chars().all(|ch|
+                    ch.is_whitespace() || f.face(face).glyph_id(ch).0 != 0));
             let (ascent, descent, scale, all_pack) = {
-                let fonts = c.fonts.as_ref().unwrap();
+                let fonts = c.typefaces(pixel).unwrap();
                 let scale = fonts.scale(face, px);
                 let f = fonts.face(face).as_scaled(scale);
                 let (ascent, descent) = (f.ascent(), f.descent());
@@ -671,8 +935,7 @@ impl<'a> Ui<'a> {
             let (mut pen, mut prev) = (0.0, None);
             for ch in visual.chars() {
                 let is_pack = !ch.is_whitespace()
-                    && c.fonts
-                        .as_ref()
+                    && c.typefaces(pixel)
                         .is_some_and(|f| f.face(face).glyph_id(ch).0 == 0);
                 let pack = is_pack
                     .then(|| atlas.font.glyph(ch))
@@ -695,7 +958,7 @@ impl<'a> Ui<'a> {
                     continue;
                 }
                 let (id, advance, kern) = {
-                    let Some(fonts) = &c.fonts else {
+                    let Some(fonts) = c.typefaces(pixel) else {
                         break;
                     };
                     let font = fonts.face(face);
@@ -707,7 +970,7 @@ impl<'a> Ui<'a> {
                 if let Some(base) = baseline
                     && !ch.is_whitespace()
                 {
-                    let g = c.glyph(atlas, face, id, px);
+                    let g = c.glyph(atlas, face, id, px, pixel);
                     if let Some(rect) = g.rect {
                         emit(
                             (pen + g.left).round(),
@@ -735,7 +998,7 @@ impl<'a> Ui<'a> {
         if wide <= room || wide <= 0.0 {
             return size;
         }
-        if (pixel_font() && pack_font_ready(self.atlas))
+        if use_pixel_pack_for_line(self.atlas, text)
             || with_cache(self.atlas, |c| c.fonts.is_none())
         {
             let px = (size * self.density * 4.0).round() / 4.0;
@@ -824,20 +1087,515 @@ impl<'a> Ui<'a> {
         self.text(face, size, cx - w / 2.0, y, color, text);
     }
 
-    // ---- the launcher's components ----
+    /// Draw the shared, unsquared photo with a centered cover crop. Only the UVs change on resize.
+    pub(crate) fn launcher_photo(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        self.launcher_photo_rounded(x, y, w, h, 0.0);
+    }
+
+    /// Round the photo corners by slicing the existing atlas quad; no new texture.
+    pub(crate) fn launcher_photo_rounded(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let photo = with_cache(self.atlas, |cache| {
+            if let Some(cached) = cache.entries.get(&Key::LauncherPhoto) {
+                return cached.rect;
+            }
+            let art = crate::launcher_backend::profile_art::decode_login_hero(include_bytes!(
+                "mobile_launcher/art/login-hero.webp"
+            ))
+            .ok()?;
+            let rect = cache.upload_rgba(self.atlas, art.width, art.height, art.rgba)?;
+            cache.entries.insert(
+                Key::LauncherPhoto,
+                Cached {
+                    rect: Some(rect),
+                    left: 0.0,
+                    top: 0.0,
+                },
+            );
+            Some(rect)
+        });
+        if let Some(mut rect) = photo {
+            let aspect = rect.w as f32 / rect.h as f32;
+            let u = (rect.u1 - rect.u0) * (1.0 - w / h / aspect).max(0.0);
+            let v = (rect.v1 - rect.v0) * (1.0 - h / w * aspect).max(0.0);
+            rect.u0 += u * 0.30;
+            rect.u1 -= u * 0.70;
+            rect.v0 += v * 0.50;
+            rect.v1 -= v * 0.50;
+            self.rounded_uv(rect, (x, y, w, h), radius);
+        }
+    }
+
+    // Keep one reusable atlas slot per source. Two visible cards must never alias the same slot.
+    pub(crate) fn announcement_photo(
+        &mut self, art: &crate::launcher_backend::profile_art::Art, github: bool,
+        bounds: (f32, f32, f32, f32), radius: f32,
+    ) -> bool {
+        let (x, y, w, h) = bounds;
+        if w <= 0.0 || h <= 0.0 || art.width != 512 || art.height != 288 { return false; }
+        let mut digest = [0; 16];
+        let Some(seed) = art.key.as_bytes().get(..16) else { return false; };
+        digest.copy_from_slice(seed);
+        let key = Key::AnnouncementPhoto(github, digest);
+        let rect = with_cache(self.atlas, |cache| {
+            if let Some(cached) = cache.entries.get(&key) { return cached.rect; }
+            let old = cache.entries.keys().find(|k| matches!(k, Key::AnnouncementPhoto(source, _) if *source == github)).copied();
+            let r = if let Some(r) = old.and_then(|k| cache.entries.remove(&k)).and_then(|c| c.rect) {
+                cache.pending.push(crate::font::Patch {
+                    x: (r.u0 * self.atlas.width as f32).round() as u32,
+                    y: (r.v0 * self.atlas.height as f32).round() as u32,
+                    width: art.width, height: art.height, rgba: art.rgba.clone(),
+                });
+                r
+            } else { cache.upload_rgba(self.atlas, art.width, art.height, art.rgba.clone())? };
+            cache.entries.insert(key, Cached {rect: Some(r), left: 0.0, top: 0.0});
+            Some(r)
+        });
+        let Some(mut rect) = rect else { return false; };
+        let u = (rect.u1 - rect.u0) * (1.0 - w / h * 9.0 / 16.0).max(0.0) * 0.5;
+        let v = (rect.v1 - rect.v0) * (1.0 - h / w * 16.0 / 9.0).max(0.0) * 0.5;
+        rect.u0 += u; rect.u1 -= u;
+        rect.v0 += v; rect.v1 -= v;
+        self.rounded_uv(rect, (x,y,w,h), radius);
+        true
+    }
+
+    fn rounded_uv(&mut self, rect: Rect, (x, y, w, h): (f32, f32, f32, f32), radius: f32) {
+        let k = self.density / self.scale;
+        let r = radius.clamp(0.0, w.min(h) * 0.5);
+        if r <= 0.0 {
+            self.batch
+                .rect_uv(x * k, y * k, w * k, h * k, rect, 0xffffffff);
+            return;
+        }
+        let du = rect.u1 - rect.u0;
+        let dv = rect.v1 - rect.v0;
+        let mut band = |a: f32, b: f32, inset: f32| {
+            let mut uv = rect;
+            uv.u0 += du * inset / w;
+            uv.u1 -= du * inset / w;
+            uv.v0 += dv * a / h;
+            uv.v1 = rect.v0 + dv * b / h;
+            self.batch.rect_uv(
+                (x + inset) * k,
+                (y + a) * k,
+                (w - 2.0 * inset) * k,
+                (b - a) * k,
+                uv,
+                0xffffffff,
+            );
+        };
+        let rows = (r * k).ceil().clamp(1.0, 24.0) as usize;
+        for i in 0..rows {
+            let a = r * i as f32 / rows as f32;
+            let b = r * (i + 1) as f32 / rows as f32;
+            let dy = r - (a + b) * 0.5;
+            let inset = r - (r * r - dy * dy).max(0.0).sqrt();
+            band(a, b, inset);
+            band(h - b, h - a, inset);
+        }
+        if h > 2.0 * r {
+            band(r, h - r, 0.0);
+        }
+    }
+
+    /// The Facebook action uses a bundled brand asset, in its own atlas slot.
+    pub(crate) fn facebook_share_badge(&mut self, x: f32, y: f32, side: f32) {
+        if side <= 0. {
+            return;
+        }
+        const ART: &[u8; 96 * 96 * 4] =
+            include_bytes!("mobile_launcher/art/facebook-share.rgba");
+        let rect = with_cache(self.atlas, |cache| {
+            if let Some(cached) = cache.entries.get(&Key::FacebookShareBadge) {
+                return cached.rect;
+            }
+            let rect = if let Some((_, badge)) = Cache::share_slots(self.atlas) {
+                cache.upload_fixed(self.atlas, badge, ART.to_vec())
+            } else {
+                cache.upload_rgba(self.atlas, 96, 96, ART.to_vec())?
+            };
+            cache.entries.insert(
+                Key::FacebookShareBadge,
+                Cached { rect: Some(rect), left: 0., top: 0. },
+            );
+            Some(rect)
+        });
+        if let Some(rect) = rect {
+            self.rounded_uv(rect, (x, y, side, side), 0.);
+        } else {
+            self.rounded(x, y, side, side, side * 0.5, color::hex(0x343434, 255));
+            self.text_centered(Face::SemiBold, side * 0.34, x + side * 0.5,
+                y + side * 0.32, 0xffffffff, "\u{2197}");
+        }
+    }
+
+    /// One reusable slot for the current portrait poster, even after many profile/style changes.
+    pub(crate) fn share_poster(
+        &mut self,
+        serial: u64,
+        pixels: &[u8],
+        dim: (u32, u32),
+        bounds: (f32, f32, f32, f32),
+    ) -> bool {
+        let (tw, th) = dim;
+        let (x, y, w, h) = bounds;
+        if tw == 0 || th == 0 || pixels.len() != tw as usize * th as usize * 4 || w <= 0. || h <= 0. {
+            return false;
+        }
+        let key = Key::SharePoster(serial);
+        let rect = with_cache(self.atlas, |cache| {
+            if let Some(c) = cache.entries.get(&key) {
+                return c.rect;
+            }
+            let old = cache
+                .entries
+                .keys()
+                .find(|k| matches!(k, Key::SharePoster(_)))
+                .copied();
+            let prev = old.and_then(|k| cache.entries.remove(&k)).and_then(|c| c.rect);
+            // The portrait preview alone nearly fills the height of the shared
+            // glyph atlas. When other art is already resident, prefer a smaller
+            // display-only raster to a blank preview.
+            let r = if let Some((poster, _)) = Cache::share_slots(self.atlas)
+                .filter(|(r, _)| r.w == tw && r.h == th)
+            {
+                cache.upload_fixed(self.atlas, poster, pixels.to_vec())
+            } else if let Some(r) = prev.filter(|r| r.w <= tw && r.h <= th) {
+                cache.pending.push(crate::font::Patch {
+                    x: (r.u0 * self.atlas.width as f32).round() as u32,
+                    y: (r.v0 * self.atlas.height as f32).round() as u32,
+                    width: r.w,
+                    height: r.h,
+                    rgba: poster_preview_pixels(pixels, (tw, th), (r.w, r.h)),
+                });
+                r
+            } else {
+                let mut slot = None;
+                let region = Cache::region(self.atlas)?;
+                for scale in [1, 2, 4] {
+                    let w = (tw / scale).max(1);
+                    let h = (th / scale).max(1);
+                    let (left, top, row) = cache.shelf;
+                    let y = if left + w > region.w { top + row + 1 } else { top };
+                    if w > region.w || y + h > region.h {
+                        continue;
+                    }
+                    slot = cache.upload_rgba(
+                        self.atlas, w, h, poster_preview_pixels(pixels, (tw, th), (w, h)),
+                    );
+                    if slot.is_some() {
+                        break;
+                    }
+                }
+                if slot.is_none() && ANDROID_LAUNCHER_FRAME.with(Cell::get) {
+                    cache.recycle = true;
+                }
+                slot?
+            };
+            cache.entries.insert(
+                key,
+                Cached {
+                    rect: Some(r),
+                    left: 0.,
+                    top: 0.,
+                },
+            );
+            Some(r)
+        });
+        if let Some(r) = rect {
+            self.rounded_uv(r, (x, y, w, h), w * 0.075);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Rasterize the cover once per size bucket, sharing the UI atlas across the picker and Home.
+    pub(crate) fn profile_cover(
+        &mut self,
+        art: &crate::launcher_backend::profile_art::Art,
+        x: f32,
+        y: f32,
+        size: f32,
+        circle: bool,
+    ) {
+        self.cover_tile(
+            art,
+            x,
+            y,
+            size,
+            circle,
+            if size >= 144.0 { 512 } else { 256 },
+        );
+    }
+
+    /// An enlarged portrait cover keeps corners close to the album-art treatment.
+    /// Explicitly circular profile artwork remains circular.
+    pub(crate) fn profile_album_cover(
+        &mut self,
+        art: &crate::launcher_backend::profile_art::Art,
+        x: f32,
+        y: f32,
+        size: f32,
+        circle: bool,
+    ) {
+        self.masked_cover_tile(art, x, y, size, CoverMask::from_flags(circle, true), 512);
+    }
+
+    /// A separately keyed mask for small Android dock artwork; its rounded
+    /// square must not replace the mask of the same image on any other surface.
+    pub(crate) fn mini_player_cover(
+        &mut self,
+        art: &crate::launcher_backend::profile_art::Art,
+        x: f32,
+        y: f32,
+        size: f32,
+        circle: bool,
+    ) {
+        let mask = if circle { CoverMask::Circle } else { CoverMask::MiniPlayer };
+        self.masked_cover_tile(art, x, y, size, mask, 128);
+    }
+
+    /// Decorations share the same 2048×1024 atlas with the active profile and text.
+    /// Bound their sampling resolution independently of the size drawn on screen.
+    pub(crate) fn cover_tile(
+        &mut self,
+        art: &crate::launcher_backend::profile_art::Art,
+        x: f32,
+        y: f32,
+        size: f32,
+        circle: bool,
+        cap: usize,
+    ) {
+        self.masked_cover_tile(art, x, y, size, CoverMask::from_flags(circle, false), cap);
+    }
+
+    pub(crate) fn discover_cover_tile(
+        &mut self,
+        art: &crate::launcher_backend::profile_art::Art,
+        x: f32,
+        y: f32,
+        size: f32,
+    ) {
+        self.masked_cover_tile(art, x, y, size, CoverMask::Discover, 128);
+    }
+
+    fn masked_cover_tile(
+        &mut self,
+        art: &crate::launcher_backend::profile_art::Art,
+        x: f32,
+        y: f32,
+        size: f32,
+        mask: CoverMask,
+        cap: usize,
+    ) {
+        let width = art.width as usize;
+        if width == 0
+            || art.height != art.width
+            || width > 512
+            || art.rgba.len() != width * width * 4
+        {
+            return;
+        }
+        let side = ((size * self.density).ceil() as usize)
+            .next_power_of_two()
+            .clamp(32, cap)
+            .min(width);
+        let Some(hash) = art
+            .key
+            .as_bytes()
+            .get(..16)
+            .and_then(|bytes| bytes.try_into().ok())
+        else {
+            return;
+        };
+        let key = Key::Profile(hash, side as u16, mask);
+        let rect = with_cache(self.atlas, |cache| {
+            if let Some(cached) = cache.entries.get(&key) {
+                return cached.rect;
+            }
+            let mut pixels = art.pixels_at(side as u32).into_owned();
+            let radius = mask.radius(side as f32);
+            let edge = side as f32 * 0.5 - radius;
+            for row in 0..side {
+                for col in 0..side {
+                    let offset = 4 * (row * side + col);
+                    let dist =
+                        |n: usize| ((n as f32 + 0.5 - side as f32 * 0.5).abs() - edge).max(0.0);
+                    let alpha = (radius + 0.5 - dist(row).hypot(dist(col))).clamp(0.0, 1.0);
+                    pixels[offset + 3] = (pixels[offset + 3] as f32 * alpha).round() as u8;
+                }
+            }
+            let rect = cache.upload_rgba(self.atlas, side as u32, side as u32, pixels)?;
+            cache.entries.insert(
+                key,
+                Cached {
+                    rect: Some(rect),
+                    left: 0.0,
+                    top: 0.0,
+                },
+            );
+            Some(rect)
+        });
+        if let Some(rect) = rect {
+            let scale = self.density / self.scale;
+            self.batch.rect_uv(
+                x * scale,
+                y * scale,
+                size * scale,
+                size * scale,
+                rect,
+                0xffffffff,
+            );
+        }
+    }
 }
 
 // ---- the boot screen ----
 
-/// The boot screen's palette on the pure black: a white wordmark and dimmed
-/// console lines (the theme's ink is for light pages).
-const BOOT_TEXT: u32 = color::hex(0xFFFFFF, 255);
-const BOOT_LOG: u32 = color::hex(0x9BA1A6, 255);
+/// The ice blue the boot wordmark's letters glow in while they decode, before
+/// they cool to white over a grey tagline (`0x9BA1A6`).
+const BOOT_GLOW: u32 = 0x5AB4FF;
 
-/// The boot screen while the menu is not ready yet: the wordmark centred on
-/// pure black and the console's last lines at the bottom right, as the
-/// terminal prints them.
-pub fn draw_boot(atlas: &HudAtlas, batch: &mut HudBatch, logs: &[String]) {
+/// When the first boot frame was drawn: the animation's clock.
+static BOOT_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// The boot screen while the menu is not ready yet: on pure black, the
+/// wordmark decodes from glowing blocks into its letters, left to right, then
+/// cools to white with its tagline (1.5 seconds, then it holds).
+/// Its sound, the player's own Minecraft beacon activation from the prepared resources at
+/// `root`, starts with the first frame at `volume` (the master volume, 0..1) on the output
+/// named `device` (the player's pick; empty for the system default).
+pub fn draw_boot(atlas: &HudAtlas, batch: &mut HudBatch, volume: f32, root: &Path, device: &str) {
+    let t = BOOT_START
+        .get_or_init(|| {
+            if volume > 0.0 {
+                crate::audio::play_once(
+                    root.to_owned(),
+                    BOOT_SOUND,
+                    volume,
+                    3.0,
+                    device.to_owned(),
+                );
+            }
+            std::time::Instant::now()
+        })
+        .elapsed()
+        .as_secs_f32();
+    draw_boot_at(atlas, batch, t);
+}
+
+/// Draws the boot screen on the CPU, for the window while the renderer is still being built.
+/// It shares [`draw_boot`]'s clock, so the renderer's frames carry the animation on.
+pub struct BootPainter {
+    atlas: HudAtlas,
+    frame: Vec<u32>,
+}
+
+impl Default for BootPainter {
+    fn default() -> Self {
+        Self {
+            atlas: HudAtlas::boot(),
+            frame: Vec::new(),
+        }
+    }
+}
+
+impl BootPainter {
+    /// The current frame at `size` physical pixels: `0x00RRGGBB`, top row first.
+    /// The rest is as [`draw_boot`].
+    pub fn frame(&mut self, size: [u32; 2], volume: f32, root: &Path, device: &str) -> &[u32] {
+        self.frame_with_logs(size, volume, root, device, &[])
+    }
+
+    /// The same animation with the latest console lines layered below the wordmark.
+    pub fn frame_with_logs(
+        &mut self,
+        size: [u32; 2],
+        volume: f32,
+        root: &Path,
+        device: &str,
+        logs: &[String],
+    ) -> &[u32] {
+        let mut batch = HudBatch::scratch(size);
+        draw_boot(&self.atlas, &mut batch, volume, root, device);
+        draw_boot_log(&self.atlas, &mut batch, logs);
+        self.rasterize(size, &batch)
+    }
+
+    /// Blends `batch`'s quads over black, as the HUD pipeline does for the axis-aligned,
+    /// pixel-snapped ones the boot screen is made of.
+    fn rasterize(&mut self, size: [u32; 2], batch: &HudBatch) -> &[u32] {
+        let [width, height] = size.map(|v| v as usize);
+        let (aw, ah) = (self.atlas.width as usize, self.atlas.height as usize);
+        for patch in &batch.patches {
+            let row = patch.width as usize * 4;
+            for (y, texels) in patch.rgba.chunks_exact(row.max(4)).enumerate() {
+                let at = ((patch.y as usize + y) * aw + patch.x as usize) * 4;
+                self.atlas.pixels[at..at + row].copy_from_slice(texels);
+            }
+        }
+        self.frame.clear();
+        self.frame.resize(width * height, 0);
+        for quad in batch.vertices.as_chunks::<6>().0 {
+            let color = quad[0].color;
+            // The backdrop: the frame starts black.
+            if color == 0xFF00_0000 {
+                continue;
+            }
+            let corner = |pick: fn(f32, f32) -> f32, start: f32| {
+                quad.iter().fold([start; 4], |c, v| {
+                    [
+                        pick(c[0], v.pos[0] * batch.scale),
+                        pick(c[1], v.pos[1] * batch.scale),
+                        pick(c[2], v.uv[0]),
+                        pick(c[3], v.uv[1]),
+                    ]
+                })
+            };
+            let [x0, y0, u0, v0] = corner(f32::min, f32::MAX);
+            let [x1, y1, u1, v1] = corner(f32::max, f32::MIN);
+            let clip = |v: f32, max: usize| (v.round().max(0.0) as usize).min(max);
+            for y in clip(y0, height)..clip(y1, height) {
+                let v = v0 + (v1 - v0) * (y as f32 + 0.5 - y0) / (y1 - y0);
+                let ty = ((v * ah as f32) as usize).min(ah - 1);
+                for x in clip(x0, width)..clip(x1, width) {
+                    let u = u0 + (u1 - u0) * (x as f32 + 0.5 - x0) / (x1 - x0);
+                    let tx = ((u * aw as f32) as usize).min(aw - 1);
+                    // Every texel here is white: only its coverage matters.
+                    let coverage = u32::from(self.atlas.pixels[(ty * aw + tx) * 4 + 3]);
+                    let a = coverage * (color >> 24) / 255;
+                    let under = &mut self.frame[y * width + x];
+                    let blend = |over: u32, shift: u32| {
+                        (((over & 0xFF) * a + (*under >> shift & 0xFF) * (255 - a)) / 255) << shift
+                    };
+                    *under = blend(color, 16) | blend(color >> 8, 8) | blend(color >> 16, 0);
+                }
+            }
+        }
+        &self.frame
+    }
+}
+
+/// How much faster than written below the boot animation plays: its last sparks fade at 2 s
+/// there, so everything has settled within 1.5 s and a fast start cuts less of it off.
+const BOOT_SPEED: f32 = 1.35;
+
+/// The wordmark's letter size, tagline size and total height, shared by its animation
+/// and the console layout so the log never covers it.
+fn boot_wordmark_sizes(ui: &Ui<'_>) -> (f32, f32, f32) {
+    let size = (ui.w / 16.0).clamp(display(), 96.0);
+    let small = (size * 0.25).clamp(micro(), 18.0);
+    let block = size * 1.45 + small * 0.6 + small * 1.5;
+    (size, small, block)
+}
+
+/// The boot screen `t` seconds into its animation.
+fn draw_boot_at(atlas: &HudAtlas, batch: &mut HudBatch, t: f32) {
+    let t = t * BOOT_SPEED;
     // Pure black under everything: the frame's panorama (the title artwork
     // once the bundle is in) must not leak through.
     batch.fill(
@@ -848,48 +1606,131 @@ pub fn draw_boot(atlas: &HudAtlas, batch: &mut HudBatch, logs: &[String]) {
         batch.height,
         color::hex(0x000000, 255),
     );
-    wordmark(atlas, batch);
-    draw_boot_log(atlas, batch, logs);
-}
-
-/// The wordmark with its tagline, centred.
-fn wordmark(atlas: &HudAtlas, batch: &mut HudBatch) {
     let mut ui = Ui::new(atlas, batch, (0.0, 0.0));
-    let size = (ui.w / 16.0).clamp(display(), 96.0);
-    let small = (size * 0.25).clamp(micro(), 18.0);
-    let block = size * 1.45 + small * 0.6 + small * 1.5;
+    let (size, small, block) = boot_wordmark_sizes(&ui);
     let top = (ui.h - block) / 2.0;
-    ui.text_centered(Face::SemiBold, size, ui.w / 2.0, top, BOOT_TEXT, "Meridian");
-    ui.text_centered(
-        Face::Mono,
-        small,
-        ui.w / 2.0,
-        top + size * 1.45 + small * 0.6,
-        BOOT_LOG,
-        "Built on Horizon",
-    );
+    let word = "Meridian";
+    let left = (ui.w - ui.measure(Face::SemiBold, size, word)) / 2.0;
+    let d = ui.density;
+    let fill = |ui: &mut Ui, x: f32, y: f32, w: f32, h: f32, c: u32| {
+        ui.raw_fill(x * d, y * d, (x + w) * d, (y + h) * d, c)
+    };
+    // Sparks drifting up around the wordmark while it decodes.
+    let sparks = 1.0 - smooth(1.2, 2.0, t);
+    if sparks > 0.0 {
+        for k in 0..18u32 {
+            let x = ui.w / 2.0 + (noise(k, 1) - 0.5) * size * 5.0;
+            let y = top + size * 0.7 + (noise(k, 2) - 0.5) * size * 1.6 - t * size * 0.25;
+            let twinkle = 0.5 + 0.5 * (t * 9.0 + noise(k, 3) * 6.3).sin();
+            let a = sparks * smooth(0.1, 0.4, t) * twinkle;
+            let s = size * 0.035 * (1.0 + noise(k, 4));
+            fill(&mut ui, x, y, s, s, alpha(BOOT_GLOW, a * 0.9));
+        }
+    }
+    for (i, ch) in word.char_indices() {
+        let x = left + ui.measure(Face::SemiBold, size, &word[..i]);
+        let w = ui.measure(Face::SemiBold, size, &word[i..i + ch.len_utf8()]);
+        let n = i as u32;
+        let shows = 0.08 * n as f32;
+        let locks = 0.55 + 0.11 * n as f32;
+        if t < shows {
+            continue;
+        }
+        if t < locks {
+            // Scrambling: a few glowing blocks inside the letter's cell,
+            // reshuffled every 70 ms.
+            let step = (t / 0.07) as u32;
+            let (cy, ch_h) = (top + size * 0.38, size * 0.74);
+            for b in 0..3u32 {
+                let seed = n * 97 + step * 13 + b;
+                let bw = w * (0.3 + 0.5 * noise(seed, 5));
+                let bh = ch_h * (0.25 + 0.45 * noise(seed, 6));
+                let bx = x + (w - bw) * noise(seed, 7);
+                let by = cy + (ch_h - bh) * noise(seed, 8);
+                fill(
+                    &mut ui,
+                    bx - 1.5,
+                    by - 1.5,
+                    bw + 3.0,
+                    bh + 3.0,
+                    alpha(BOOT_GLOW, 0.25),
+                );
+                fill(
+                    &mut ui,
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    alpha(mix(BOOT_GLOW, 0xFFFFFF, 0.3), 0.95),
+                );
+            }
+            continue;
+        }
+        // Locked: the letter glows blue, then cools to white.
+        let cool = smooth(locks, locks + 0.7, t);
+        let glow = 1.0 - cool;
+        if glow > 0.0 {
+            for (dx, dy) in [(-2.0, 0.0), (2.0, 0.0), (0.0, -2.0), (0.0, 2.0)] {
+                let c = alpha(BOOT_GLOW, 0.35 * glow);
+                ui.text(
+                    Face::SemiBold,
+                    size,
+                    x + dx,
+                    top + dy,
+                    c,
+                    &word[i..i + ch.len_utf8()],
+                );
+            }
+        }
+        let c = color::hex(mix(BOOT_GLOW, 0xFFFFFF, 0.35 + 0.65 * cool), 255);
+        ui.text(Face::SemiBold, size, x, top, c, &word[i..i + ch.len_utf8()]);
+    }
+    let tag = smooth(1.3, 1.9, t);
+    if tag > 0.0 {
+        ui.text_centered(
+            Face::Mono,
+            small,
+            ui.w / 2.0,
+            top + size * 1.45 + small * 0.6,
+            alpha(mix(BOOT_GLOW, 0x9BA1A6, tag), tag),
+            "Built on Horizon",
+        );
+    }
     ui.finish();
 }
 
-/// The console's last lines at the bottom left, over any loading screen: long
-/// lines wrap word-wise, the block grows upwards.
+/// The console's newest lines at the bottom left, wrapping within half the screen.
+/// Grow upwards only into the space below the animation, not over its letters or tagline.
 pub fn draw_boot_log(atlas: &HudAtlas, batch: &mut HudBatch, logs: &[String]) {
     if logs.is_empty() {
         return;
     }
     let mut ui = Ui::new(atlas, batch, (0.0, 0.0));
     let (size, line, pad) = (micro(), micro() * 1.5, 16.0);
-    let max_w = ui.w / 2.0;
-    let max_rows = (((ui.h - pad) / line) as usize).clamp(1, 24);
+    let (_, _, block) = boot_wordmark_sizes(&ui);
+    let top = (ui.h + block) / 2.0 + pad;
+    let max_w = ui.w / 2.0 - pad * 2.0;
+    let max_rows = (((ui.h - pad - top) / line) as usize).min(24);
+    if max_rows == 0 || max_w < size * 2.0 {
+        return;
+    }
     let mut y = ui.h - pad - line;
     let mut drawn = 0;
     'lines: for text in logs.iter().rev() {
-        let chunks = wrapping_lines(&ui, Face::Mono, size, text, max_w);
+        // The logger already keeps a bounded recent tail. A single unusual message shouldn't
+        // make each boot frame lay out unlimited text; keep a UTF-8 prefix and mark the cut.
+        let end = text.floor_char_boundary(1024);
+        let text = if end < text.len() {
+            std::borrow::Cow::Owned(format!("{}…", &text[..end]))
+        } else {
+            std::borrow::Cow::Borrowed(text.as_str())
+        };
+        let chunks = wrapping_lines(&ui, Face::Mono, size, &text, max_w);
         for chunk in chunks.iter().rev() {
             if drawn == max_rows {
                 break 'lines;
             }
-            ui.text(Face::Mono, size, pad, y, BOOT_LOG, chunk);
+            ui.text(Face::Mono, size, pad, y, color::hex(0x9BA1A6, 255), chunk);
             y -= line;
             drawn += 1;
         }
@@ -897,37 +1738,70 @@ pub fn draw_boot_log(atlas: &HudAtlas, batch: &mut HudBatch, logs: &[String]) {
     ui.finish();
 }
 
-/// The lines `text` wraps into at `max_w`, word-wise; a word wider than
-/// `max_w` on its own breaks at the edge.
+/// Wrap at words or, for a long token such as a file path, at character boundaries.
 fn wrapping_lines(ui: &Ui, face: Face, size: f32, text: &str, max_w: f32) -> Vec<String> {
     let mut lines = Vec::new();
     let mut line = String::new();
     for word in text.split(' ') {
+        let candidate = if line.is_empty() {
+            word.to_owned()
+        } else {
+            format!("{line} {word}")
+        };
+        if ui.measure(face, size, &candidate) <= max_w {
+            line = candidate;
+            continue;
+        }
+        if !line.is_empty() {
+            lines.push(std::mem::take(&mut line));
+            if ui.measure(face, size, word) <= max_w {
+                line = word.to_owned();
+                continue;
+            }
+        }
+        // For a token whose width grows monotonically, stop measuring at each next row boundary
+        // rather than laying out its entire remaining suffix again. Pack fallback can change scale
+        // with the surrounding text, so preserve the full-width check for it and formatted text.
+        let bounded_prefixes = with_cache(ui.atlas, |cache| {
+            let Some(fonts) = &cache.fonts else {
+                return false;
+            };
+            let px = (size * ui.density * 4.0).round() / 4.0;
+            let font = fonts.face(face);
+            let scaled = font.as_scaled(fonts.scale(face, px));
+            let mut prev = None;
+            word.chars().all(|ch| {
+                let id = font.glyph_id(ch);
+                if ch == '§' || id.0 == 0 {
+                    return false;
+                }
+                let advance = scaled.h_advance(id);
+                let step = advance + prev.map_or(0.0, |p| scaled.kern(p, id));
+                prev = Some(id);
+                advance >= 0.0 && step >= 0.0
+            })
+        });
         let mut word = word;
         loop {
-            let candidate = if line.is_empty() {
-                word.to_owned()
-            } else {
-                format!("{line} {word}")
-            };
-            if ui.measure(face, size, &candidate) <= max_w {
-                line = candidate;
+            if !bounded_prefixes && ui.measure(face, size, word) <= max_w {
+                line = word.to_owned();
                 break;
             }
-            if line.is_empty() {
-                // The word alone does not fit: hard-break it at the edge.
-                let mut end = 0;
-                for (i, ch) in word.char_indices() {
-                    if i > 0 && ui.measure(face, size, &word[..i]) > max_w {
-                        break;
-                    }
-                    end = i + ch.len_utf8();
+            let mut end = 0;
+            for (i, ch) in word.char_indices() {
+                let next = i + ch.len_utf8();
+                if i > 0 && ui.measure(face, size, &word[..next]) > max_w {
+                    break;
                 }
-                lines.push(word[..end].to_owned());
-                word = &word[end..];
-            } else {
-                lines.push(std::mem::take(&mut line));
+                end = next;
             }
+            if end == word.len() && ui.measure(face, size, word) <= max_w {
+                // The final partial row can still take the next word.
+                line = word.to_owned();
+                break;
+            }
+            lines.push(word[..end].to_owned());
+            word = &word[end..];
         }
     }
     if !line.is_empty() {
@@ -936,9 +1810,217 @@ fn wrapping_lines(ui: &Ui, face: Face, size: f32, text: &str, max_w: f32) -> Vec
     lines
 }
 
+/// The vanilla sound under the boot animation: the beacon powering up.
+const BOOT_SOUND: &str = "assets/minecraft/sounds/block/beacon/activate.ogg";
+
+/// 0 before `a`, 1 after `b`, eased in between.
+fn smooth(a: f32, b: f32, t: f32) -> f32 {
+    let x = ((t - a) / (b - a)).clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// A repeatable pseudo-random value in `0..1` for `seed` and `salt`.
+fn noise(seed: u32, salt: u32) -> f32 {
+    let mut h = seed.wrapping_mul(0x9E37_79B9) ^ salt.wrapping_mul(0x85EB_CA6B);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2C1B_3C6D);
+    h ^= h >> 12;
+    (h & 0xFF_FFFF) as f32 / 16_777_216.0
+}
+
+/// `a` blended toward `b` by `k` (RGB).
+fn mix(a: u32, b: u32, k: f32) -> u32 {
+    let ch = |s: u32| {
+        let (x, y) = (((a >> s) & 0xFF) as f32, ((b >> s) & 0xFF) as f32);
+        ((x + (y - x) * k).round() as u32) << s
+    };
+    ch(16) | ch(8) | ch(0)
+}
+
+/// `rgb` at opacity `a` (0..1).
+fn alpha(rgb: u32, a: f32) -> u32 {
+    color::hex(rgb & 0xFF_FFFF, (a.clamp(0.0, 1.0) * 255.0) as u8)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn setting_a_preference_keeps_the_previous_file_readable() {
+        let dir = std::env::temp_dir().join(format!("horizon-ui-pref-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("horizon.txt");
+        std::fs::write(&path, "other:true\nchoice:old\n").unwrap();
+        let mut open = std::fs::File::open(&path).unwrap();
+        set_preference(&dir, "choice", Some("new"));
+        let mut old = String::new();
+        std::io::Read::read_to_string(&mut open, &mut old).unwrap();
+        assert_eq!(old, "other:true\nchoice:old\n");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "other:true\nchoice:new\n"
+        );
+        std::fs::write(&path, b"other:\xff").unwrap();
+        set_preference(&dir, "choice", Some("next"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"other:\xff");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn share_poster_fits_a_busy_atlas_and_reuses_the_small_slot() {
+        let atlas = HudAtlas::boot();
+        reset_atlas();
+        with_cache(&atlas, |cache| cache.shelf = (0, 120, 0));
+        let mut batch = HudBatch::scratch([416, 920]);
+        let mut painter = Ui::new(&atlas, &mut batch, (0., 0.));
+        let bounds = (10., 10., 200., 360.);
+        assert!(painter.share_poster(1, &vec![12; 270 * 480 * 4], (270, 480), bounds));
+        assert!(painter.share_poster(2, &vec![34; 270 * 480 * 4], (270, 480), bounds));
+        with_cache(&atlas, |cache| {
+            assert!(!cache.recycle);
+            let patch = cache.pending.last().unwrap();
+            assert_eq!((patch.width, patch.height), (135, 240));
+            assert!(patch.rgba.iter().all(|&v| v == 34));
+            assert_eq!(cache.shelf, (136, 120, 240));
+        });
+        reset_atlas();
+    }
+
+    #[test]
+    fn share_assets_stay_full_size_when_launcher_shelf_is_exhausted() {
+        let _scope = AndroidLauncherFrameScope::enter();
+        let atlas = HudAtlas::launcher();
+        reset_atlas();
+        let page = Cache::region(&atlas).unwrap();
+        let (poster, badge) = Cache::share_slots(&atlas).unwrap();
+        assert!(page.u1 < poster.u0 && poster.v1 < badge.v0);
+        assert_eq!((poster.w, poster.h), (270, 480));
+        assert_eq!((badge.w, badge.h), (96, 96));
+        let shelf = (page.w, page.h, 0);
+        with_cache(&atlas, |cache| cache.shelf = shelf);
+
+        let mut batch = HudBatch::scratch([416, 920]);
+        let mut painter = Ui::new(&atlas, &mut batch, (0., 0.));
+        let bounds = (10., 10., 200., 360.);
+        let pixels = vec![12; 270 * 480 * 4];
+        assert!(painter.share_poster(1, &pixels, (270, 480), bounds));
+        painter.facebook_share_badge(20., 500., 58.);
+        // The next frame reuses both slots without uploading unchanged content.
+        assert!(painter.share_poster(1, &pixels, (270, 480), bounds));
+        painter.facebook_share_badge(20., 500., 58.);
+        with_cache(&atlas, |cache| {
+            assert_eq!(cache.pending.len(), 2);
+            assert_eq!(cache.shelf, shelf);
+            assert!(!cache.recycle);
+            assert_eq!(cache.pending[0].rgba, pixels);
+            assert_eq!((cache.pending[0].width, cache.pending[0].height), (270, 480));
+            assert_eq!(cache.pending[1].rgba.as_slice(),
+                include_bytes!("mobile_launcher/art/facebook-share.rgba"));
+        });
+        // A style/profile change updates exactly the poster slot, with the full raster.
+        let next = vec![34; 270 * 480 * 4];
+        assert!(painter.share_poster(2, &next, (270, 480), bounds));
+        with_cache(&atlas, |cache| {
+            let patch = cache.pending.last().unwrap();
+            assert_eq!((patch.x, patch.y), (cache.pending[0].x, cache.pending[0].y));
+            assert_eq!(patch.rgba, next);
+            assert_eq!(cache.shelf, shelf);
+            assert_eq!(cache.pending.len(), 3);
+            assert!(!cache.recycle);
+            assert!(!cache.entries.contains_key(&Key::SharePoster(1)));
+            assert!(cache.entries.contains_key(&Key::FacebookShareBadge));
+        });
+        reset_atlas();
+    }
+
+    #[test]
+    fn switching_launcher_partition_mode_restarts_atlas_cache_at_same_address() {
+        let atlas = HudAtlas::launcher();
+        reset_atlas();
+        let full = Cache::region(&atlas).unwrap();
+        with_cache(&atlas, |cache| {
+            let r = cache.upload_rgba(&atlas, full.w, 1, vec![5; full.w as usize * 4]).unwrap();
+            cache.entries.insert(Key::LauncherPhoto, Cached { rect: Some(r), left: 0., top: 0. });
+        });
+        {
+            let _scope = AndroidLauncherFrameScope::enter();
+            let (poster, _) = Cache::share_slots(&atlas).unwrap();
+            with_cache(&atlas, |cache| {
+                assert_eq!(cache.shelf, (0, 0, 0));
+                assert!(cache.entries.is_empty() && cache.pending.is_empty());
+                let r = cache.upload_fixed(&atlas, poster, vec![8; 270 * 480 * 4]);
+                cache.entries.insert(Key::SharePoster(1), Cached { rect: Some(r), left: 0., top: 0. });
+                assert!(Cache::region(&atlas).unwrap().w < full.w);
+            });
+        }
+        with_cache(&atlas, |cache| {
+            assert_eq!(cache.shelf, (0, 0, 0));
+            assert!(cache.entries.is_empty() && cache.pending.is_empty());
+            assert_eq!(Cache::region(&atlas).unwrap().w, full.w);
+            assert!(Cache::share_slots(&atlas).is_none());
+            assert!(cache.place(&atlas, full.w, full.h).is_some());
+        });
+        reset_atlas();
+    }
+
+    #[test]
+    fn album_cover_mask_keeps_circle_and_caches_square_variants_separately() {
+        let hash = [7; 16];
+        let album = CoverMask::from_flags(false, true);
+        let standard = CoverMask::from_flags(false, false);
+        let circle = CoverMask::from_flags(true, true);
+        assert!(Key::Profile(hash, 512, album) != Key::Profile(hash, 512, standard));
+        assert!(Key::Profile(hash, 512, circle)
+            == Key::Profile(hash, 512, CoverMask::from_flags(true, false)));
+        for size in [180.0, 220.0, 267.0, 300.0] {
+            assert!((3.0..=5.2).contains(&album.radius(size)));
+            assert!(standard.radius(size) > album.radius(size) * 4.0);
+            assert_eq!(circle.radius(size), size * 0.5);
+        }
+    }
+
+    #[test]
+    fn mini_player_cover_mask_keeps_square_art_distinct_at_dock_size() {
+        let mini = CoverMask::MiniPlayer;
+        let side = 42.0;
+        assert!((4.0..=5.0).contains(&mini.radius(side)));
+        assert!(mini.radius(side) > CoverMask::RoundRect.radius(side));
+        let hash = [9; 16];
+        for other in [CoverMask::RoundRect, CoverMask::Album, CoverMask::Discover, CoverMask::Circle] {
+            assert!(Key::Profile(hash, 128, mini) != Key::Profile(hash, 128, other));
+        }
+    }
+
+    #[test]
+    fn standard_bitmap_cover_clips_corners_without_resizing_or_touching_discover_mask() {
+        let atlas = HudAtlas::boot();
+        reset_atlas();
+        let mut batch = HudBatch::scratch([416, 920]);
+        let art = crate::launcher_backend::profile_art::Art {
+            width: 64,
+            height: 64,
+            rgba: vec![255; 64 * 64 * 4],
+            key: "isolated-thumb-fixture".to_owned(),
+        };
+        let mut ui = Ui::new(&atlas, &mut batch, (0.0, 0.0));
+        ui.cover_tile(&art, 18.0, 100.0, 52.0, false, 128);
+        ui.discover_cover_tile(&art, 18.0, 180.0, 52.0);
+        ui.finish();
+        assert!((standard_cover_radius(52.0) - 3.9).abs() < 0.01);
+        let masks = batch.patches.iter().filter(|p| p.width == p.height && p.width >= 32).collect::<Vec<_>>();
+        assert_eq!(masks.len(), 2, "same bitmap but two independent cached masks");
+        let a = masks[0];
+        let b = masks[1];
+        assert_eq!((a.width, a.height), (b.width, b.height));
+        assert_eq!(a.rgba[3], 0);
+        assert!(b.rgba[3] > a.rgba[3]);
+        let center = (a.width as usize / 2) * (a.width as usize + 1) * 4 + 3;
+        assert_eq!((a.rgba[center], b.rgba[center]), (255, 255));
+        reset_atlas();
+    }
 
     #[test]
     fn atlas_reload_regenerates_text_and_corners_at_the_same_address() {
@@ -956,7 +2038,7 @@ mod tests {
                 .glyph_id('A');
             assert!(
                 cache
-                    .glyph(&atlas, Face::Regular, glyph, 16.0)
+                    .glyph(&atlas, Face::Regular, glyph, 16.0, false)
                     .rect
                     .is_some()
             );
@@ -991,77 +2073,158 @@ mod tests {
     }
 
     #[test]
-    fn the_boot_screen_centres_the_wordmark_and_left_aligns_the_console() {
+    fn the_boot_wordmark_decodes_in_blue_then_settles_white_and_centred() {
         reset_atlas();
         let atlas = HudAtlas::boot();
+        let blue = |batch: &HudBatch| {
+            batch
+                .vertices
+                .iter()
+                .any(|v| v.color >> 24 != 0 && (v.color >> 16) & 0xFF > (v.color & 0xFF) + 0x20)
+        };
+
         let mut batch = HudBatch::scratch([1280, 720]);
-        draw_boot(&atlas, &mut batch, &[]);
+        draw_boot_at(&atlas, &mut batch, 0.4);
         // The first quad is the pure black backdrop over the frame's panorama.
         let (w, h) = (batch.width, batch.height);
         let bg = &batch.vertices[..6];
         assert!(bg.iter().all(|v| v.color == 0xFF00_0000));
         assert!(bg.iter().all(|v| v.pos[0] == 0.0 || v.pos[0] == w));
         assert!(bg.iter().all(|v| v.pos[1] == 0.0 || v.pos[1] == h));
+        assert!(blue(&batch), "mid-decode, the letters glow blue");
+
+        let mut batch = HudBatch::scratch([1280, 720]);
+        // Every letter, the glow and the tagline have settled by 1.5 s.
+        draw_boot_at(&atlas, &mut batch, 1.5);
+        assert!(!blue(&batch), "once settled, only white and grey are left");
         assert!(
             !batch.patches.is_empty(),
             "the glyphs are queued for the atlas"
         );
-
-        let mut batch = HudBatch::scratch([1280, 720]);
-        wordmark(&atlas, &mut batch);
-        let (min, max) = batch
-            .vertices
+        let (min, max) = batch.vertices[6..]
             .iter()
             .map(|v| v.pos[0])
             .fold((f32::MAX, f32::MIN), |(a, b), x| (a.min(x), b.max(x)));
         assert!(
-            min < batch.width / 2.0 && max > batch.width / 2.0,
-            "the wordmark straddles the centre"
+            ((min + max) / 2.0 - w / 2.0).abs() < 1.0,
+            "the wordmark is centred"
         );
-        assert!(((min + max) / 2.0 - batch.width / 2.0).abs() < 1.0);
+        reset_atlas();
+    }
 
-        let long = "[12:34:56] [Render thread/INFO]: Horizon: resources loaded in 1.0s; 1240 block states, 1500 items, 62 biomes; 8 worker threads".to_owned();
-        let mut batch = HudBatch::scratch([1280, 720]);
-        draw_boot_log(&atlas, &mut batch, &[long]);
-        let (min, max) = batch
-            .vertices
-            .iter()
-            .map(|v| v.pos[0])
-            .fold((f32::MAX, f32::MIN), |(a, b), x| (a.min(x), b.max(x)));
-        assert!(min >= 4.0, "the line stays inside the left inset");
+    #[test]
+    fn the_boot_screen_shows_before_the_renderer_exists() {
+        reset_atlas();
+        let mut painter = BootPainter::default();
+        let size = [1280, 720];
+        let mut frame = |t: f32| {
+            let mut batch = HudBatch::scratch(size);
+            draw_boot_at(&painter.atlas, &mut batch, t);
+            painter.rasterize(size, &batch).to_vec()
+        };
+        let rgb = |p: u32| [p >> 16 & 0xFF, p >> 8 & 0xFF, p & 0xFF];
+        let decoding = frame(0.4);
         assert!(
-            max - min <= batch.width / 2.0 + 1.0,
-            "a too wide line is cut to half the screen"
+            decoding
+                .iter()
+                .map(|&p| rgb(p))
+                .any(|[r, _, b]| b > r + 0x40),
+            "the letters decode in blue"
         );
+        let settled = frame(1.5);
+        assert_eq!(settled[0], 0, "on pure black");
+        // The wordmark is centred above the middle row's neighbourhood, in full white.
+        let lit: Vec<usize> = (0..settled.len())
+            .filter(|&i| settled[i] == 0x00FF_FFFF)
+            .map(|i| i % 1280)
+            .collect();
+        let (left, right) = (lit.iter().min().unwrap(), lit.iter().max().unwrap());
+        assert!(right - left > 200, "the whole word, {left}..{right}");
+        assert!(
+            (left + right).abs_diff(1280) < 16,
+            "centred, {left}..{right}"
+        );
+        assert!(
+            settled
+                .iter()
+                .map(|&p| rgb(p))
+                .all(|[r, _, b]| b <= r + 0x20)
+        );
+        reset_atlas();
+    }
 
+    #[test]
+    fn boot_console_shows_newest_lines_without_covering_the_animation() {
+        reset_atlas();
+        let mut painter = BootPainter::default();
+        let size = [1280, 720];
+        let mut frame = |logs: &[String]| {
+            let mut batch = HudBatch::scratch(size);
+            draw_boot_at(&painter.atlas, &mut batch, 1.5);
+            draw_boot_log(&painter.atlas, &mut batch, logs);
+            painter.rasterize(size, &batch).to_vec()
+        };
+        let blank = frame(&[]);
+        let width = size[0] as usize;
+        let bottom = blank.iter().rposition(|&pixel| pixel != 0).unwrap() / width;
+        let newest = "ready: resources loaded".to_owned();
+        let one = frame(std::slice::from_ref(&newest));
+        assert_ne!(blank, one, "the latest line is visible");
+        let long = format!("earlier: {}", "long-unbroken-path/".repeat(20));
+        let mut logs = vec![long; 50];
+        logs.push(newest);
+        let many = frame(&logs);
+        let changed: Vec<_> = blank
+            .iter()
+            .zip(&many)
+            .enumerate()
+            .filter_map(|(i, (a, b))| (a != b).then_some(i))
+            .collect();
+        assert!(!changed.is_empty(), "the log adds visible pixels");
+        assert!(
+            changed
+                .iter()
+                .all(|&i| i / width > bottom && i % width < width / 2),
+            "the log stays below the wordmark and in the left half"
+        );
+        assert!(
+            blank
+                .iter()
+                .zip(&one)
+                .zip(&many)
+                .all(|((old, new), all)| old == new || new == all),
+            "the newest line remains at the bottom even after a full console tail"
+        );
+        assert_ne!(
+            one,
+            frame(&["ready: device created".to_owned()]),
+            "the rendered console changes with the live line"
+        );
+        reset_atlas();
+    }
+
+    #[test]
+    fn boot_console_wraps_long_utf8_tokens_and_keeps_the_final_partial_row() {
+        reset_atlas();
+        let atlas = HudAtlas::boot();
         let mut batch = HudBatch::scratch([1280, 720]);
         let ui = Ui::new(&atlas, &mut batch, (0.0, 0.0));
-        let lines = wrapping_lines(
-            &ui,
-            Face::Mono,
-            micro(),
-            "the quick brown fox jumps over the lazy dog",
-            90.0,
+        let size = micro();
+        let room = ui.measure(Face::Mono, size, "abcd") + 0.25;
+        assert_eq!(
+            wrapping_lines(&ui, Face::Mono, size, "abcdefghij z", room),
+            ["abcd", "efgh", "ij z"]
         );
-        assert!(lines.len() > 1, "a long line wraps");
-        assert!(
-            lines
-                .iter()
-                .all(|l| ui.measure(Face::Mono, micro(), l) <= 90.0),
-            "every wrapped line fits"
+        let room = ui.measure(Face::Mono, size, "éééé") + 0.25;
+        assert_eq!(
+            wrapping_lines(&ui, Face::Mono, size, "éééééééééé z", room),
+            ["éééé", "éééé", "éé z"]
         );
         assert_eq!(
-            lines
-                .iter()
-                .map(|l| l.split_whitespace().count())
-                .sum::<usize>(),
-            9,
-            "the wrap keeps every word"
+            wrapping_lines(&ui, Face::Mono, size, "éé z", 0.1),
+            ["é", "é", "z"],
+            "even a glyph wider than the row is emitted and makes progress"
         );
-
-        let mut batch = HudBatch::scratch([1280, 720]);
-        draw_boot_log(&atlas, &mut batch, &[]);
-        assert!(batch.vertices.is_empty() && batch.patches.is_empty());
         reset_atlas();
     }
 
@@ -1193,9 +2356,54 @@ mod tests {
                 fonts: None,
                 entries: HashMap::new(),
                 shelf: (0, 0, 0),
+                recycle: false,
+                line_widths: HashMap::new(),
                 pending: Vec::new(),
-                atlas: atlas as *const HudAtlas as usize,
+                atlas: cache_identity(atlas),
             })
+        });
+    }
+
+    #[test]
+    fn first_install_pixel_toggle_changes_real_metrics_and_atlas_family() {
+        let _scope = AndroidLauncherFrameScope::enter();
+        let atlas = HudAtlas::launcher();
+        assert!(!pack_font_ready(&atlas));
+        reset_atlas();
+        let text = "Minecraft Profiles";
+        let render = || Ui::layout(&atlas, 1.0, 1.0, Some(28.), Face::Medium, 19., text,
+            |_, _, _, _, _| {});
+        let saved = pixel_font();
+        set_pixel_font(false);
+        let modern = render();
+        set_pixel_font(true);
+        let pixel = render();
+        set_pixel_font(false);
+        let modern_again = render();
+        set_pixel_font(saved);
+        assert_ne!(modern, pixel);
+        assert_eq!(modern, modern_again);
+        with_cache(&atlas, |c| {
+            assert!(c.entries.keys().any(|k| matches!(k, Key::Glyph(..))));
+            assert!(c.entries.keys().any(|k| matches!(k, Key::BootstrapPixelGlyph(..))));
+        });
+    }
+
+    #[test]
+    fn full_ui_page_keeps_live_uvs_until_the_batch_is_discarded() {
+        let _scope = AndroidLauncherFrameScope::enter();
+        let atlas = HudAtlas::launcher();
+        with_cache(&atlas, |c| {
+            let region = Cache::region(&atlas).unwrap();
+            assert!(c.place(&atlas, region.w, region.h).is_some());
+            let live = c.shelf;
+            assert!(c.place(&atlas, 1, 1).is_none());
+            assert_eq!(live, c.shelf);
+            assert!(c.place(&atlas, 1, 1).is_none());
+            assert!(c.next_epoch());
+            let (x, y, _) = c.place(&atlas, 1, 1).unwrap();
+            assert_eq!((x, y), (0, 0));
+            assert!(!c.next_epoch());
         });
     }
 

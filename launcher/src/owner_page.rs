@@ -12,7 +12,6 @@ impl Launcher {
             && (self.owner == Some(false) || sign_in_preview())
             && (self.owner_screen_open || !self.settings.owner_notice_seen || sign_in_preview())
             && !self.asking_consent()
-            && self.opening.is_none()
     }
 
     /// Opens the screen and starts the sign-in on it; a sign-in already under way (its code on
@@ -40,6 +39,10 @@ impl Launcher {
         let t = self.theme;
         let n = t.night;
         let configured = account::client_id().is_some();
+        let error = match &self.sign_in_state {
+            Some(SignInState::Done(Err(e))) => self.sign_in_error(e),
+            _ => String::new(),
+        };
         // The screenshot preview shows a code without asking Microsoft for one.
         let state = match &self.sign_in_state {
             _ if sign_in_preview() => Shown::Code("https://www.microsoft.com/link", "K7Q-4MXR"),
@@ -47,7 +50,7 @@ impl Launcher {
             Some(SignInState::Starting) => Shown::Starting("Asking Microsoft…"),
             Some(SignInState::Working(phase)) => Shown::Starting(phase.label()),
             Some(SignInState::Code(code)) => Shown::Code(&code.verification_uri, &code.user_code),
-            Some(SignInState::Done(Err(e))) => Shown::Error(e),
+            Some(SignInState::Done(Err(_))) => Shown::Error(&error),
             Some(SignInState::Done(Ok(_))) | None => Shown::Idle,
         };
         if crate::glass_ui::on() {
@@ -88,8 +91,6 @@ impl Launcher {
                 .p(px(18.))
                 .rounded(px(theme::night::RADIUS_CONTROL))
                 .bg(plate::alpha(n.card_hi, n.card_hi_alpha))
-                .border_1()
-                .border_color(plate::alpha(n.stroke, n.stroke_alpha))
         };
         body = match state {
             Shown::Code(uri, user_code) => {
@@ -154,6 +155,7 @@ impl Launcher {
                         .child(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .gap(px(8.))
                                 .child(if microsoft::has_private_window() {
                                     shell::action("owner-private", shell::Action::Quiet, &t)
@@ -203,6 +205,14 @@ impl Launcher {
             }
             Shown::Starting(_) => None,
             Shown::Error(_) if !configured => None,
+            Shown::Error(_) if self.sign_in_needs_restart() => Some(
+                shell::action("owner-restart", shell::Action::Main, &t)
+                    .child(shell::label(tr("Restart now")))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.restart_for_sign_in(cx);
+                        cx.notify();
+                    })),
+            ),
             _ => Some(
                 microsoft::sign_in_button("owner-sign-in", &t).on_click(cx.listener(
                     |this, _: &ClickEvent, _, cx| {
@@ -237,13 +247,12 @@ impl Launcher {
             theme::night::PIXEL_CORNER,
             2,
             Some(plate::alpha(n.card, 0.98)),
-            Some((plate::alpha(n.stroke, 2. * n.stroke_alpha), 1.)),
         )
         .flex()
         .flex_col()
         .gap(px(8.))
         // A set width: text measured at it wraps where it is drawn.
-        .w(px(520.))
+        .w(px(560.))
         .max_w_full()
         .p(px(32.))
         .child(body)
@@ -293,7 +302,7 @@ impl Launcher {
             .flex()
             .flex_col()
             // A set width: text measured at it wraps where it is drawn.
-            .w(px(520.))
+            .w(px(560.))
             .max_w_full()
             .p(px(32.))
             .child(ui::text(13., FontWeight::MEDIUM, ink::QUIET).child(tr("Microsoft account")))
@@ -371,8 +380,11 @@ impl Launcher {
                             )))
                         })
                         .child(
+                            // Flush with the code's panel: the buttons share its width.
                             div()
+                                .w_full()
                                 .flex()
+                                .flex_wrap()
                                 .gap(px(8.))
                                 .child(if microsoft::has_private_window() {
                                     ui::quiet(
@@ -381,18 +393,19 @@ impl Launcher {
                                         32.,
                                         &t,
                                     )
+                                    .flex_grow_1()
                                     .on_click(
                                         move |_, _, cx| microsoft::open_private(&private_uri, cx),
                                     )
                                 } else {
-                                    ui::quiet("owner-copy-link", tr("Copy link"), 32., &t).on_click(
-                                        move |_, _, cx| {
+                                    ui::quiet("owner-copy-link", tr("Copy link"), 32., &t)
+                                        .flex_grow_1()
+                                        .on_click(move |_, _, cx| {
                                             copy_to_clipboard(
                                                 cx,
                                                 gpui::ClipboardItem::new_string(link_uri.clone()),
                                             )
-                                        },
-                                    )
+                                        })
                                 })
                                 .child(
                                     ui::quiet(
@@ -401,6 +414,7 @@ impl Launcher {
                                         32.,
                                         &t,
                                     )
+                                    .flex_grow_1()
                                     .on_click(
                                         move |_, _, cx| {
                                             microsoft::use_different_account(&other_uri, cx)
@@ -439,6 +453,21 @@ impl Launcher {
             }
             Shown::Starting(_) => None,
             Shown::Error(_) if !configured => None,
+            Shown::Error(_) if self.sign_in_needs_restart() => Some(
+                ui::button(
+                    "owner-restart".into(),
+                    tr("Restart now").into(),
+                    Kind::Primary,
+                    &t,
+                )
+                .h(px(44.))
+                .px(px(24.))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.restart_for_sign_in(cx);
+                    cx.notify();
+                }))
+                .into_any_element(),
+            ),
             _ => Some(
                 keyboard(
                     div()

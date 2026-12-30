@@ -7,7 +7,8 @@
 //! (`meridian_launcher::controls_art`) the gameplay controls take the MCPE look, the default; the
 //! sprite choice is adapted from Starling's `crates/horizon-client-render/src/android_controls.rs`
 //! at 5432370d5736. Otherwise buttons use the resource pack's own button sprite (`widget/button`,
-//! highlighted while held) with a short label, and movement Meridian's geometric tiles.
+//! highlighted while held) with a short label, and movement Meridian's geometric tiles. Custom
+//! buttons draw the same way (see `custom.rs`).
 use super::{Control, Mode, Placement, Role, TouchControls, layout};
 use crate::gamepad::{Button, PadState};
 use crate::hud::{HudAtlas, HudBatch, rgba};
@@ -51,11 +52,13 @@ impl TouchControls {
                     .fingers
                     .values()
                     .any(|(r, _)| matches!(r, Role::Key(k) if *k == key.key))
-                    || self.latched_keys.contains(&key.key.as_str());
+                    || self.latched_keys.contains(&key.key.as_str())
+                    || (self.pick_armed && key.key == "Pick");
                 let color = rgba(255, 255, 255, alpha(p.opacity));
                 key_button(b, a, square(b, p.center, p.size), &key.key, true, pressed, color);
             }
         }
+        self.draw_custom(b, a);
         if let Some(point) = self.pointer() {
             let center = [point[0] * b.width, point[1] * b.height];
             let radius = self.settings.circle_size / 2.0;
@@ -123,7 +126,18 @@ impl TouchControls {
 
     /// Whether a control shows as held: its button is down, or it latched.
     fn held(&self, control: Control, state: &PadState) -> bool {
-        if control == Control::Sneak && self.sneaking {
+        let sneaking = if self.inventory_mode {
+            self.inventory_shift
+        } else {
+            self.sneaking
+        };
+        if control == Control::Sneak && sneaking {
+            return true;
+        }
+        if self.inventory_mode
+            && Self::inventory_token(control)
+                .is_some_and(|token| self.held_custom_tokens().any(|held| held == token))
+        {
             return true;
         }
         Self::button(control).is_some_and(|button| match button {
@@ -455,7 +469,8 @@ fn sprite_region_inset(
 /// icon (each of its texels drawn once, as the button is translucent) and `label` in the icon's
 /// place, black, or light grey and a texel lower when pressed, as Bedrock's icons are. Without
 /// Bedrock's art, the labelled button. `icon`: `label` names a key, whose label sprite
-/// ([`super::key_icons`]) takes the text's place when it has one (Pick, x and Shift have none).
+/// ([`super::key_icons`]) takes the text's place when it has one (x and Shift have none); Pick is
+/// Bedrock's own button.
 pub(super) fn key_button(
     b: &mut HudBatch,
     a: &HudAtlas,
@@ -472,6 +487,9 @@ pub(super) fn key_button(
     };
     if !mcpe(a) || !a.sprites.contains_key(name) {
         button(b, a, bounds, label, pressed, color);
+        return;
+    }
+    if icon && label == "Pick" && mcpe_sprite(b, a, "ui/pick_block", pressed, bounds, color) {
         return;
     }
     let [x, y, w, h] = bounds;
@@ -647,7 +665,7 @@ fn knob(middle: [f32; 2], left: [f32; 2], size: f32) -> [f32; 2] {
 }
 
 /// A placement's square in GUI pixels, `[x, y, size, size]`.
-fn square(b: &HudBatch, center: [f32; 2], size: f32) -> [f32; 4] {
+pub(super) fn square(b: &HudBatch, center: [f32; 2], size: f32) -> [f32; 4] {
     let size = size * b.height;
     [
         center[0] * b.width - size / 2.0,
@@ -657,13 +675,13 @@ fn square(b: &HudBatch, center: [f32; 2], size: f32) -> [f32; 4] {
     ]
 }
 
-fn alpha(opacity: f32) -> u8 {
+pub(super) fn alpha(opacity: f32) -> u8 {
     (opacity.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
 /// A labelled button: the pack's button sprite, or a plain frame when the
 /// pack has none. A held button darkens and its label drops a pixel.
-fn button(
+pub(super) fn button(
     b: &mut HudBatch,
     a: &HudAtlas,
     bounds: [f32; 4],

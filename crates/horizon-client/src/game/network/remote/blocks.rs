@@ -19,6 +19,16 @@ impl Game<'_> {
         // LevelChunk.setBlockState: another block's block entity goes, even
         // one of the same type (a mod's blocks may share one).
         let other_block = previous.is_some_and(|p| self.res.facts().get(p).name != name);
+        use horizon_client::block_entity_types::{WATER_CAULDRON, type_for};
+        if name.as_ref() == WATER_CAULDRON && type_for(WATER_CAULDRON).is_some() {
+            // This vanilla block may come from an unmodded server. Only the
+            // matching block entity record authorizes making its client holder.
+            if other_block {
+                self.forget_block_entity_attachments(pos);
+                self.world.block_entities.remove(&pos);
+            }
+            return;
+        }
         self.ensure_stateful_entity_table();
         // State-aware factories decide creation only. A valid same-block
         // instance survives even when the new state would create none.
@@ -68,6 +78,8 @@ impl Game<'_> {
             .and_then(|r| r.predictions.get_mut(&pos))
         {
             p.state = state;
+            // The write that would end a client mod's ghost waits for the acknowledgement.
+            self.world.end_ghost(pos);
             return;
         }
         self.set_block(pos, state, false);
@@ -156,17 +168,52 @@ impl Game<'_> {
         let z = at[2].clamp(-3.0e7, 3.0e7);
         player.position = Vec3::new(x, at[1], z);
     }
+    /// `ClientHost::client_set_block`: has `state` drawn at `pos` in place of the server's block.
+    /// Nothing but the drawing changes, and nothing is sent.
+    pub(in crate::game) fn client_set_block(&mut self, pos: [i32; 3], state: BlockStateId) -> bool {
+        if self.is_logical_server()
+            || self.remote.is_none()
+            || !horizon_client::chunk::known_block_state(state.0)
+        {
+            return false;
+        }
+        let light = &self.pack.context.light;
+        self.world
+            .set_ghost(pos, state, |state| light.dampening(state.0))
+    }
+
+    /// `ClientHost::client_reset_block`: the server's block drawn again at a ghost block.
+    pub(in crate::game) fn client_reset_block(&mut self, pos: [i32; 3]) -> bool {
+        self.world.end_ghost(pos)
+    }
+
     pub(super) fn set_block_body(&mut self, pos: [i32; 3], state: i32, predicted: bool) {
+        if let Some((previous, state)) = self.apply_block_write(pos, state) {
+            self.client_block_written(pos, previous, state, predicted);
+        }
+    }
+
+    /// Write `state` into the client's world, sync its block entity and play a pending place
+    /// sound, returning `(previous, state)` when the chunk was loaded and written. Callers that
+    /// batch multiple predicted writes (such as a break or placement plus its neighbour shape
+    /// updates) call this for every position first so `on_block_state_change` listeners observe
+    /// the post-shape world.
+    pub(super) fn apply_block_write(
+        &mut self,
+        pos: [i32; 3],
+        state: i32,
+    ) -> Option<(BlockStateId, BlockStateId)> {
+        // Whoever writes here, the server or the player's prediction, ends a client mod's ghost.
+        self.world.end_ghost(pos);
         // A state we don't have (a server with mods we lack) reads as air, as in its chunks.
         let state = state.max(0) as u32;
         let known = horizon_client::chunk::known_block_state(state);
         let state = BlockStateId(if known { state } else { 0 });
         let previous = self.world.block(pos[0], pos[1], pos[2]);
-        if self.world.loaded(pos[0], pos[2])
-            && self.world.set(pos[0], pos[1], pos[2], state).is_ok()
-        {
+        let wrote = self.world.loaded(pos[0], pos[2])
+            && self.world.set(pos[0], pos[1], pos[2], state).is_ok();
+        if wrote {
             self.sync_block_entity((pos[0], pos[1], pos[2]), Some(previous), state);
-            self.client_block_written(pos, previous, state, predicted);
         }
         // A block we just placed: play its place sound (the server skips the placer).
         if let Some((target, _)) = self.remote.as_ref().and_then(|r| r.placing)
@@ -187,5 +234,6 @@ impl Game<'_> {
                 r.placing = None;
             }
         }
+        wrote.then_some((previous, state))
     }
 }

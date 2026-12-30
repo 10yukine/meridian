@@ -1,13 +1,16 @@
 [package]
 name = "meridian-launcher"
-version = "0.1.6"
+version = "0.2.0"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+base64 = "0.22"
 getrandom = "0.3"
 png = "0.18"
+image-webp = { version = "0.2", default-features = false }
+zune-jpeg = { version = "0.4", default-features = false, features = ["std"] }
 horizon-core = { path = "../horizon-core" }
 horizon-protocol = { path = "../horizon-protocol" }
 horizon-mod-package = { path = "../horizon-mod-package", features = ["index"] }

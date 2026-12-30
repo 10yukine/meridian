@@ -19,15 +19,18 @@ struct Scene {
 fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(60)
 }
+/// The `holder_actor` example, in the profile's `examples` folder. The test executable sits in `deps/` below that
+/// folder's parent with older cargo, and in `build/<package>/<hash>/out/` with cargo 1.100, so look upward.
 pub(super) fn actor() -> PathBuf {
-    std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("examples")
-        .join(format!("holder_actor{}", std::env::consts::EXE_SUFFIX))
+    let exe = std::env::current_exe().unwrap();
+    let name = format!("holder_actor{}", std::env::consts::EXE_SUFFIX);
+    // Without a built example, keep the older layout's path, so the spawn error names it as before.
+    let fallback = exe.ancestors().nth(2).unwrap().join("examples").join(&name);
+    exe.ancestors()
+        .skip(1)
+        .map(|folder| folder.join("examples").join(&name))
+        .find(|path| path.is_file())
+        .unwrap_or(fallback)
 }
 impl Scene {
     fn new(native: bool) -> Self {
@@ -42,7 +45,13 @@ impl Scene {
             use std::os::windows::ffi::OsStringExt;
             OsString::from_wide(&[110, 0xd800])
         };
-        let path = root.path().canonicalize().unwrap().join(&name);
+        let mut path = root.path().canonicalize().unwrap();
+        // macOS refuses a file name that isn't UTF-8.
+        path.push(if cfg!(target_os = "macos") {
+            "n".as_ref()
+        } else {
+            name.as_os_str()
+        });
         #[cfg(unix)]
         let path = path.join("long-launcher-home-".repeat(8));
         fs::create_dir_all(&path).unwrap();
@@ -244,13 +253,11 @@ fn controller_checks_capability_before_spawn_and_refuses_stale_or_wrong_ack() {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        // Only the late holder needs a short limit: macOS checks a program copied just now
+        // before its first start, which alone can take a second.
+        let budget = Duration::from_secs(if mode == "late" { 1 } else { 10 });
         let started = Instant::now();
-        let result = launch(
-            command,
-            &scene.marker,
-            &prepared,
-            started + Duration::from_secs(1),
-        );
+        let result = launch(command, &scene.marker, &prepared, started + budget);
         if mode == "legacy" {
             assert!(matches!(result, Ok(Started::Legacy(_))));
             assert!(
@@ -267,10 +274,29 @@ fn controller_checks_capability_before_spawn_and_refuses_stale_or_wrong_ack() {
             assert!(
                 matches!(result, Err(error) if error.kind() == if mode == "late" { io::ErrorKind::TimedOut } else { io::ErrorKind::InvalidData })
             );
-            assert!(started.elapsed() < Duration::from_millis(2500));
+            assert!(started.elapsed() < budget + Duration::from_millis(1500));
             assert!(!scene.ready().exists());
         }
     }
+}
+/// A game that ends without a word, for a missing library for example, is not waited for.
+#[cfg(unix)]
+#[test]
+#[ignore = "daily"]
+fn a_holder_that_ends_before_it_answers_is_reported_at_once() {
+    let scene = Scene::new(false);
+    let prepared = prepared(&scene);
+    let mut command = Command::new(&scene.request.program.executable);
+    command.env("HOLDER_TEST_MODE", "ends");
+    // Long enough for a Mac that still checks the new program before it runs.
+    let (started, limit) = (Instant::now(), Duration::from_secs(600));
+    let Err(error) = launch(command, &scene.marker, &prepared, started + limit) else {
+        panic!("a holder that ended was taken for running")
+    };
+    assert!(started.elapsed() < limit / 10, "{:?}", started.elapsed());
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "{error}");
+    let ended = error.get_ref().and_then(|error| error.downcast_ref());
+    assert!(matches!(ended, Some(Ended(status)) if status.code() == Some(3)));
 }
 #[test]
 #[ignore = "daily"]
@@ -629,6 +655,46 @@ fn eof_wrong_commit_and_postcommit_replacement_refuse_even_wrappers() {
         assert_eq!(child.wait().unwrap().code(), Some(78));
         assert!(!scene.ready().exists());
     }
+}
+/// A program the holder can't start after Commit (a wrapper that isn't installed, a typo in
+/// one) ended the run with 78 and nothing on stderr: the launcher's crash card then showed
+/// only "Exited with exit status: 78" and the last step it had said itself.
+#[cfg(unix)]
+#[test]
+#[ignore = "daily"]
+fn a_program_that_cannot_start_is_named_on_stderr() {
+    let mut scene = Scene::new(false);
+    let missing = scene.request.program.directory.join("missing-wrapper");
+    scene.request.program.executable = missing.into_os_string();
+    let image = scene.request.entry.trees[0]
+        .path
+        .join(actor().file_name().unwrap());
+    let mut endpoint = Endpoint::bind(&scene.marker).unwrap();
+    let child = Command::new(image)
+        .env(ENV, serde_json::to_string(&scene.marker).unwrap())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let channel = endpoint
+        .accept(deadline())
+        .and_then(|stream| Channel::authenticate(stream, &scene.marker, true, deadline()))
+        .and_then(|channel| channel.send(&scene.request))
+        .and_then(|channel| {
+            let (channel, reply) = channel.receive::<Reply>()?;
+            assert!(matches!(reply, Reply::Acquired));
+            Ok(channel)
+        })
+        .unwrap();
+    drop(channel.send(&Reply::Commit).unwrap());
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(78));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.starts_with("Horizon: ") && stderr.contains("missing-wrapper"),
+        "{stderr}"
+    );
 }
 #[test]
 #[ignore = "daily"]

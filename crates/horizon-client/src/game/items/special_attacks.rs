@@ -29,13 +29,23 @@ impl Game<'_> {
         if !self.before_block(d) || self.mob_hit().is_some_and(|m| m.1 < d) {
             return false;
         }
+        self.strike_dragon(id)
+    }
+
+    pub(super) fn strike_dragon(&mut self, id: u32) -> bool {
         // A dragon part is no LivingEntity: `canCriticalAttack` is false.
-        let (amount, scale, _, _) = self.melee_damage(
+        let ((amount, scale, _, _), admitted) = self.melee_damage_with_admission(
             "minecraft:ender_dragon",
             false,
-            self.dragon.as_ref().map(|dragon| dragon.id),
+            self.dragon_part_owner_id(id),
         );
         self.swing_arm();
+        if !admitted {
+            // Player.attack: no base or enchantment damage, so the part is not
+            // hurt and no sound plays; `onAttack` still resets the charge.
+            self.attack_ticks = 0;
+            return true;
+        }
         // The part's box.
         let area = self
             .special_targets()
@@ -44,11 +54,29 @@ impl Game<'_> {
             .map(|(_, b)| b);
         // The sweep and the sounds read the charge, which the hit then spends.
         let sweep = self.sweep_before_hit("minecraft:ender_dragon", false);
-        let hurt = self.hit_special(id, amount, true, DamageKind::PlayerAttack, None);
+        // `Player.createAttackSource`: `MaceItem.getItemDamageSource` names a smash.
+        let kind = if self.smash_attack() {
+            DamageKind::MaceSmash
+        } else {
+            DamageKind::PlayerAttack
+        };
+        let hurt = self.hit_special(id, amount, true, kind, None);
         if let (Some(area), Hurt::Landed { .. }) = (area, hurt) {
-            let (knockback, _) = self.extra_knockback("minecraft:ender_dragon", scale);
+            let dragon_id = self.dragon_part_owner_id(id).unwrap_or(id);
+            let origin = self
+                .dragon
+                .get(dragon_id)
+                .map(|d| [d.position.x, d.position.y, d.position.z]);
+            let (knockback, _) = self.extra_knockback("minecraft:ender_dragon", origin, scale);
             self.attack_effects(area, sweep, None, false, super::mace::Spared::Nothing, None);
-            self.post_attack_dragon_burst();
+            self.set_player_hurt_target(None);
+            // `itemAttackInteraction` hands the weapon the part's parent dragon.
+            // A crystal is no LivingEntity: only the post-attack effects run.
+            if self.hit_dragon_part(id).is_some() {
+                self.weapon_hit_dragon(dragon_id);
+            } else {
+                self.post_attack_dragon_burst(dragon_id);
+            }
             self.special_attack_slowdown(knockback);
             self.special_attack_exhaustion();
         }
@@ -63,6 +91,10 @@ impl Game<'_> {
         if !self.before_block(d) || self.mob_hit().is_some_and(|m| m.1 < d) {
             return false;
         }
+        self.strike_cart(i)
+    }
+
+    pub(super) fn strike_cart(&mut self, i: usize) -> bool {
         let burning = self
             .held()
             .is_some_and(|s| s.enchantment_level("minecraft:fire_aspect") > 0);
@@ -70,7 +102,16 @@ impl Game<'_> {
         // Player.attack's full damage against the cart's entity type.
         let id = self.carts[i].id as i32;
         let kind = self.carts[i].kind.id();
-        let (damage, scale, _, magic) = self.melee_damage(kind, false, Some(id as u32));
+        let victim = self.carts[i].position;
+        let ((damage, scale, _, magic), admitted) =
+            self.melee_damage_with_admission(kind, false, Some(id as u32));
+        if !admitted {
+            // Player.attack: no base or enchantment damage, so no hurt, no
+            // sounds and no sweep; `onAttack` still resets the charge.
+            self.attack_ticks = 0;
+            self.swing_arm();
+            return true;
+        }
         let sweep = self.sweep_before_hit(kind, false);
         let attacker = self.own_entity_id();
         let source = horizon_client::health::HurtSource {
@@ -87,7 +128,9 @@ impl Game<'_> {
         ) && self.hurt_cart_result(i, damage, self.creative, burning, CartHit::player())
             && damage > 0.0
         {
-            let (knockback, _) = self.extra_knockback(kind, scale);
+            self.set_player_hurt_target(None);
+            let (knockback, _) =
+                self.extra_knockback(kind, Some([victim.x, victim.y, victim.z]), scale);
             self.special_attack_slowdown(knockback);
             self.special_attack_exhaustion();
         }

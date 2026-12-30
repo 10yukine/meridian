@@ -13,6 +13,19 @@
 //! - `padding`: [u8; 2]
 
 use super::Sides;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Whether background meshing workers should pre-build [`MeshletDesc`] descriptors alongside
+/// `SectionMesh::sort_solid` (`HORIZON_MESH_SHADER=1` on a mesh-shader-capable device).
+static PACK_MESHLETS: AtomicBool = AtomicBool::new(false);
+
+pub fn pack_meshlets(on: bool) {
+    PACK_MESHLETS.store(on, Ordering::Relaxed);
+}
+
+pub fn packing_meshlets() -> bool {
+    PACK_MESHLETS.load(Ordering::Relaxed)
+}
 
 /// Maximum number of quads grouped into a single meshlet.
 /// 64 quads = 256 vertices and 128 triangles, optimal for modern hardware mesh workgroups.
@@ -175,19 +188,37 @@ impl GpuMeshlet {
     }
 }
 
+/// Quantizes a lower-bound coordinate in `[0.0, 255.0]` to `u8`, matching piecewise
+/// `floor().clamp(0, 15)` on `0.0..=16.0` and `floor().clamp(16, 254)` on `16.0..=255.0`
+/// without calling libm `floorf`.
+#[inline]
+fn quantize_lo(v: f32) -> u8 {
+    (v as u8).min(254) - u8::from(v == 16.0)
+}
+
+/// Quantizes an upper-bound coordinate in `[0.0, 255.0]` to `u8`, matching piecewise
+/// `ceil().clamp(1, 16)` on `0.0..=16.0` and `ceil().clamp(17, 255)` on `16.0..=255.0`
+/// without calling libm `ceilf`.
+#[inline]
+fn quantize_hi(v: f32) -> u8 {
+    let i = v as u8;
+    (i + u8::from(f32::from(i) < v)).max(1)
+}
+
 /// Bounding box helper for building quantized sub-AABBs [0..16] (or conservative bounds up to 255).
+/// Accumulates branchless float extrema across vertices and quantizes once at [`Self::build`].
 #[derive(Clone, Copy, Debug)]
 pub struct SubAabbBuilder {
-    pub min: [u8; 3],
-    pub max: [u8; 3],
+    min_f: [f32; 3],
+    max_f: [f32; 3],
     pub unbounded: bool,
 }
 
 impl Default for SubAabbBuilder {
     fn default() -> Self {
         Self {
-            min: [u8::MAX; 3],
-            max: [0, 0, 0],
+            min_f: [f32::INFINITY; 3],
+            max_f: [f32::NEG_INFINITY; 3],
             unbounded: false,
         }
     }
@@ -195,43 +226,88 @@ impl Default for SubAabbBuilder {
 
 impl SubAabbBuilder {
     /// Expands the bounding box with a block coordinate inside a 16x16x16 section.
+    #[inline]
     pub fn include_block(&mut self, x: u8, y: u8, z: u8) {
-        let x = x.min(15);
-        let y = y.min(15);
-        let z = z.min(15);
-        self.min[0] = self.min[0].min(x);
-        self.min[1] = self.min[1].min(y);
-        self.min[2] = self.min[2].min(z);
-        self.max[0] = self.max[0].max(x + 1);
-        self.max[1] = self.max[1].max(y + 1);
-        self.max[2] = self.max[2].max(z + 1);
+        let coords = [x.min(15), y.min(15), z.min(15)];
+        for axis in 0..3 {
+            let lo = f32::from(coords[axis]);
+            let hi = f32::from(coords[axis] + 1);
+            if lo < self.min_f[axis] {
+                self.min_f[axis] = lo;
+            }
+            if hi > self.max_f[axis] {
+                self.max_f[axis] = hi;
+            }
+        }
     }
 
     /// Expands the bounding box using a quad's four section-local vertices.
+    #[inline]
     pub fn include_vertices(&mut self, quad: &[super::TerrainVertex; 4]) {
-        for v in quad {
-            for (axis, &coord) in v.pos.iter().enumerate() {
-                let (lo, hi) = if (0.0..=16.0).contains(&coord) {
-                    (
-                        coord.floor().clamp(0.0, 15.0) as u8,
-                        coord.ceil().clamp(1.0, 16.0) as u8,
-                    )
-                } else if (16.0..=255.0).contains(&coord) {
-                    (
-                        coord.floor().clamp(16.0, 254.0) as u8,
-                        coord.ceil().clamp(17.0, 255.0) as u8,
-                    )
-                } else {
-                    self.unbounded = true;
-                    (0, 16)
-                };
-                self.min[axis] = self.min[axis].min(lo);
-                self.max[axis] = self.max[axis].max(hi);
+        let p0 = quad[0].pos;
+        let p1 = quad[1].pos;
+        let p2 = quad[2].pos;
+        let p3 = quad[3].pos;
+        let mut qmin = p0;
+        let mut qmax = p0;
+        for p in [p1, p2, p3] {
+            for axis in 0..3 {
+                let c = p[axis];
+                if c < qmin[axis] {
+                    qmin[axis] = c;
+                }
+                if c > qmax[axis] {
+                    qmax[axis] = c;
+                }
             }
         }
-        for axis in 0..3 {
-            if self.min[axis] <= 254 {
-                self.max[axis] = self.max[axis].max(self.min[axis] + 1);
+        // Any NaN coordinate makes `sum` NaN so `sum >= 0.0` is false; without NaN,
+        // `qmin`/`qmax` hold the exact extrema across all four vertices.
+        let sum = (p0[0] + p0[1] + p0[2])
+            + (p1[0] + p1[1] + p1[2])
+            + (p2[0] + p2[1] + p2[2])
+            + (p3[0] + p3[1] + p3[2]);
+        if sum >= 0.0
+            && qmin[0] >= 0.0
+            && qmin[1] >= 0.0
+            && qmin[2] >= 0.0
+            && qmax[0] <= 255.0
+            && qmax[1] <= 255.0
+            && qmax[2] <= 255.0
+        {
+            for axis in 0..3 {
+                if qmin[axis] < self.min_f[axis] {
+                    self.min_f[axis] = qmin[axis];
+                }
+                if qmax[axis] > self.max_f[axis] {
+                    self.max_f[axis] = qmax[axis];
+                }
+            }
+        } else {
+            self.include_vertices_slow(quad);
+        }
+    }
+
+    #[cold]
+    fn include_vertices_slow(&mut self, quad: &[super::TerrainVertex; 4]) {
+        for v in quad {
+            for (axis, &coord) in v.pos.iter().enumerate() {
+                if (0.0..=255.0).contains(&coord) {
+                    if coord < self.min_f[axis] {
+                        self.min_f[axis] = coord;
+                    }
+                    if coord > self.max_f[axis] {
+                        self.max_f[axis] = coord;
+                    }
+                } else {
+                    self.unbounded = true;
+                    if 0.0 < self.min_f[axis] {
+                        self.min_f[axis] = 0.0;
+                    }
+                    if 16.0 > self.max_f[axis] {
+                        self.max_f[axis] = 16.0;
+                    }
+                }
             }
         }
     }
@@ -240,6 +316,34 @@ impl SubAabbBuilder {
     pub fn include_packed_record(&mut self, words: &[u32; 6]) -> bool {
         if words[5] & super::packed::FULL != 0 {
             return false;
+        }
+        if words[5] & super::packed::RECT != 0 {
+            let axis = ((words[5] >> 20) & 3) as usize;
+            if axis >= 3 {
+                return false;
+            }
+            let plane = (words[1] & 511) as f32 / 16.0;
+            let lo_u = ((words[1] >> 9) & 511) as f32 / 16.0;
+            let hi_u = (((words[1] >> 9) & 511) + ((words[1] >> 27) & 15) + 1) as f32 / 16.0;
+            let lo_w = ((words[1] >> 18) & 511) as f32 / 16.0;
+            let hi_w = (((words[1] >> 18) & 511) + ((words[5] >> 16) & 15) + 1) as f32 / 16.0;
+            let mut lo = [0.0f32; 3];
+            let mut hi = [0.0f32; 3];
+            lo[axis] = plane;
+            hi[axis] = plane;
+            lo[(axis + 1) % 3] = lo_u;
+            hi[(axis + 1) % 3] = hi_u;
+            lo[(axis + 2) % 3] = lo_w;
+            hi[(axis + 2) % 3] = hi_w;
+            for a in 0..3 {
+                if lo[a] < self.min_f[a] {
+                    self.min_f[a] = lo[a];
+                }
+                if hi[a] > self.max_f[a] {
+                    self.max_f[a] = hi[a];
+                }
+            }
+            return true;
         }
         let orient = (words[5] >> 12) & 0x3_ffff;
         self.include_block(
@@ -251,35 +355,38 @@ impl SubAabbBuilder {
     }
 
     /// Converts into a [u8; 6] array (min_xyz, max_xyz).
+    #[inline]
     pub fn build(self) -> [u8; 6] {
-        if self.min[0] > self.max[0] {
+        if self.min_f[0] > self.max_f[0] {
             [0, 0, 0, 16, 16, 16]
         } else {
-            [
-                self.min[0],
-                self.min[1],
-                self.min[2],
-                self.max[0],
-                self.max[1],
-                self.max[2],
-            ]
+            let mut out = [0u8; 6];
+            for axis in 0..3 {
+                let lo = quantize_lo(self.min_f[axis]);
+                let hi = quantize_hi(self.max_f[axis]).max(lo + 1);
+                out[axis] = lo;
+                out[axis + 3] = hi;
+            }
+            out
         }
     }
 }
 
 /// Shared partitioning loop preserving `Sides` bucket boundaries and optional per-quad
 /// cutout splitting (`quad_cutout`), chunking homogeneous runs into <= `MAX_MESHLET_QUADS`.
-fn partition_meshlets(
+fn partition_meshlets_into(
     sides: &Sides,
     quad_cutout: impl Fn(u32, bool) -> bool,
     mut build_range: impl FnMut(u32, u8) -> (u8, [u8; 6]),
-) -> Vec<MeshletDesc> {
-    let mut meshlets = Vec::new();
+    meshlets: &mut Vec<MeshletDesc>,
+) {
+    meshlets.clear();
     let total_quads = sides.quads();
     if total_quads == 0 {
-        return meshlets;
+        return;
     }
 
+    let is_split = sides.is_split();
     let mut prev_end = 0u32;
     for part_idx in 0..14 {
         let (bucket, is_cutout) = sides_slot(sides.is_grouped(), part_idx);
@@ -291,11 +398,16 @@ fn partition_meshlets(
         let plane_quant = quantize_plane(sides.bucket_plane(bucket));
         let mut run_start = prev_end;
         while run_start < end {
-            let run_cutout = quad_cutout(run_start, is_cutout);
-            let mut run_end = run_start + 1;
-            while run_end < end && quad_cutout(run_end, is_cutout) == run_cutout {
-                run_end += 1;
-            }
+            let (run_cutout, run_end) = if is_split {
+                (is_cutout, end)
+            } else {
+                let run_cutout = quad_cutout(run_start, is_cutout);
+                let mut run_end = run_start + 1;
+                while run_end < end && quad_cutout(run_end, is_cutout) == run_cutout {
+                    run_end += 1;
+                }
+                (run_cutout, run_end)
+            };
 
             let base_flags = if run_cutout {
                 MeshletDesc::FLAG_CUTOUT
@@ -323,8 +435,6 @@ fn partition_meshlets(
 
         prev_end = end;
     }
-
-    meshlets
 }
 
 /// Partitions a section's quads into meshlets conforming to `Sides` bucket and part boundaries.
@@ -332,7 +442,8 @@ pub fn build_meshlets(
     sides: &Sides,
     quad_bounds: impl Fn(u32) -> (u8, u8, u8),
 ) -> Vec<MeshletDesc> {
-    partition_meshlets(
+    let mut meshlets = Vec::new();
+    partition_meshlets_into(
         sides,
         |_q, default_cutout| default_cutout,
         |offset, count| {
@@ -343,18 +454,33 @@ pub fn build_meshlets(
             }
             (0, aabb.build())
         },
-    )
+        &mut meshlets,
+    );
+    meshlets
 }
 
-/// Returns the 4 spilled `[u32; 6]` vertex words for quad `q` when `packed[q]` carries `FULL`.
-fn spilled_quad_words(packed: &[[u32; 6]], q: u32) -> Option<&[[u32; 6]]> {
+/// The vertices of quad `q` when `packed[q]` carries `FULL`: a box quad's, or the four
+/// spilled ones.
+fn spilled_quad(packed: &[[u32; 6]], q: u32) -> Option<[super::TerrainVertex; 4]> {
+    use super::packed::{BOX, FULL};
     let words = packed.get(q as usize)?;
-    if words[5] & super::packed::FULL == 0 || words[0] == 0 {
+    if words[5] & FULL == 0 {
         return None;
     }
-    let spill = (q as usize).checked_add(words[0] as usize)?;
-    let end = spill.checked_add(4)?;
-    packed.get(spill..end)
+    let boxed = words[5] & BOX != 0;
+    let offset = if boxed { words[5] & 0xFFFF } else { words[0] };
+    let at = (q as usize).checked_add(offset as usize)?;
+    if offset == 0 {
+        return None;
+    }
+    if boxed {
+        let ends = packed.get(at)?;
+        return Some(std::array::from_fn(|i| {
+            super::packed::box_vertex(words, ends, i)
+        }));
+    }
+    let raw = packed.get(at..at.checked_add(4)?)?;
+    Some(std::array::from_fn(|i| bytemuck::cast(raw[i])))
 }
 
 /// Determines whether quad `q` requires cutout filtering (`PASS_CUTOUT`).
@@ -372,8 +498,7 @@ fn quad_is_cutout(
     {
         return ((words[3] & 0xFFFF) as u16 & super::OPAQUE_LAYER) == 0;
     }
-    if let Some(raw_quad) = spilled_quad_words(packed, q) {
-        let v: &super::TerrainVertex = bytemuck::cast_ref(&raw_quad[0]);
+    if let Some([v, ..]) = spilled_quad(packed, q) {
         return (v.layer & super::OPAQUE_LAYER) == 0;
     }
     default_cutout
@@ -405,44 +530,125 @@ fn include_section_quad(
     {
         return 0;
     }
-    if let Some(raw_quad) = spilled_quad_words(packed, q) {
-        let quad: [super::TerrainVertex; 4] = std::array::from_fn(|i| bytemuck::cast(raw_quad[i]));
+    if let Some(quad) = spilled_quad(packed, q) {
         aabb.include_vertices(&quad);
     }
     MeshletDesc::FLAG_FULL_VERTICES
 }
 
 /// Extracts sub-section meshlets directly from a section's `Sides`, unpacked `solid` vertices,
-/// and optional compact 24-byte `packed` records (`mesher/packed.rs`).
+/// and optional compact 24-byte `packed` records (`mesher/packed.rs`) into `out`.
 ///
 /// Guarantees every emitted meshlet descriptor is homogeneous in `FLAG_CUTOUT`: even when given an
 /// unsorted mesh (`Sides::unsorted`), contiguous opaque and cutout runs are split into separate
 /// descriptors so `ts_terrain` pass filtering matches per-quad `opaque_quad`.
+pub fn build_section_meshlets_into(
+    sides: &Sides,
+    solid: &[super::TerrainVertex],
+    packed: &[[u32; 6]],
+    out: &mut Vec<MeshletDesc>,
+) {
+    let _ = build_section_meshlets_with_bounds(sides, solid, packed, out);
+}
+
+/// Same as [`build_section_meshlets_into`], also returning the exact raw float `[min, max]`
+/// extrema across `solid` when every quad in `sides` comes directly from `solid` and all
+/// vertices lie within `[0.0, 255.0]`, letting `SectionMesh::sort_solid` reuse them instead
+/// of re-scanning `solid` in `compute_bounds`.
+pub(super) fn build_section_meshlets_with_bounds(
+    sides: &Sides,
+    solid: &[super::TerrainVertex],
+    packed: &[[u32; 6]],
+    out: &mut Vec<MeshletDesc>,
+) -> Option<([f32; 3], [f32; 3])> {
+    let total_quads = sides.quads() as usize;
+    let (solid_quads, solid_rest) = solid.as_chunks::<4>();
+    let has_all_solid =
+        total_quads > 0 && solid_rest.is_empty() && solid_quads.len() == total_quads;
+    let has_all_packed = packed.len() >= total_quads;
+    let mut solid_min = [f32::INFINITY; 3];
+    let mut solid_max = [f32::NEG_INFINITY; 3];
+    let mut bounds_valid = has_all_solid;
+
+    partition_meshlets_into(
+        sides,
+        |q, default_cutout| quad_is_cutout(q, default_cutout, solid, packed),
+        |offset, count| {
+            let mut aabb = SubAabbBuilder::default();
+            let start = offset as usize;
+            let end = start + usize::from(count);
+            let mut extra_flags = if end <= solid_quads.len() {
+                for quad in &solid_quads[start..end] {
+                    aabb.include_vertices(quad);
+                }
+                if has_all_packed {
+                    if packed[start..end]
+                        .iter()
+                        .any(|w| w[5] & super::packed::FULL != 0)
+                    {
+                        MeshletDesc::FLAG_FULL_VERTICES
+                    } else {
+                        0
+                    }
+                } else if packed.is_empty()
+                    || (start..end).any(|q| {
+                        packed
+                            .get(q)
+                            .is_none_or(|w| w[5] & super::packed::FULL != 0)
+                    })
+                {
+                    MeshletDesc::FLAG_FULL_VERTICES
+                } else {
+                    0
+                }
+            } else {
+                bounds_valid = false;
+                let mut flags = 0u8;
+                for q in offset..(offset + u32::from(count)) {
+                    flags |= include_section_quad(q, solid, packed, &mut aabb);
+                }
+                flags
+            };
+            if aabb.unbounded {
+                extra_flags |= MeshletDesc::FLAG_UNBOUNDED;
+                bounds_valid = false;
+            } else if bounds_valid {
+                for axis in 0..3 {
+                    if aabb.min_f[axis] < solid_min[axis] {
+                        solid_min[axis] = aabb.min_f[axis];
+                    }
+                    if aabb.max_f[axis] > solid_max[axis] {
+                        solid_max[axis] = aabb.max_f[axis];
+                    }
+                }
+            }
+            (extra_flags, aabb.build())
+        },
+        out,
+    );
+
+    if bounds_valid && solid_min[0] <= solid_max[0] {
+        Some((solid_min, solid_max))
+    } else {
+        None
+    }
+}
+
+/// Extracts sub-section meshlets directly from a section's `Sides`, unpacked `solid` vertices,
+/// and optional compact 24-byte `packed` records (`mesher/packed.rs`).
 pub fn build_section_meshlets(
     sides: &Sides,
     solid: &[super::TerrainVertex],
     packed: &[[u32; 6]],
 ) -> Vec<MeshletDesc> {
-    partition_meshlets(
-        sides,
-        |q, default_cutout| quad_is_cutout(q, default_cutout, solid, packed),
-        |offset, count| {
-            let mut aabb = SubAabbBuilder::default();
-            let mut extra_flags = 0u8;
-            for q in offset..(offset + u32::from(count)) {
-                extra_flags |= include_section_quad(q, solid, packed, &mut aabb);
-            }
-            if aabb.unbounded {
-                extra_flags |= MeshletDesc::FLAG_UNBOUNDED;
-            }
-            (extra_flags, aabb.build())
-        },
-    )
+    let mut out = Vec::new();
+    build_section_meshlets_into(sides, solid, packed, &mut out);
+    out
 }
 
 /// Quantizes a float plane threshold [0.0..16.0] to a u8 in [0..255].
 fn quantize_plane(plane: f32) -> u8 {
-    (plane.clamp(0.0, 16.0) * (255.0 / 16.0)).round() as u8
+    crate::fast_round::round_f32_to_u8(plane.clamp(0.0, 16.0) * (255.0 / 16.0))
 }
 
 /// Slot mapping identical to mesher/sides.rs.
@@ -455,265 +661,4 @@ fn sides_slot(grouped: bool, n: usize) -> (usize, bool) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn test_quad(x: f32, y: f32, z: f32, layer: u16) -> [super::super::TerrainVertex; 4] {
-        let v = |dx, dy, dz, u, v_coord| super::super::TerrainVertex {
-            pos: [x + dx, y + dy, z + dz],
-            uv: [u, v_coord],
-            layer,
-            light: 0xF0F0,
-            color: 0xFFFF_FFFF,
-        };
-        [
-            v(0.0, 1.0, 0.0, 0, 0),
-            v(0.0, 1.0, 1.0, 0, 32 << 10),
-            v(1.0, 1.0, 1.0, 32 << 10, 32 << 10),
-            v(1.0, 1.0, 0.0, 32 << 10, 0),
-        ]
-    }
-
-    #[test]
-    fn meshlet_desc_size_and_alignment() {
-        assert_eq!(std::mem::size_of::<MeshletDesc>(), 16);
-        assert_eq!(std::mem::align_of::<MeshletDesc>(), 4);
-    }
-
-    #[test]
-    fn sub_aabb_builder_expands_correctly() {
-        let mut b = SubAabbBuilder::default();
-        b.include_block(2, 3, 4);
-        b.include_block(10, 12, 14);
-        assert_eq!(b.build(), [2, 3, 4, 11, 13, 15]);
-    }
-
-    #[test]
-    fn meshlet_partition_preserves_quad_count() {
-        let sides = Sides::unsorted(150);
-        let meshlets = build_meshlets(&sides, |q| ((q % 16) as u8, 0, 0));
-        assert_eq!(meshlets.len(), 3); // 64 + 64 + 22 = 150
-        assert_eq!(meshlets[0].quad_count, 64);
-        assert_eq!(meshlets[1].quad_count, 64);
-        assert_eq!(meshlets[2].quad_count, 22);
-
-        let sum: u32 = meshlets.iter().map(|m| m.quad_count as u32).sum();
-        assert_eq!(sum, 150);
-    }
-
-    #[test]
-    fn build_section_meshlets_from_packed_and_unpacked_quads() {
-        let q0 = test_quad(2.0, 3.0, 4.0, super::super::OPAQUE_LAYER);
-        let q1 = test_quad(5.0, 3.0, 6.0, super::super::OPAQUE_LAYER);
-        let solid: Vec<super::super::TerrainVertex> = q0.into_iter().chain(q1).collect();
-        let packed_words = [
-            super::super::packed::pack_quad(&q0, super::super::packed::WHITE).expect("packs"),
-            [0, 0, 0, 0, 0, super::super::packed::FULL],
-        ];
-        let sides = Sides::unsorted(2);
-        let meshlets = build_section_meshlets(&sides, &solid, &packed_words);
-        assert_eq!(meshlets.len(), 1);
-        assert_eq!(meshlets[0].quad_count, 2);
-        assert_ne!(meshlets[0].flags & MeshletDesc::FLAG_FULL_VERTICES, 0);
-        assert!(!meshlets[0].is_cutout());
-        assert_eq!(meshlets[0].min_corner(), [2, 4, 4]);
-        assert_eq!(meshlets[0].max_corner(), [6, 5, 7]);
-
-        // Rebase via canonical Step 2 `to_gpu(solid_base)` conversion.
-        let gpu = meshlets[0].to_gpu(super::super::packed::PACKED_BASE + 128);
-        assert_eq!(gpu.vertex_base, super::super::packed::PACKED_BASE + 128);
-
-        // Verify pure packed layout including spilled FULL records read directly from `packed` when `solid` is empty.
-        let mut q_non_grid = q1;
-        q_non_grid[0].pos[0] += 0.25; // forces spill to FULL in `packed::layout`
-        let all_quads = [q0, q0, q0, q0, q_non_grid];
-        let spill_solid: Vec<_> = all_quads.into_iter().flatten().collect();
-        let spill_tints = [super::super::packed::WHITE; 5];
-        let layout = super::super::packed::layout(&spill_solid, &spill_tints);
-        assert!(!layout.is_empty());
-        let spill_meshlets = build_section_meshlets(&Sides::unsorted(5), &[], &layout);
-        assert_eq!(spill_meshlets.len(), 1);
-        assert_ne!(spill_meshlets[0].flags & MeshletDesc::FLAG_FULL_VERTICES, 0);
-        assert_eq!(spill_meshlets[0].min_corner(), [2, 4, 4]);
-        assert_eq!(spill_meshlets[0].max_corner(), [6, 5, 7]);
-
-        // Pure compact quads without any FULL records must leave FLAG_FULL_VERTICES unset.
-        let all_packed = vec![
-            super::super::packed::pack_quad(&q0, super::super::packed::WHITE).unwrap(),
-            super::super::packed::pack_quad(&q1, super::super::packed::WHITE).unwrap(),
-        ];
-        let packed_only = build_section_meshlets(&sides, &solid, &all_packed);
-        assert_eq!(packed_only[0].flags & MeshletDesc::FLAG_FULL_VERTICES, 0);
-        assert_eq!(packed_only[0].min_corner(), [2, 4, 4]);
-        assert_eq!(packed_only[0].max_corner(), [6, 5, 7]);
-    }
-
-    #[test]
-    fn build_section_meshlets_splits_mixed_unsorted_cutout_runs() {
-        let q0 = test_quad(1.0, 2.0, 3.0, super::super::OPAQUE_LAYER);
-        let q1 = test_quad(2.0, 2.0, 3.0, 0); // cutout
-        let q2 = test_quad(3.0, 2.0, 3.0, 0); // cutout
-        let q3 = test_quad(4.0, 2.0, 3.0, super::super::OPAQUE_LAYER);
-        let quads = [q0, q1, q2, q3];
-        let solid: Vec<_> = quads.into_iter().flatten().collect();
-        let sides = Sides::unsorted(4);
-
-        let meshlets = build_section_meshlets(&sides, &solid, &[]);
-        assert_eq!(meshlets.len(), 3);
-        assert_eq!(
-            (
-                meshlets[0].quad_offset,
-                meshlets[0].quad_count,
-                meshlets[0].is_cutout()
-            ),
-            (0, 1, false)
-        );
-        assert_eq!(
-            (
-                meshlets[1].quad_offset,
-                meshlets[1].quad_count,
-                meshlets[1].is_cutout()
-            ),
-            (1, 2, true)
-        );
-        assert_eq!(
-            (
-                meshlets[2].quad_offset,
-                meshlets[2].quad_count,
-                meshlets[2].is_cutout()
-            ),
-            (3, 1, false)
-        );
-
-        let covered: u32 = meshlets.iter().map(|m| u32::from(m.quad_count)).sum();
-        assert_eq!(covered, 4);
-    }
-
-    #[test]
-    fn build_section_meshlets_preserves_sorted_buckets_and_planes() {
-        let quad_top_opaque = test_quad(2.0, 3.0, 4.0, super::super::OPAQUE_LAYER);
-        // Bottom face (-Y) cutout quad at y = 1.0
-        let v = |x, y, z, layer| super::super::TerrainVertex {
-            pos: [x, y, z],
-            uv: [0, 0],
-            layer,
-            light: 0xF0F0,
-            color: 0xFFFF_FFFF,
-        };
-        let quad_bottom_cutout = [
-            v(6.0, 1.0, 6.0, 0),
-            v(7.0, 1.0, 6.0, 0),
-            v(7.0, 1.0, 7.0, 0),
-            v(6.0, 1.0, 7.0, 0),
-        ];
-        let mut solid: Vec<_> = quad_top_opaque
-            .into_iter()
-            .chain(quad_bottom_cutout)
-            .collect();
-        let mut tints = vec![super::super::packed::WHITE; 2];
-        let sides = super::super::sort_tinted(&mut solid, &mut tints);
-        let packed = super::super::packed::layout(&solid, &tints);
-
-        let meshlets = build_section_meshlets(&sides, &solid, &packed);
-        assert_eq!(meshlets.len(), 2);
-        let total_quads: u32 = meshlets.iter().map(|m| u32::from(m.quad_count)).sum();
-        assert_eq!(total_quads, 2);
-        assert!(meshlets.iter().any(|m| m.bucket == 3 && !m.is_cutout()));
-        assert!(meshlets.iter().any(|m| m.bucket == 6 && m.is_cutout()));
-        for m in &meshlets {
-            let start = m.quad_offset as usize;
-            for q in start..(start + m.quad_count as usize) {
-                let q_cutout = (solid[q * 4].layer & super::super::OPAQUE_LAYER) == 0;
-                assert_eq!(m.is_cutout(), q_cutout);
-            }
-        }
-    }
-
-    fn desc_in_frustum(desc: &MeshletDesc, planes: &[[f32; 4]; 6]) -> bool {
-        if desc.is_unbounded() {
-            return true;
-        }
-        let bmin = desc.min_corner().map(f32::from);
-        let bmax = desc.max_corner().map(f32::from);
-        planes.iter().all(|&[nx, ny, nz, w]| {
-            let px = if nx >= 0.0 { bmax[0] } else { bmin[0] };
-            let py = if ny >= 0.0 { bmax[1] } else { bmin[1] };
-            let pz = if nz >= 0.0 { bmax[2] } else { bmin[2] };
-            nx * px + ny * py + nz * pz + w >= 0.0
-        })
-    }
-
-    #[test]
-    fn build_section_meshlets_keeps_conservative_bounds_across_section_edges() {
-        let mut q_ext_east = test_quad(15.0, 2.0, 2.0, super::super::OPAQUE_LAYER);
-        q_ext_east[2].pos[0] = 16.25;
-        q_ext_east[3].pos[0] = 16.25;
-
-        let mut q_ext_west = test_quad(0.0, 2.0, 2.0, super::super::OPAQUE_LAYER);
-        q_ext_west[0].pos[0] = -0.25;
-        q_ext_west[1].pos[0] = -0.25;
-
-        let q_in = test_quad(4.0, 2.0, 2.0, super::super::OPAQUE_LAYER);
-
-        // Frustum plane between section edge x=16.0 and extending vertex x=16.25 (x >= 16.125).
-        let east_planes = [
-            [1.0, 0.0, 0.0, -16.125],
-            [-1.0, 0.0, 0.0, 32.0],
-            [0.0, 1.0, 0.0, 16.0],
-            [0.0, -1.0, 0.0, 16.0],
-            [0.0, 0.0, 1.0, 16.0],
-            [0.0, 0.0, -1.0, 16.0],
-        ];
-        // Frustum plane between section edge x=0.0 and extending vertex x=-0.25 (x <= -0.125).
-        let west_planes = [
-            [1.0, 0.0, 0.0, 16.0],
-            [-1.0, 0.0, 0.0, -0.125],
-            [0.0, 1.0, 0.0, 16.0],
-            [0.0, -1.0, 0.0, 16.0],
-            [0.0, 0.0, 1.0, 16.0],
-            [0.0, 0.0, -1.0, 16.0],
-        ];
-
-        // In-range geometry retains compact [0..16] bounds and is correctly culled beyond x=16.125.
-        let in_solid: Vec<_> = q_in.into_iter().collect();
-        let in_meshlets = build_section_meshlets(&Sides::unsorted(1), &in_solid, &[]);
-        assert!(!in_meshlets[0].is_unbounded());
-        assert_eq!(in_meshlets[0].max_corner(), [5, 4, 3]);
-        assert!(!desc_in_frustum(&in_meshlets[0], &east_planes));
-
-        // 1. Raw solid quads extending past east (+X = 16.25) and west (-X = -0.25) section edges.
-        let east_raw: Vec<_> = q_ext_east.into_iter().collect();
-        let east_meshlets = build_section_meshlets(&Sides::unsorted(1), &east_raw, &[]);
-        assert!(!east_meshlets[0].is_unbounded());
-        assert_eq!(east_meshlets[0].max_corner()[0], 17);
-        assert!(desc_in_frustum(&east_meshlets[0], &east_planes));
-
-        let west_raw: Vec<_> = q_ext_west.into_iter().collect();
-        let west_meshlets = build_section_meshlets(&Sides::unsorted(1), &west_raw, &[]);
-        assert!(west_meshlets[0].is_unbounded());
-        assert!(desc_in_frustum(&west_meshlets[0], &west_planes));
-
-        // 2. Spilled FULL packed quads preserve the exact same conservative/unbounded behavior.
-        let spill_tints = [super::super::packed::WHITE; 5];
-        let east_spill_solid: Vec<_> = [q_in, q_in, q_in, q_in, q_ext_east]
-            .into_iter()
-            .flatten()
-            .collect();
-        let east_packed = super::super::packed::layout(&east_spill_solid, &spill_tints);
-        assert!(!east_packed.is_empty());
-        let east_spill_meshlets = build_section_meshlets(&Sides::unsorted(5), &[], &east_packed);
-        assert!(!east_spill_meshlets[0].is_unbounded());
-        assert_eq!(east_spill_meshlets[0].max_corner()[0], 17);
-        assert!(desc_in_frustum(&east_spill_meshlets[0], &east_planes));
-
-        let west_spill_solid: Vec<_> = [q_in, q_in, q_in, q_in, q_ext_west]
-            .into_iter()
-            .flatten()
-            .collect();
-        let west_packed = super::super::packed::layout(&west_spill_solid, &spill_tints);
-        assert!(!west_packed.is_empty());
-        let west_spill_meshlets = build_section_meshlets(&Sides::unsorted(5), &[], &west_packed);
-        assert!(west_spill_meshlets[0].is_unbounded());
-        assert!(desc_in_frustum(&west_spill_meshlets[0], &west_planes));
-    }
-}
+mod tests;

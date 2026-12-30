@@ -317,6 +317,20 @@
       "size": 696
     },
     {
+      "path": "ui/pick_block.png",
+      "source": "ui/pick_block.png",
+      "git_blob": "318334a31df6cc24a500e4aa8e8de34afebe0391",
+      "sha256": "cbcb50c4d5f097a78adac3a8ef7e63e9287f31f1ffdb6f94b987fed089d1838f",
+      "size": 242
+    },
+    {
+      "path": "ui/pick_block_pressed.png",
+      "source": "ui/pick_block_pressed.png",
+      "git_blob": "24826a98299deed49508e32cea0b4b9463ea28dc",
+      "sha256": "a7ec683494c5c1daf1e134e35a549b7d1b568cc9266b82f39783ed52675ac110",
+      "size": 248
+    },
+    {
       "path": "ui/more-dots.png",
       "source": "ui/more-dots.png",
       "git_blob": "db8fe214873e731c978f10772e30d2fc89afec5a",

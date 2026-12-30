@@ -11,6 +11,10 @@ before when it is not ignored and runs it too when it is. A rerun is read from i
 to the `.status()`, `.output()` or `.spawn()` that runs it, or to the end of the helper that returns it built (at
 most 40 lines). Running it again changes nothing.
 
+A rerun whose child reads its own argv as launch arguments (`LaunchArguments` takes an argument it does not know as a
+`--key value` pair, so a lone `--include-ignored` would take `--exact` as its value and leave NAME without one) is
+left alone when its lines carry a `// reexec_include_ignored: skip` comment saying so.
+
 Usage: reexec_include_ignored.py [--check]   (--check: list the reruns that lack it, change nothing; exit 1 if any)
 """
 import re
@@ -18,11 +22,19 @@ import subprocess
 import sys
 from pathlib import Path
 
+if __package__:
+    from . import rust_tests
+else:
+    import rust_tests
+
 ROOT = Path(__file__).resolve().parents[2]
 START = re.compile(r"Command::new\(")
 END = re.compile(r"\.\s*(?:status|output|spawn)\s*\(\s*\)")
 SELECTS = re.compile(r'"--(?:include-)?ignored"')
-EXACT = '"--exact"'
+EXACT = re.compile(r'(?:\br(?P<hashes>#*)"--exact"(?P=hashes)|"--exact")')
+ARGUMENTS = frozenset({"--exact", "--ignored", "--include-ignored"})
+SINGLE_ARG = re.compile(r"\.\s*arg\s*\(\s*$")
+SKIP = re.compile(r"//\s*reexec_include_ignored:\s*skip\b")
 
 
 def reruns(lines):
@@ -35,35 +47,47 @@ def reruns(lines):
                 # Run where it is built, or returned built (a helper ending in `}` at or above its indentation).
                 closes = end > index and lines[end].strip() == "}" and len(lines[end]) - len(lines[end].lstrip()) < indent
                 if END.search(lines[end]) or closes:
-                    if any(EXACT in text for text in lines[index:end + 1]):
+                    if any(EXACT.search(text) for text in lines[index:end + 1]):
                         found.append((index, end))
                     break
     return found
 
 
 def missing(lines):
-    """The reruns among `lines` that select by `--exact` without `--ignored` or `--include-ignored`."""
-    return [(start, end) for start, end in reruns(lines)
-            if not any(SELECTS.search(text) for text in lines[start:end + 1])]
+    """The reruns among `lines` that select by `--exact` without `--ignored` or `--include-ignored`, and not marked
+    `// reexec_include_ignored: skip`."""
+    found = []
+    for start, end in reruns(lines):
+        command = "\n".join(lines[start:end + 1])
+        arguments = rust_tests.blank(command, keep=ARGUMENTS)
+        if EXACT.search(arguments) and not SELECTS.search(arguments) and not SKIP.search(command):
+            found.append((start, end))
+    return found
 
 
 def fix(lines):
     for start, end in missing(lines):
-        for index in range(start, end + 1):
-            if EXACT in lines[index]:
-                if re.search(r'\.arg\(\s*"--exact"\s*\)', lines[index]):
-                    lines[index] = lines[index].replace('.arg("--exact")', '.arg("--include-ignored").arg("--exact")', 1)
-                elif lines[index].strip() == f"{EXACT},":
-                    indent = lines[index][:len(lines[index]) - len(lines[index].lstrip())]
-                    lines[index] = f'{indent}"--include-ignored",\n{lines[index]}'
-                else:
-                    lines[index] = lines[index].replace(EXACT, f'"--include-ignored", {EXACT}', 1)
-                break
+        command = "\n".join(lines[start:end + 1])
+        arguments = rust_tests.blank(command, keep=ARGUMENTS)
+        exact = EXACT.search(arguments)
+        if arg := SINGLE_ARG.search(arguments, 0, exact.start()):
+            # Keep the original .arg call, including any comments and line breaks around its argument.
+            offset = arg.start()
+            insert = '.arg("--include-ignored")'
+        else:
+            offset = exact.start()
+            insert = '"--include-ignored", '
+        index = start + command.count("\n", 0, offset)
+        column = offset - command.rfind("\n", 0, offset) - 1
+        line = lines[index]
+        if offset == exact.start() and line.strip() == f"{exact.group()},":
+            insert = f'"--include-ignored",\n{line[:column]}'
+        lines[index] = line[:column] + insert + line[column:]
     return lines
 
 
 def sources():
-    listing = subprocess.run(["git", "ls-files", "-z", "--", "*.rs", ":!launcher"], cwd=ROOT, capture_output=True,
+    listing = subprocess.run(["git", "ls-files", "-z", "--", "*.rs"], cwd=ROOT, capture_output=True,
                              text=True, check=True)
     return [ROOT / path for path in filter(None, listing.stdout.split("\0"))]
 

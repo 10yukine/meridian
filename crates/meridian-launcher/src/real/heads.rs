@@ -63,6 +63,16 @@ impl Cache {
         None
     }
 
+    /// Read only an already decoded face. A cache miss must not enqueue a fetch.
+    pub(super) fn ready_head(&self, player: &Account) -> Option<Head> {
+        let entries = self.0.lock().unwrap();
+        let entry = entries.iter().find(|entry| &entry.player == player)?;
+        match &*entry.status.lock().unwrap() {
+            Status::Ready(face, _, _) => Some(*face),
+            _ => None,
+        }
+    }
+
     /// The whole skin [`Self::get`] loaded for `player`, once it has.
     pub(super) fn skin(&self, player: &Account) -> Option<Arc<[u8]>> {
         let entries = self.0.lock().unwrap();
@@ -80,6 +90,14 @@ impl Cache {
         match &*entry.status.lock().unwrap() {
             Status::Ready(_, skin, png) => Some((png.clone(), skin.clone())),
             _ => None,
+        }
+    }
+
+    pub(super) fn reuse_face_at(&self, player: &Account, url: String, png: &[u8]) {
+        if let Some(entry) = self.0.lock().unwrap().iter_mut().find(|entry| &entry.player == player)
+            && matches!(&*entry.status.lock().unwrap(), Status::Ready(_, _, cached) if &**cached == png)
+        {
+            entry.url = url;
         }
     }
 
@@ -339,4 +357,31 @@ mod tests {
         // Before Setup the file is missing: no face yet (retried later), never a panic.
         assert_eq!(load(&source), None);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn cached_profile_face_does_not_create_cache_entries_or_workers() {
+    let ready = Account::Offline { name: "LocalIGN".into() };
+    let loading = Account::Offline { name: "Pending".into() };
+    let missing = Account::Offline { name: "NotCached".into() };
+    let face = [87; 8 * 8 * 4];
+    let cache = Cache(Mutex::new(vec![
+        Entry {
+            player: ready.clone(),
+            url: "unused".into(),
+            status: Arc::new(Mutex::new(Status::Ready(
+                face, Arc::from(Vec::<u8>::new()), Arc::from(Vec::<u8>::new()),
+            ))),
+        },
+        Entry {
+            player: loading.clone(),
+            url: "unused".into(),
+            status: Arc::new(Mutex::new(Status::Loading)),
+        },
+    ]));
+    assert_eq!(cache.ready_head(&ready), Some(face));
+    assert_eq!(cache.ready_head(&loading), None);
+    assert_eq!(cache.ready_head(&missing), None);
+    assert_eq!(cache.0.lock().unwrap().len(), 2);
 }

@@ -46,7 +46,6 @@ def corpus(facts):
         f['movement'].pop('check');f['movement']['free']=True
         f['movement']['delta']=[bits(v) for v in [(0,0,0),(.5,.2,0),(0,.8,.5),(-.2,0,-.2)][i%4]]
         yield f
-    air=facts['defaults']['minecraft:air']
     for state in [facts['defaults']['minecraft:'+n] for n in ['air','water','lava','seagrass','kelp','bubble_column','water_cauldron','scaffolding','powder_snow','stone']]:
         for y in [-32,-16,-.1,0,15.9,31,32,64]:
             for dx in [-16,-.5,0,.5,16,32]:
@@ -85,7 +84,7 @@ def main():
              'dev.horizonlab.parity.VanillaRegistryCollisionScanOracle', mode, build], side+'-'+mode)
     java('server', 'export')
     facts = json.loads((build/'facts.json').read_text())
-    if len(facts['states']) != 35723:raise AssertionError('Incomplete pinned registry')
+    if len(facts['states']) != 37840:raise AssertionError('Incomplete pinned registry')
     definitions = json.loads((build/'definitions.json').read_text())
     count = 0
     with (build/'inputs.txt').open('w') as output:
@@ -94,9 +93,9 @@ def main():
     fixture_paths = [build/name for name in ['inputs.txt', 'facts.json', 'definitions.json',
                                             'block-registry.nbt', 'cached-collision.nbt', 'tags.json']]
     fixtures = base.source_hashes(fixture_paths)
-    run(['cargo', 'build', '--locked', '--release', '-p', 'horizon-world', '--example', 'world_probe'], 'compile-rust')
+    run(['cargo', 'build', '--locked', '--profile', 'fast', '-p', 'horizon-world', '--example', 'world_probe'], 'compile-rust')
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--locked', '--no-deps', '--format-version', '1'], cwd=lab.ROOT))
-    binary = Path(metadata['target_directory'])/'release/examples'/('world_probe.exe' if os.name=='nt' else 'world_probe')
+    binary = Path(metadata['target_directory'])/'fast/examples'/('world_probe.exe' if os.name=='nt' else 'world_probe')
     run([binary, 'registry_collision_scan_fixture', build], 'rust');references = []
     for side, jar in jars.items():
         java(side, side)

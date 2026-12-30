@@ -9,8 +9,11 @@ pub mod jigsaw;
 pub mod legacy;
 pub mod mansion;
 pub mod mineshaft;
+pub mod mod_candidates;
+pub mod mod_placements;
 pub mod mod_types;
 pub mod monument;
+pub mod monument_floor;
 pub mod nether_fossil;
 pub mod ocean_ruin;
 pub mod piece_limited;
@@ -23,23 +26,21 @@ pub mod start;
 pub mod start_checks;
 pub mod stronghold;
 pub mod template;
+pub mod template_file;
 pub mod temple;
 
 use horizon_core::geometry::Direction;
 use processor::ProcessorList;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    io::Read,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock, RwLock},
 };
 pub mod block_entity_transform;
 
-pub use template::{BlockInfo, EntityInfo, JigsawInfo, StructureTemplate, save_nbt};
-use {
-    crate::registry::{BlockRegistry, BlockStateId},
-    horizon_core::nbt::Limits,
-};
+use crate::registry::{BlockRegistry, BlockStateId};
+pub use template::{BlockInfo, BlockRef, EntityInfo, JigsawInfo, StructureTemplate, save_nbt};
+use template_file::TemplateFile;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Rotation {
@@ -217,6 +218,12 @@ impl StateTransforms {
     ) -> BlockStateId {
         crate::native_worldgen_hooks::rotate(state, pos, rotation, self.rotate(state, rotation))
     }
+    /// `BlockState.mirror(mirror)` as a template places `state` at `pos`, before
+    /// [`Self::rotate_at`]: this table's mirrored state, or another state of the block its
+    /// parts answer (`mirror`). Every template placement mirrors its states through here.
+    pub fn mirror_at(&self, state: BlockStateId, pos: [i32; 3], mirror: Mirror) -> BlockStateId {
+        crate::native_worldgen_hooks::mirror(state, pos, mirror, self.mirror(state, mirror))
+    }
     pub fn mirror(&self, state: BlockStateId, mirror: Mirror) -> BlockStateId {
         match mirror {
             Mirror::None => state,
@@ -275,24 +282,17 @@ impl TemplateStore {
         if let Some(found) = self.loaded.read().unwrap().get(id) {
             return found.clone();
         }
-        let bytes = match self.pack_templates.get(id) {
-            Some(resource) => resource.read().ok(),
-            None => template_path(&self.dir, id)
-                .and_then(|file| horizon_core::prepared_files::read(&file).ok()),
+        let file = match self.pack_templates.get(id) {
+            Some(resource) => TemplateFile::of(resource),
+            None => match template_path(&self.dir, id) {
+                Some(path) => TemplateFile::read(&path),
+                None => Err(std::io::ErrorKind::NotFound.into()),
+            },
         };
-        let loaded = bytes.and_then(|bytes| {
-            let mut raw = Vec::new();
-            flate2::read::GzDecoder::new(bytes.as_slice())
-                .read_to_end(&mut raw)
-                .ok()?;
-            StructureTemplate::from_bytes(
-                &raw,
-                Limits::templates(),
-                self.registry,
-                &self.transforms,
-            )
-            .ok()
-        });
+        let loaded = file
+            .and_then(|file| file.template(self.registry, &self.transforms))
+            .inspect_err(|e| template_file::log_refusal(id, e))
+            .ok();
         // StructureTemplateManager.getOrCreate: missing templates are empty.
         let mut loaded = loaded.unwrap_or_else(StructureTemplate::empty);
         loaded.location = id.into();
@@ -358,6 +358,8 @@ pub struct StructureResources {
     sources: BTreeSet<BlockStateId>,
     /// Block names in each block tag, for processors matching tags by block.
     pub block_tags: BTreeMap<String, BTreeSet<String>>,
+    /// The pool elements of saved jigsaw pieces, by their saved JSON ([`Self::saved_element`]).
+    saved_elements: RwLock<HashMap<String, Arc<jigsaw::PoolElement>>>,
 }
 impl std::fmt::Debug for StructureResources {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -427,7 +429,25 @@ impl StructureResources {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.iter().cloned().collect()))
                 .collect(),
+            saved_elements: RwLock::default(),
         }
+    }
+    /// The pool element a saved jigsaw piece names (`pool_element`), decoded once and shared by
+    /// every piece that saved the same one. A village's houses all save the same few elements,
+    /// each with its processor lists: decoded per piece, the starts of an old world's chunks
+    /// took tens of kilobytes each, and a server kept hundreds of megabytes of copies.
+    pub(crate) fn saved_element(
+        &self,
+        element: &serde_json::Value,
+        decode: impl FnOnce(&serde_json::Value) -> Result<jigsaw::PoolElement, super::DecodeError>,
+    ) -> Result<Arc<jigsaw::PoolElement>, super::DecodeError> {
+        let key = element.to_string();
+        if let Some(found) = self.saved_elements.read().unwrap().get(&key) {
+            return Ok(found.clone());
+        }
+        let decoded = Arc::new(decode(element)?);
+        let mut kept = self.saved_elements.write().unwrap();
+        Ok(kept.entry(key).or_insert(decoded).clone())
     }
     pub fn with_templates(
         mut self,

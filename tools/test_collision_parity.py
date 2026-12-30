@@ -22,7 +22,7 @@ def counts(output):
     if len(found) != 1:
         raise AssertionError(f"Missing collision counts: {found}")
     result = found[0]
-    if result["registry_states"] != 35723 or result["cached_states"] + result["uncached_states"] != result["registry_states"] or result["queries"] != result["cached_states"] * 6 or result["unique_shapes"] <= 0:
+    if result["registry_states"] != 37840 or result["cached_states"] + result["uncached_states"] != result["registry_states"] or result["queries"] != result["cached_states"] * 6 or result["unique_shapes"] <= 0:
         raise AssertionError(f"Incomplete collision coverage: {result}")
     return result
 
@@ -66,9 +66,9 @@ def main():
     generated = oracle_folders.folder(directory / "oracle-generate", call=(classes, jars["server"], "generate"))
     inputs = generated / "inputs.txt"
     expected = counts(java("server", "generate", generated))
-    test_rust_parity.run(["cargo", "build", "--release", "-p", "horizon-world", "--example", "world_probe"])
+    test_rust_parity.run(["cargo", "build", "--profile", "fast", "-p", "horizon-world", "--example", "world_probe"])
     metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd=lab.ROOT, text=True))
-    binary = Path(metadata["target_directory"]) / "release/examples" / ("world_probe.exe" if os.name=="nt" else "world_probe")
+    binary = Path(metadata["target_directory"]) / "fast/examples" / ("world_probe.exe" if os.name=="nt" else "world_probe")
     oracle_folders.copy(generated, rust, "block-registry.nbt", "cached-collision.nbt", "inputs.txt")
     actual = counts(subprocess.check_output([str(binary), "collision_fixture", str(rust)], cwd=lab.ROOT, text=True))
     (rust / "inputs.txt").unlink()  # 62 MB, and the probe has read it

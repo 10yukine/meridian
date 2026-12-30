@@ -8,6 +8,7 @@ import unittest
 from unittest import mock
 
 from tools import check_addresses, merge_base
+from tests.environment import patched_environment
 
 
 def strings(source):
@@ -52,6 +53,18 @@ class TokenizeTests(unittest.TestCase):
         found, _ = strings("fn f<'a>(c: char) { if c == '\"' {} let r = r#\"x \"q\" y\"#; let s = \"z\"; }")
         self.assertEqual(found, ['x "q" y', "z"])
 
+    def test_a_long_unicode_escape_in_a_char_does_not_hide_the_strings_after_it(self):
+        found, _ = strings("""let c = ['\\u{1_F_6_0_0}', '"', '\\x41', '\\'']; let s = "https://a.com";""")
+        self.assertEqual(found, ["https://a.com"])
+
+    def test_a_string_cut_short_after_a_backslash_keeps_its_text_and_the_masks_length(self):
+        source = 'const A: &str = "https://a.com/\\'
+        literals, mask = check_addresses.tokenize(source)
+        self.assertEqual(len(literals), 1)
+        self.assertEqual(literals[0][0], source.index("https"))
+        self.assertTrue(literals[0][1].startswith("https://a.com/"))
+        self.assertEqual(mask, 'const A: &str = "'.ljust(len(source)))
+
     def test_cfg_test_modules_are_skipped_whatever_their_strings_hold(self):
         source = ('const A: &str = "https://a.com";\n#[cfg(test)]\nmod tests {\n    const R: &str = r#"\n}\n"#;\n'
                   '    const B: &str = "https://b.com";\n}\nconst C: &str = "https://c.com";\n')
@@ -74,7 +87,7 @@ class CheckTests(unittest.TestCase):
     def test_home_vanilla_not_addresses_and_allowed_pass(self):
         found = [("crates/horizon-addresses/src/lib.rs", "cosmetics.playhorizon.dev"),
                  ("crates/horizon-client-render/src/skins.rs", "textures.minecraft.net"),
-                 ("crates/horizon-client-render/src/bluemap_detect.rs", "ddns.net"),
+                 ("crates/horizon-friends/src/portmap.rs", "ddns.net"),
                  ("crates/horizon-telemetry/src/lib.rs", "telemetry.playhorizon.dev")]
         self.assertEqual(self.run_check(found), ([], []))
 
@@ -128,9 +141,8 @@ class UpstreamRestorationTests(unittest.TestCase):
         self.git("merge", "-q", "--no-edit", "upstream")
         for patch in (mock.patch.object(check_addresses, "ROOT", self.root),
                       mock.patch.object(merge_base, "ROOT", self.root),
-                      mock.patch.dict(os.environ, {"HORIZON_UPSTREAM_URL": str(remote)})):
-            patch.start()
-            self.addCleanup(patch.stop)
+                      patched_environment({"HORIZON_UPSTREAM_URL": str(remote)})):
+            self.enterContext(patch)
 
     def git(self, *args):
         return subprocess.run(["git", *args], cwd=self.root, check=True,

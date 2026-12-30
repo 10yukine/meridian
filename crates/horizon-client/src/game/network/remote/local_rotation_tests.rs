@@ -9,7 +9,7 @@ use horizon_protocol::packets::play::Serverbound as S;
 use mod_api::LocalRotationError;
 
 /// The server's side of the handshake up to play, as `client_targeting`'s test drives it.
-fn finish_login(server: &mut Connection) {
+pub(super) fn finish_login(server: &mut Connection) {
     use horizon_protocol::packets::{Empty, configuration as cfg, login};
     server.recv().unwrap(); // Intention.
     server.recv().unwrap(); // Hello.
@@ -22,12 +22,14 @@ fn finish_login(server: &mut Connection) {
                     properties: vec![],
                 },
                 session: 1,
+                options: 0,
             })
             .encode(),
         )
         .unwrap();
     server.recv().unwrap(); // Login acknowledged.
     server.recv().unwrap(); // Brand.
+    server.recv().unwrap(); // Mod list.
     server.recv().unwrap(); // Client information.
     server
         .send(&cfg::Clientbound::FinishConfiguration(Empty).encode())

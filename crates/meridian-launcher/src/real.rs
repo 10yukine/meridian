@@ -11,9 +11,12 @@ use std::{
 
 #[cfg(all(target_os = "android", target_arch = "aarch64"))]
 mod android;
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+pub(crate) use android::native_dir;
 #[cfg(not(target_os = "android"))]
 mod desktop_java;
 mod remembered;
+pub(crate) use remembered::canonical_profile_uuid;
 use remembered::{Remembered, Shelf};
 mod appearance;
 mod heads;
@@ -28,6 +31,19 @@ const MEASURING: u64 = u64::MAX;
 static LATER: AtomicBool = AtomicBool::new(false);
 /// Where the platform's file picker leaves the chosen skin (`MeridianActivity.pickSkin`).
 const PICKED_SKIN: &str = "picked-skin.png";
+
+/// Validate and decode the bytes delivered by the skin picker.
+pub fn decode_picked_skin(png: Vec<u8>) -> Result<PickedSkin, String> {
+    if png.len() > account::skins::MAX_PNG {
+        return Err("That file is too big for a skin.".into());
+    }
+    let (face, skin) = heads::decode(&png)
+        .ok_or_else(|| "Choose a 64×64 or 64×32 PNG skin.".to_owned())?;
+    if !skin.chunks_exact(4).any(|pixel| pixel[3] != 0) {
+        return Err("This skin is fully transparent.".into());
+    }
+    Ok(PickedSkin { png, face, skin })
+}
 /// The game log's end [`Real::game_log`] reads, and the most lines it keeps of it.
 const LOG_TAIL: u64 = 128 * 1024;
 const LOG_LINES: usize = 400;
@@ -60,6 +76,21 @@ impl Session {
     }
 }
 
+/// Resolve a restore or repeat sign-in before limiting new Android accounts.
+/// A shelf from an older build may already exceed five; keep every entry usable.
+fn account_slot(
+    entries: &[Remembered],
+    item: &Remembered,
+    replace: Option<usize>,
+    android: bool,
+) -> Result<Option<usize>, &'static str> {
+    let slot = replace.or_else(|| entries.iter().position(|old| old.same_player(item)));
+    if android && slot.is_none() && entries.len() >= 5 {
+        return Err("You can save up to 5 accounts on this device.");
+    }
+    Ok(slot)
+}
+
 #[derive(Default)]
 struct Identity {
     shelf: Shelf,
@@ -69,11 +100,17 @@ struct Identity {
 }
 
 impl Identity {
-    /// A saved Microsoft or Ely.by account whose startup restore failed (offline at launch) and that
-    /// no one has retried: Play and the capes page restart it instead of staying dead until a relaunch.
+    fn account_details(&self) -> Option<AccountDetails> {
+        let active = self.shelf.active?;
+        self.shelf.entries.get(active).map(Remembered::account_details)
+    }
+
+    /// A saved Microsoft or Ely.by account without a working session (offline at launch, a restore
+    /// cancelled, or the session expired) and no sign-in running: Play and the capes page restart it
+    /// instead of staying dead until a relaunch.
     fn needs_restore_retry(&self) -> bool {
-        self.session.is_none()
-            && matches!(self.sign_in, SignIn::Failed(_))
+        self.session.as_ref().is_none_or(|session| session.game_session().is_err())
+            && !matches!(self.sign_in, SignIn::Starting | SignIn::Code { .. })
             && self
                 .shelf
                 .active
@@ -97,9 +134,14 @@ impl Identity {
         replace: Option<usize>,
         path: Option<&Path>,
     ) -> Result<Account, String> {
+        let slot = account_slot(
+            &self.shelf.entries,
+            &item,
+            replace,
+            cfg!(target_os = "android"),
+        )?;
         let mut shelf = self.shelf.clone();
         let account = item.account();
-        let slot = replace.or_else(|| shelf.entries.iter().position(|old| old.same_player(&item)));
         let index = match slot {
             Some(index) => {
                 shelf.entries[index] = item;
@@ -118,6 +160,24 @@ impl Identity {
     }
 }
 
+/// The games whose base files are prepared.
+#[derive(Clone, Default)]
+struct Ready(Arc<Mutex<std::collections::BTreeSet<String>>>);
+
+impl Ready {
+    fn get(&self, game: &str) -> bool {
+        self.0.lock().unwrap().contains(game)
+    }
+
+    fn add(&self, game: &str) {
+        self.0.lock().unwrap().insert(game.into());
+    }
+
+    fn any(&self) -> bool {
+        !self.0.lock().unwrap().is_empty()
+    }
+}
+
 /// Launcher workers and their frame-safe snapshots. Pass the absolute app-private game directory.
 pub struct Real {
     root: PathBuf,
@@ -126,9 +186,13 @@ pub struct Real {
     sign_in_cancel: Arc<AtomicBool>,
     setup: Arc<Mutex<Setup>>,
     setup_cancel: Arc<AtomicBool>,
+    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+    active_download_gate: Option<Arc<crate::download_gate::DownloadGate>>,
     /// Stops [`fetch_later`] when the launcher closes; the next start goes on with it.
     later_cancel: Arc<AtomicBool>,
-    base_ready: Arc<AtomicBool>,
+    ready: Ready,
+    /// The game the last install was for: its failure shows only on a profile of that game.
+    setup_game: String,
     /// The install cache's bytes ([`launch::install_cache_size`]), or [`MEASURING`].
     reclaimable: Arc<AtomicU64>,
     skin_upload: Arc<Mutex<SkinUpload>>,
@@ -162,12 +226,19 @@ impl Real {
 
     fn with_store(root: PathBuf, account_file: Option<PathBuf>) -> Self {
         let profiles = profiles::Store::new(root.clone());
-        let resources = horizon_prepare::resources_dir(&root, horizon_core::VANILLA_VERSION, None);
-        let ready =
-            horizon_prepare::check(&root, &resources).is_ok_and(|missing| missing.is_empty());
+        let ready = Ready::default();
+        for game in engines::offered() {
+            if engines::ready(&root, game) {
+                ready.add(game);
+            }
+        }
+        let any_ready = ready.any();
         let saved_lang = i18n::saved_language(&root);
         let lang_ready =
-            saved_lang == Language::English || i18n::load_from_disk(&root, saved_lang).is_ok();
+            saved_lang == Language::English || i18n::load_for_launcher(&root, saved_lang).is_ok();
+        #[cfg(target_os = "android")]
+        let lang_cached = (1u128 << Language::ALL.len()) - 1;
+        #[cfg(not(target_os = "android"))]
         let lang_cached = i18n::cached_mask(&root);
         i18n::set(if lang_ready {
             saved_lang
@@ -179,11 +250,15 @@ impl Real {
             account_file,
             identity: Arc::default(),
             sign_in_cancel: Arc::default(),
-            setup: Arc::new(Mutex::new(if ready { Setup::Ready } else { Setup::Needed })),
+            // Only Running and Failed are kept here; [`Backend::setup`] derives the rest.
+            setup: Arc::new(Mutex::new(Setup::Needed)),
             setup_cancel: Arc::default(),
+            #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+            active_download_gate: None,
             later_cancel: Arc::default(),
-            base_ready: Arc::new(AtomicBool::new(ready)),
-            reclaimable: Arc::new(AtomicU64::new(if ready { MEASURING } else { 0 })),
+            ready,
+            setup_game: engines::MAIN.into(),
+            reclaimable: Arc::new(AtomicU64::new(if any_ready { MEASURING } else { 0 })),
             skin_upload: Arc::default(),
             appearance: appearance::Store::default(),
             appearance_sync: Arc::default(),
@@ -202,11 +277,21 @@ impl Real {
             release: crate::RELEASE,
         };
         if !lang_ready {
+            #[cfg(not(target_os = "android"))]
             backend.fetch_language(saved_lang);
+            #[cfg(target_os = "android")]
+            {
+                *backend.language_download.lock().unwrap() =
+                    LanguageDownload::Failed("Could not load the bundled language.".into());
+            }
         }
-        if ready {
+        if any_ready {
             measure_install_cache(&backend.root, &backend.reclaimable);
-            spawn_later(backend.root.clone(), backend.later_cancel.clone());
+            spawn_later(
+                backend.root.clone(),
+                backend.later_cancel.clone(),
+                backend.reclaimable.clone(),
+            );
         }
         let Some(path) = backend.account_file.as_deref() else {
             return backend;
@@ -345,6 +430,8 @@ impl Real {
         let status_worker = status.clone();
         let account_file = self.account_file.clone();
         let appearance_running = self.appearance_running.clone();
+        let root = self.root.clone();
+        let appearance = self.appearance.clone();
         if std::thread::Builder::new()
             .name("launcher-capes".into())
             .spawn(move || {
@@ -395,6 +482,8 @@ impl Real {
                             shelf.entries[i] = item;
                         }
                         state.commit(shelf, account_file.as_deref())?;
+                        let key = format!("microsoft-{uuid}");
+                        let _ = appearance.remember_capes(&root, &key, &capes);
                         Ok(capes)
                     } else {
                         Err("Account changed.".into())
@@ -515,6 +604,10 @@ impl Backend for Real {
         state.shelf.active.map(|i| state.shelf.entries[i].account())
     }
 
+    fn account_details(&self) -> Option<AccountDetails> {
+        self.identity.lock().unwrap().account_details()
+    }
+
     fn sign_in_microsoft(&mut self) {
         self.start_sign_in(None, |identity, cancel| {
             let client = account::client_id().ok_or(account::NOT_CONFIGURED)?;
@@ -560,13 +653,15 @@ impl Backend for Real {
         if !valid_offline_name(name) {
             return Err("Use 1 to 16 letters, digits or underscores.".into());
         }
-        self.cancel_sign_in();
         let mut state = self.identity.lock().unwrap();
         let account = state.select(
             Remembered::Offline { name: name.into() },
             None,
             self.account_file.as_deref(),
         )?;
+        // Only once the choice is saved: a failed save leaves the running restore to finish.
+        // Under the lock, so it can't write its account over this one.
+        self.cancel_sign_in();
         state.session = None;
         Ok(account)
     }
@@ -655,6 +750,10 @@ impl Backend for Real {
         self.heads.get(player, source)
     }
 
+    fn cached_player_head(&self, player: &Account) -> Option<Head> {
+        self.heads.ready_head(player)
+    }
+
     fn sign_out(&mut self) {
         if let Some(index) = self.active_account()
             && let Err(error) = self.remove_account(index)
@@ -696,13 +795,61 @@ impl Backend for Real {
         retry
     }
 
+    /// Whether the selected profile's game can play, is installing, or failed to.
     fn setup(&self) -> Setup {
-        self.setup.lock().unwrap().clone()
+        let current = self.setup.lock().unwrap().clone();
+        if matches!(current, Setup::Running(_)) {
+            return current;
+        }
+        let game = self.profiles.game(&self.profiles.selected());
+        if !self.profiles.offers(&game) {
+            Setup::Failed {
+                stage: Stage::Check,
+                error: engines::unavailable(&game),
+            }
+        } else if matches!(current, Setup::Failed { .. }) && self.setup_game == game {
+            current
+        } else if self.ready.get(&game) {
+            Setup::Ready
+        } else {
+            Setup::Needed
+        }
+    }
+
+    fn main_files_ready(&self) -> bool {
+        self.ready.get(engines::MAIN) && !matches!(self.setup(), Setup::Running(_))
+    }
+
+    fn profile_game(&self, id: &str) -> String {
+        self.profiles.game(id)
+    }
+
+    fn offered_games(&self) -> Vec<&'static str> {
+        self.profiles.offered()
+    }
+
+    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+    fn launch_setup<'a>(&self, setup: &'a Setup) -> &'a Setup {
+        let game = self.profiles.game(&self.profiles.selected());
+        android_launch_setup(setup, self.ready.get(&game))
     }
 
     fn profiles(&self) -> Vec<Profile> {
         self.profiles
-            .list(self.base_ready.load(Relaxed), self.setup())
+            .list(&|game| self.ready.get(game), self.setup())
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    fn profile_playtime_seconds(&self, id: &str) -> Option<u64> {
+        self.profiles.playtime_seconds(id)
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    fn recently_played(&self) -> Vec<String> {
+        let mut played: Vec<_> = self.profiles().into_iter()
+            .filter_map(|p| Some((crate::playtime::last_played(&self.root, &p.id)?, p.id))).collect();
+        played.sort_unstable_by(|a, b| b.cmp(a));
+        played.into_iter().map(|(_, id)| id).collect()
     }
 
     fn selected_profile(&self) -> String {
@@ -719,8 +866,27 @@ impl Backend for Real {
         name: &str,
         preset: Option<&str>,
         mods: &[String],
+        game: &str,
     ) -> Result<String, String> {
-        self.profiles.create(name, preset, mods)
+        self.profiles.create(name, preset, mods, game)
+    }
+    fn export_profile_recipe(&self, id: &str) -> Result<crate::profile_recipe::ProfileRecipe, String> {
+        self.profiles.export_recipe(id)
+    }
+    fn profile_recipe_copy_job(&self, recipe: crate::profile_recipe::ProfileRecipe)
+        -> Option<crate::profile_recipe::CopyJob>
+    {
+        let store = self.profiles.clone();
+        Some(Box::new(move || store.copy_recipe(&recipe)))
+    }
+    fn copy_profile_recipe(&mut self, recipe: &crate::profile_recipe::ProfileRecipe) -> Result<String, String> {
+        self.profiles.copy_recipe(recipe)
+    }
+    fn profile_kind(&self, id: &str) -> crate::ProfileKind {
+        self.profiles.kind(id)
+    }
+    fn create_named_vanilla(&mut self, name: &str, game: &str) -> Result<String, String> {
+        self.profiles.create_named_vanilla(name, game)
     }
     fn rename_profile(&mut self, id: &str, name: &str) -> Result<(), String> {
         self.profiles.rename(id, name)
@@ -737,6 +903,15 @@ impl Backend for Real {
     fn mod_search(&self) -> ModSearch {
         self.profiles.mod_search()
     }
+    fn set_search_game(&mut self, game: &str) {
+        self.profiles.set_search_game(game);
+    }
+    fn search_game_without_mods(&self) -> Option<String> {
+        self.profiles.search_game_without_mods()
+    }
+    fn registry_mod_icon(&self, id: &str) -> Option<String> {
+        self.profiles.registry_mod_icon(id)
+    }
     fn add_mod(&mut self, profile: &str, id: &str) -> Result<(), String> {
         self.profiles.add(profile, id)
     }
@@ -749,13 +924,16 @@ impl Backend for Real {
         path: PathBuf,
         name: String,
     ) -> Result<Box<dyn FnOnce() -> Result<crate::files::ImportedMod, String> + Send>, String> {
+        self.profiles.reject_named_vanilla_mods(&profile)?;
         let store = self.profiles.clone();
         Ok(Box::new(move || store.import_mod(&profile, &path, &name)))
     }
 
     fn warm_runtime(&self) {
         #[cfg(all(target_os = "android", target_arch = "aarch64"))]
-        if !self.base_ready.load(Relaxed) {
+        if !matches!(self.setup(), Setup::Running(_))
+            && !self.ready.get(&self.profiles.game(&self.profiles.selected()))
+        {
             self.java_warm.start_if_needed(self.root.clone());
         }
     }
@@ -772,13 +950,16 @@ impl Backend for Real {
     }
 
     fn install_profile(&mut self, id: &str) {
+        let game = self.profiles.game(id);
+        let has_base = self.ready.get(&game);
         if matches!(self.setup(), Setup::Running(_))
-            || (id == VANILLA && self.base_ready.load(Relaxed))
+            || (self.profiles.kind(id).is_vanilla() && has_base)
         {
             return;
         }
+        self.setup_game = game.clone();
         // Mojang's files come down only where someone who owns the game signed in.
-        if !self.base_ready.load(Relaxed) && !self.game_allowed() {
+        if !has_base && !self.game_allowed() {
             *self.setup.lock().unwrap() = Setup::Failed {
                 stage: Stage::Check,
                 error: crate::NEEDS_OWNER.into(),
@@ -802,26 +983,54 @@ impl Backend for Real {
         let profiles = self.profiles.clone();
         let id = id.to_owned();
         let task_id = id.clone();
-        let base_ready = self.base_ready.clone();
+        let ready = self.ready.clone();
         let reclaimable = self.reclaimable.clone();
         let later_cancel = self.later_cancel.clone();
         #[cfg(all(target_os = "android", target_arch = "aarch64"))]
         let java_warm = self.java_warm.clone();
+        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+        let gate = (!has_base).then(|| {
+            // Another engine's downloads pause at a gate of their own, relayed to it.
+            if game == horizon_core::VANILLA_VERSION {
+                java_warm.begin_download_gate()
+            } else {
+                Arc::default()
+            }
+        });
+        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+        { self.active_download_gate = gate.clone(); }
         stage(&setup, Stage::Check, None);
         let worker = std::thread::Builder::new()
             .name("launcher-setup".into())
             .spawn(move || {
                 let result: Result<(), String> = (|| {
-                    if !base_ready.load(Relaxed) {
-                        prepare(
-                            &root,
-                            &setup,
-                            &cancel,
+                    if !has_base {
+                        if game == horizon_core::VANILLA_VERSION {
+                            prepare(
+                                &engines::root(&root, &game),
+                                &setup,
+                                &cancel,
+                                #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+                                &root,
+                                #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+                                &java_warm,
+                                #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+                                gate.as_ref().expect("initial setup has a download gate"),
+                            )?;
+                        } else {
+                            // The other engine installs the shared Java itself: one writer.
                             #[cfg(all(target_os = "android", target_arch = "aarch64"))]
-                            &java_warm,
-                        )?;
-                        base_ready.store(true, Relaxed);
-                        spawn_later(root.clone(), later_cancel);
+                            java_warm.stop();
+                            cancelled(&cancel)?;
+                            #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+                            let gate = gate.clone().expect("initial setup has a download gate");
+                            #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+                            let gate = crate::download_gate::DownloadGate::default();
+                            let relay = engines::Relay::new(Some(&setup), &cancel, &gate);
+                            engines::prepare_other(&root, &game, false, relay)?;
+                        }
+                        ready.add(&game);
+                        spawn_later(root.clone(), later_cancel, reclaimable.clone());
                         // Installing filled the cache again.
                         reclaimable.store(launch::install_cache_size(&root), Relaxed);
                     }
@@ -830,6 +1039,11 @@ impl Backend for Real {
                     }
                     Ok(())
                 })();
+                #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+                if result.is_err() && let Some(gate) = gate.as_ref() { gate.cancel(); }
+                // Before Android enables Retry, release the exact profile's worker slot.
+                #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+                profiles.finish(&task_id, &result, ready.get(engines::MAIN));
                 {
                     let mut state = setup.lock().unwrap();
                     let current = match &*state {
@@ -844,7 +1058,8 @@ impl Backend for Real {
                         },
                     };
                 }
-                profiles.finish(&task_id, &result, base_ready.load(Relaxed));
+                #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+                profiles.finish(&task_id, &result, ready.get(engines::MAIN));
             });
         if let Err(error) = worker {
             let error = error.to_string();
@@ -863,7 +1078,29 @@ impl Backend for Real {
     fn cancel_setup(&mut self) {
         self.setup_cancel.store(true, Relaxed);
         #[cfg(all(target_os = "android", target_arch = "aarch64"))]
-        self.java_warm.cancel();
+        {
+            if let Some(gate) = self.active_download_gate.as_ref() { gate.cancel(); }
+            self.java_warm.cancel();
+        }
+    }
+
+    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+    fn setup_download(&self) -> Option<crate::SetupDownload> {
+        use crate::download_gate::State;
+        if !matches!(self.setup(), Setup::Running(p) if p.stage == Stage::Download) { return None; }
+        match self.active_download_gate.as_ref()?.state() {
+            State::Running => Some(crate::SetupDownload::Downloading),
+            State::Pausing => Some(crate::SetupDownload::Pausing),
+            State::Paused => Some(crate::SetupDownload::Paused),
+            _ => None,
+        }
+    }
+
+    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+    fn set_setup_download_paused(&mut self, paused: bool) -> bool {
+        if self.setup_download().is_none() { return false; }
+        let Some(gate) = self.active_download_gate.as_ref() else { return false; };
+        if paused { gate.pause() } else { gate.resume() }
     }
 
     fn reclaimable(&self) -> Option<u64> {
@@ -871,8 +1108,8 @@ impl Backend for Real {
     }
 
     fn free_space(&mut self) -> Result<u64, String> {
-        // Setup and profile installs share this state: nothing is installing while it's Ready.
-        if !matches!(self.setup(), Setup::Ready) {
+        // Setup and profile installs share this state: nothing is installing unless it's Running.
+        if matches!(self.setup(), Setup::Running(_)) {
             return Err("Wait until installing is done.".into());
         }
         if LATER.load(Relaxed) {
@@ -895,10 +1132,7 @@ impl Backend for Real {
             .read_to_end(&mut png);
         let _ = fs::remove_file(&path);
         Some(match read {
-            Ok(_) if png.len() <= account::skins::MAX_PNG => heads::decode(&png)
-                .map(|(face, skin)| PickedSkin { png, face, skin })
-                .ok_or_else(|| "Choose a 64x64 PNG skin.".to_owned()),
-            Ok(_) => Err("That file is too big for a skin.".into()),
+            Ok(_) => decode_picked_skin(png),
             Err(e) => Err(format!("Could not read the file: {e}")),
         })
     }
@@ -946,10 +1180,24 @@ impl Backend for Real {
     }
 
     fn load_capes(&mut self) {
-        if self.retry_sign_in() {
-            return;
+        let cached;
+        {
+            let identity = self.identity.lock().unwrap();
+            let status = self.capes.lock().unwrap();
+            if status.0 == identity.cape_generation
+                && matches!(status.1, CapeState::Loading | CapeState::Ready(_))
+            {
+                return;
+            }
+            cached = identity.shelf.active
+                .and_then(|i| identity.shelf.entries.get(i))
+                .and_then(skin_slots::account_key)
+                .and_then(|key| self.appearance.remembered_capes(&self.root, &key).ok().flatten())
+                .is_some();
         }
-        if matches!(self.capes(), CapeState::Loading) {
+        // A usable local wardrobe shouldn't trigger a sign-in retry while offline.
+        // When the session exists, the worker can still refresh ownership by GET.
+        if !cached && self.retry_sign_in() {
             return;
         }
         self.cape_worker();
@@ -957,29 +1205,33 @@ impl Backend for Real {
 
     fn capes(&self) -> CapeState {
         let identity = self.identity.lock().unwrap();
-        if identity.session.is_none()
-            && identity
-                .shelf
-                .active
-                .and_then(|i| identity.shelf.entries.get(i))
-                .is_some_and(|entry| matches!(entry, Remembered::Microsoft { .. }))
-            && let SignIn::Failed(reason) = &identity.sign_in
-        {
-            return CapeState::Failed(reason.clone());
-        }
-        let state = self.capes.lock().unwrap();
-        if state.0 != identity.cape_generation
-            || !matches!(identity.session, Some(Session::Microsoft(..)))
-        {
+        let Some(key) = identity.shelf.active
+            .and_then(|i| identity.shelf.entries.get(i))
+            .and_then(skin_slots::account_key)
+            .filter(|key| key.starts_with("microsoft-"))
+        else {
             return CapeState::Idle;
-        }
-        let mut snapshot = state.1.clone();
+        };
+        let status = self.capes.lock().unwrap();
+        let live = status.0 == identity.cape_generation
+            && matches!(identity.session, Some(Session::Microsoft(..)));
+        // Refreshing or going offline must not hide the wardrobe this account
+        // already verified on this device.
+        let mut snapshot = match &status.1 {
+            ready @ CapeState::Ready(_) if live => ready.clone(),
+            _ => match self.appearance.remembered_capes(&self.root, &key) {
+                Ok(Some(capes)) => CapeState::Ready(capes),
+                _ => match &identity.sign_in {
+                    // A failed restore leaves an expired session in place.
+                    SignIn::Failed(reason)
+                        if identity.session.as_ref().is_none_or(|s| s.game_session().is_err()) =>
+                        CapeState::Failed(reason.clone()),
+                    _ if live => status.1.clone(),
+                    _ => CapeState::Idle,
+                },
+            },
+        };
         if let CapeState::Ready(capes) = &mut snapshot
-            && let Some(key) = identity
-                .shelf
-                .active
-                .and_then(|i| identity.shelf.entries.get(i))
-                .and_then(skin_slots::account_key)
             && let Ok(Some(choice)) = self.appearance.cape(&self.root, &key)
         {
             for cape in capes {
@@ -994,7 +1246,7 @@ impl Backend for Real {
             return None;
         };
         let url = capes.into_iter().find(|cape| cape.id == id)?.url?;
-        self.cape_art.get(&url)
+        self.cape_art.get(&self.root, &url)
     }
 
     fn cape_art_pending(&self) -> bool {
@@ -1012,14 +1264,16 @@ impl Backend for Real {
         let key = skin_slots::account_key(entry)
             .filter(|key| key.starts_with("microsoft-"))
             .ok_or("No Microsoft account selected.")?;
-        let CapeState::Ready(capes) = &status.1 else {
-            return Err("Load your capes first.".into());
+        let fallback;
+        let capes = match &status.1 {
+            CapeState::Ready(capes) if status.0 == identity.cape_generation
+                && matches!(identity.session, Some(Session::Microsoft(..))) => capes,
+            _ => {
+                fallback = self.appearance.remembered_capes(&self.root, &key)?
+                    .ok_or("Load your capes first.")?;
+                &fallback
+            }
         };
-        if status.0 != identity.cape_generation
-            || !matches!(identity.session, Some(Session::Microsoft(..)))
-        {
-            return Err("Microsoft session is not ready.".into());
-        }
         if id
             .as_ref()
             .is_some_and(|id| !capes.iter().any(|cape| &cape.id == id))
@@ -1030,23 +1284,25 @@ impl Backend for Real {
             .iter()
             .find(|cape| cape.active)
             .map(|cape| cape.id.clone());
+        self.appearance.remember_capes(&self.root, &key, capes)?;
         self.appearance.select_cape(&self.root, &key, id, active)
     }
 
     fn start_appearance_sync(&mut self) {
         let (session, key) = {
             let state = self.identity.lock().unwrap();
-            let Some(key) = state
-                .shelf
-                .active
-                .and_then(|i| state.shelf.entries.get(i))
-                .and_then(skin_slots::account_key)
-                .filter(|key| key.starts_with("microsoft-"))
+            let Some(entry @ Remembered::Microsoft { profile: Some(owner), .. }) =
+                state.shelf.active.and_then(|i| state.shelf.entries.get(i))
             else {
                 return;
             };
+            let Some(key) = skin_slots::account_key(entry) else {
+                return;
+            };
             let session = match &state.session {
-                Some(Session::Microsoft(profile, secrets)) => {
+                Some(Session::Microsoft(profile, secrets))
+                    if heads::parse_uuid(&profile.uuid) == heads::parse_uuid(&owner.uuid) =>
+                {
                     Some((profile.uuid.clone(), secrets.clone()))
                 }
                 _ => None,
@@ -1057,8 +1313,11 @@ impl Backend for Real {
         if status.0 == key && status.1 == AppearanceSync::Syncing {
             return;
         }
-        match self.appearance.pending(&self.root, &key) {
-            Ok(false) => {
+        // Bind both pending values to this Play before authentication or any
+        // worker scheduling can let a subsequent local selection in.
+        let choices = match self.appearance.capture_play(&self.root, &key) {
+            Ok(Some(choices)) => choices,
+            Ok(None) => {
                 *status = (key, AppearanceSync::Idle);
                 return;
             }
@@ -1066,8 +1325,7 @@ impl Backend for Real {
                 *status = (key, AppearanceSync::Failed(error));
                 return;
             }
-            Ok(true) => {}
-        }
+        };
         // Only a queued change needs the session: Play with nothing queued never waits for it.
         let Some((uuid, secrets)) = session else {
             *status = (
@@ -1088,15 +1346,15 @@ impl Backend for Real {
         *status = (key.clone(), AppearanceSync::Syncing);
         drop(status);
         let running = self.appearance_running.clone();
-        let (identity, appearance, status, root, file, capes) = (
+        let (identity, status, file, capes) = (
             self.identity.clone(),
-            self.appearance.clone(),
             self.appearance_sync.clone(),
-            self.root.clone(),
             self.account_file.clone(),
             self.capes.clone(),
         );
         let worker_key = key.clone();
+        let appearance_store = self.appearance.clone();
+        let root = self.root.clone();
         let guard = SyncGuard {
             running: running.clone(),
             status: status.clone(),
@@ -1117,7 +1375,7 @@ impl Backend for Real {
                     if !matches!(&state.session, Some(Session::Microsoft(current, _)) if current.uuid == uuid) { return Err("Account changed.".into()); }
                     refreshed
                 } else { secrets };
-                appearance.apply(&root, &worker_key,
+                choices.apply(
                     |skin| {
                         if !current_microsoft(&identity, &uuid) { return Err("Account changed.".into()); }
                         let profile = account::skins::upload(&ep, &secrets, &skin.png, skin.slim)?;
@@ -1138,6 +1396,7 @@ impl Backend for Real {
                         // A cape load that started before this change must not land over it.
                         identity.cape_generation = identity.cape_generation.wrapping_add(1);
                         let generation = identity.cape_generation;
+                        let _ = appearance_store.remember_capes(&root, &worker_key, &list);
                         *capes.lock().unwrap() = (generation, CapeState::Ready(list));
                         Ok(())
                     }
@@ -1217,6 +1476,35 @@ impl Backend for Real {
         })
     }
 
+    fn set_saved_skin_model(&mut self, owner: &Account, slot: usize, slim: bool) -> Result<(), String> {
+        let entry = {
+            let identity = self.identity.lock().unwrap();
+            identity.shelf.active.and_then(|i| identity.shelf.entries.get(i))
+                .filter(|entry| entry.account() == *owner).cloned()
+        }.ok_or_else(|| "The active account changed.".to_owned())?;
+        self.skin_slots.set_model(&self.root, &entry, slot, slim, |skin| {
+            match &entry {
+                Remembered::Microsoft { .. } => {
+                    let key = skin_slots::account_key(&entry).ok_or("No Microsoft profile.")?;
+                    // select_skin edits local appearance state; only Play starts the sync.
+                    self.appearance.select_skin(&self.root, &key,
+                        appearance::Skin { png: skin.png.clone(), slim })
+                }
+                Remembered::Offline { name } => {
+                    launch::save_offline_skin(&self.root, name, &skin.png, slim)
+                        .map_err(|e| e.to_string())?;
+                    // The filename carries the model but the face bytes are identical.
+                    if let Some(url) = heads::offline_skin(&self.root, owner) {
+                        self.heads.reuse_face_at(owner, url, &skin.png);
+                    }
+                    Ok(())
+                }
+                _ => Err("Skin models are unavailable for this account.".into()),
+            }
+        })?;
+        Ok(())
+    }
+
     fn save_skin_slot(&mut self, slot: usize, png: Vec<u8>, slim: bool) {
         let active = {
             let state = self.identity.lock().unwrap();
@@ -1264,11 +1552,14 @@ impl Backend for Real {
     }
 
     fn game_options(&self, profile: &str) -> GameOptions {
-        crate::game_settings::load(&crate::profile_dir(&self.root, profile))
+        crate::game_settings::load_inheriting(&crate::profile_dir(&self.root, profile), &self.root)
     }
 
     fn set_game_options(&mut self, profile: &str, options: GameOptions) -> Result<(), String> {
-        crate::game_settings::save(&crate::profile_dir(&self.root, profile), options)
+        let dir = crate::profile_dir(&self.root, profile);
+        // A profile not played yet gets Vanilla's files first: the save changes only its own lines.
+        crate::launch::inherit_settings(&self.root, &dir).map_err(|e| e.to_string())?;
+        crate::game_settings::save(&dir, options)
     }
 
     fn profile_worlds(&self, profile: &str) -> Vec<String> {
@@ -1327,16 +1618,34 @@ impl Backend for Real {
     }
 
     fn set_language(&mut self, language: Language) {
-        let _ = i18n::save_language(&self.root, language);
-        *self.language.lock().unwrap() = language;
-        if language == Language::English || i18n::load_from_disk(&self.root, language).is_ok() {
-            *self.language_cached.lock().unwrap() |= 1u128 << language.index();
+        #[cfg(target_os = "android")]
+        {
+            if let Err(err) = i18n::load_for_launcher(&self.root, language) {
+                *self.language_download.lock().unwrap() = LanguageDownload::Failed(err);
+                return;
+            }
+            if i18n::save_language(&self.root, language).is_err() {
+                *self.language_download.lock().unwrap() =
+                    LanguageDownload::Failed("Could not save the selected language.".into());
+                return;
+            }
+            *self.language.lock().unwrap() = language;
             *self.language_download.lock().unwrap() = LanguageDownload::Idle;
             i18n::set(language);
-        } else {
-            *self.language_cached.lock().unwrap() &= !(1u128 << language.index());
-            i18n::set(Language::English);
-            self.fetch_language(language);
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = i18n::save_language(&self.root, language);
+            *self.language.lock().unwrap() = language;
+            if language == Language::English || i18n::load_from_disk(&self.root, language).is_ok() {
+                *self.language_cached.lock().unwrap() |= 1u128 << language.index();
+                *self.language_download.lock().unwrap() = LanguageDownload::Idle;
+                i18n::set(language);
+            } else {
+                *self.language_cached.lock().unwrap() &= !(1u128 << language.index());
+                i18n::set(Language::English);
+                self.fetch_language(language);
+            }
         }
     }
 
@@ -1408,9 +1717,12 @@ mod log_tests {
         assert!(backend.game_log("pack").is_empty());
         // A modded profile played: the shared log is its own now.
         let launch = launch::Launch {
+            vanilla_only: false,
+            game: engines::MAIN.into(),
             profile: "pack".into(),
             name: Some("Steve".into()),
             session: false,
+            uuid: None,
         };
         launch::write(&root, &launch, None).unwrap();
         fs::write(root.join("logs/latest.log"), "[2] modded run\n").unwrap();
@@ -1511,26 +1823,91 @@ fn cancelled(cancel: &AtomicBool) -> Result<(), String> {
     }
 }
 
-/// [`fetch_later`] on a thread of its own, once the game is ready.
-fn spawn_later(root: PathBuf, cancel: Arc<AtomicBool>) {
+/// [`fetch_later`] on a thread of its own, one ready engine after the other, then the install
+/// cache measured again: it counts an engine's downloads only once this is done.
+fn spawn_later(home: PathBuf, cancel: Arc<AtomicBool>, reclaimable: Arc<AtomicU64>) {
     let _ = std::thread::Builder::new()
         .name("launcher-later-assets".into())
         .spawn(move || {
             if LATER.swap(true, Relaxed) {
                 return;
             }
-            if let Err(error) = fetch_later(&root, &cancel) {
-                eprintln!("Meridian: music and languages: {error}");
+            // Each once a start, so a failure doesn't repeat; one readied meanwhile is found.
+            let mut tried = Vec::new();
+            while !cancel.load(Relaxed)
+                && let Some(game) = engines::offered().into_iter().find(|game| {
+                    !tried.contains(game)
+                        && !engines::later_done(&home, game)
+                        && engines::ready(&home, game)
+                })
+            {
+                tried.push(game);
+                let result = if game == horizon_core::VANILLA_VERSION {
+                    fetch_later(&engines::root(&home, game), &cancel)
+                } else {
+                    let gate = crate::download_gate::DownloadGate::default();
+                    let relay = engines::Relay::new(None, &cancel, &gate);
+                    engines::prepare_other(&home, game, true, relay)
+                };
+                if let Err(error) = result {
+                    eprintln!("Meridian: {game} music and languages: {error}");
+                }
+            }
+            if !tried.is_empty() {
+                reclaimable.store(launch::install_cache_size(&home), Relaxed);
             }
             LATER.store(false, Relaxed);
         });
 }
 
+/// `meridian_engine_prepare_v1`, in an engine library the launcher didn't start from: this
+/// engine's base files under its own root (`later`: its music and languages), with the shared
+/// Java. Progress goes to `report`; returns 0 when done.
+pub fn engine_prepare(
+    home: &Path,
+    later: bool,
+    report: &mut dyn FnMut(&str) -> std::ffi::c_int,
+) -> std::ffi::c_int {
+    let root = engines::root(home, horizon_core::VANILLA_VERSION);
+    let setup = Arc::new(Mutex::new(Setup::Needed));
+    stage(&setup, Stage::Check, None);
+    let cancel = Arc::new(AtomicBool::new(false));
+    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+    let java_warm = Arc::new(android::JavaWarm::new());
+    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+    let gate = java_warm.begin_download_gate();
+    #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+    let gate = Arc::new(crate::download_gate::DownloadGate::default());
+    let stop = || {
+        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+        java_warm.cancel();
+    };
+    let work = || {
+        if later {
+            return fetch_later(&root, &cancel);
+        }
+        prepare(
+            &root,
+            &setup,
+            &cancel,
+            #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+            home,
+            #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+            &java_warm,
+            #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+            &gate,
+        )?;
+        launch::drop_prepare_scratch(&root);
+        Ok(())
+    };
+    engines::run_reported(&setup, &cancel, &gate, &stop, work, report)
+}
+
 /// The assets the game starts without (music, records, the other languages: about 380 MB of
 /// 485), downloaded after the first start and imported into its resources, so a first start waits
 /// for a fifth of the download. Runs at each start until done; a cut-short run keeps what it got.
-/// ponytail: it needs the install cache's version file and index: freed before it finished (Free
-/// Up Space refuses while it runs), the music comes back only with a repair.
+/// It needs the install cache's version file and index, which Free Up Space keeps until this is
+/// done ([`launch::free_install_cache`]).
 fn fetch_later(root: &Path, cancel: &AtomicBool) -> Result<(), String> {
     let lock: serde_json::Value = serde_json::from_str(LOCK).map_err(|e| e.to_string())?;
     let pins = sources::Pins::read(&lock).ok_or("Missing Minecraft version pins.")?;
@@ -1546,11 +1923,13 @@ fn fetch_later(root: &Path, cancel: &AtomicBool) -> Result<(), String> {
     let log = |line: &str| eprintln!("Meridian: music and languages: {line}");
     horizon_prepare::sounds(root, Some(&game), &log)?;
     horizon_prepare::languages(root, Some(&game), &log)?;
-    drop_asset_objects(&game);
     // Rebuild `horizon-data.bin` atomically with all newly imported languages instead of deleting it
     // and forcing the next game launch to scan thousands of loose files.
     controls_art::rebuild_prepared_cache(&resources).map_err(|e| e.to_string())?;
-    sources::write_file(&done, b"")
+    sources::write_file(&done, b"")?;
+    // Only after the marker: a launcher closed during the rebuild must not download it all again.
+    drop_asset_objects(&game);
+    Ok(())
 }
 
 /// Mojang's asset objects once they are imported into the game's resources, which is all the
@@ -1571,7 +1950,10 @@ fn prepare(
     root: &Path,
     state: &Arc<Mutex<Setup>>,
     cancel: &Arc<AtomicBool>,
+    // Where Java lives, which every engine shares; `root` is this engine's.
+    #[cfg(all(target_os = "android", target_arch = "aarch64"))] java_root: &Path,
     #[cfg(all(target_os = "android", target_arch = "aarch64"))] java_warm: &Arc<android::JavaWarm>,
+    #[cfg(all(target_os = "android", target_arch = "aarch64"))] gate: &Arc<crate::download_gate::DownloadGate>,
 ) -> Result<(), String> {
     let lock: serde_json::Value = serde_json::from_str(LOCK).map_err(|e| e.to_string())?;
     let pins = sources::Pins::read(&lock).ok_or("Missing Minecraft version pins.")?;
@@ -1582,11 +1964,12 @@ fn prepare(
         return Ok(());
     }
 
-    stage(
-        state,
-        Stage::Download,
-        Some("Downloading Minecraft files".into()),
-    );
+    #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+    stage(state, Stage::Download, Some("Downloading Minecraft files".into()));
+    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+    let transfer_gate = Some(Arc::clone(gate));
+    #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+    let transfer_gate = None;
     let started = Instant::now();
     let on_bytes: downloads::ProgressFn = {
         let state = Arc::clone(state);
@@ -1615,7 +1998,7 @@ fn prepare(
     };
     let plan = mojang::plan_game(&pins, &game, &resources, os, cancel, &note_log)?;
     #[cfg(all(target_os = "android", target_arch = "aarch64"))]
-    let java_bytes = if android::installed(root) {
+    let java_bytes = if android::installed(java_root) {
         0
     } else {
         android::LENGTH as u64
@@ -1632,7 +2015,18 @@ fn prepare(
     let java_bytes = desktop_java.bytes();
     #[cfg(all(target_os = "android", not(target_arch = "aarch64")))]
     let java_bytes = 0;
-    sized(state, java_bytes + plan.pending_bytes);
+    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+    stage(state, Stage::Download, Some("Downloading Minecraft files".into()));
+    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+    let (plan, asset_bytes) = {
+        let mut plan = plan;
+        let bytes = mojang::pending(&mut plan.assets.downloads);
+        (plan, bytes)
+    };
+    #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+    let asset_bytes = 0;
+    sized(state, java_bytes.saturating_add(plan.pending_bytes).saturating_add(asset_bytes));
+
 
     let asset_pacer = Arc::new(downloads::Pacer::new(8, 32));
     let asset_abort = AtomicBool::new(false);
@@ -1654,7 +2048,8 @@ fn prepare(
         let mut abort_guard = AbortOnDrop(&asset_abort, true);
         let asset_worker = scope.spawn(|| {
             plan.assets
-                .download_paced(asset_pacer.clone(), cancel, &asset_abort)
+                .download_paced(asset_pacer.clone(), cancel, &asset_abort, transfer_gate.clone(),
+                    transfer_gate.as_ref().map(|_| Arc::clone(&on_bytes)))
         });
 
         #[cfg(all(target_os = "android", target_arch = "aarch64"))]
@@ -1665,7 +2060,7 @@ fn prepare(
             #[cfg(all(target_os = "android", target_arch = "aarch64"))]
             let java = dl_scope.spawn(|| {
                 let _done = AbortOnDrop(&java_done, true);
-                java_warm.ensure_jdk(root, &java_stop, Arc::clone(&on_bytes))
+                java_warm.ensure_jdk(java_root, &java_stop, Arc::clone(&on_bytes), gate)
             });
             #[cfg(all(target_os = "android", target_arch = "aarch64"))]
             dl_scope.spawn(|| {
@@ -1680,7 +2075,7 @@ fn prepare(
             #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
             let _ = dl_scope;
             let game_files =
-                mojang::download_game_files(&plan, cancel, Arc::clone(&on_bytes), &note_log);
+                mojang::download_game_files(&plan, cancel, Arc::clone(&on_bytes), &note_log, transfer_gate.clone());
             #[cfg(all(target_os = "android", target_arch = "aarch64"))]
             if game_files.is_err() {
                 java_stop.store(true, Relaxed);
@@ -1703,6 +2098,22 @@ fn prepare(
         cancelled(cancel)?;
         // JARs + JRE finished: unleash full HTTP/2 parallelism for remaining `now` assets.
         asset_pacer.ramp();
+
+        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+        let verified_assets = {
+            let verified = asset_worker.join().map_err(|_| "The asset download stopped unexpectedly".to_owned())??;
+            abort_guard.disarm();
+            // A late pause that wins while the last chunk drains holds the
+            // Download stage open until the user resumes or cancels.
+            while !gate.complete() {
+                cancelled(cancel)?;
+                if gate.state() == crate::download_gate::State::Cancelled {
+                    return Err(downloads::CANCELLED.into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            verified
+        };
 
         stage(
             state,
@@ -1752,15 +2163,18 @@ fn prepare(
         // The guard moves into `finish_assets` and disarms when it starts, the one place that
         // joins `asset_worker`; if `prepare_for_launcher` fails first, the closure drops it armed.
         horizon_prepare::prepare_for_launcher(&options, &log, &progress, jdk, move || {
-            abort_guard.disarm();
-            let verified = asset_worker
-                .join()
-                .map_err(|_| "The asset download stopped unexpectedly".to_owned())??;
+            #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+            let verified = verified_assets;
+            #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+            let verified = {
+                abort_guard.disarm();
+                asset_worker.join().map_err(|_| "The asset download stopped unexpectedly".to_owned())??
+            };
             cancelled(cancel)?;
             Ok(verified)
         })
     })?;
-    cancelled(cancel)?;
+    // A finished preparation is finished: preparing takes no cancel flag, so a late one is dropped.
     let missing = horizon_prepare::check(root, &made)?;
     if missing.is_empty() {
         drop_asset_objects(&game);
@@ -1776,6 +2190,69 @@ fn prepare(
 #[cfg(test)]
 mod account_tests {
     use super::*;
+
+    #[test]
+    fn account_details_follow_only_the_active_entry() {
+        let mut identity = Identity::default();
+        identity.shelf.entries = vec![
+            Remembered::Offline { name: "Steve".into() },
+            Remembered::Offline { name: "Alex".into() },
+        ];
+        assert!(identity.account_details().is_none());
+        for (index, expected) in [(0, "Steve"), (1, "Alex")] {
+            identity.shelf.active = Some(index);
+            let details = identity.account_details().unwrap();
+            assert_eq!(details.player_name.as_deref(), Some(expected));
+        }
+        identity.shelf.active = Some(2);
+        assert!(identity.account_details().is_none());
+    }
+
+    #[test]
+    fn android_account_limit_counts_the_active_slot_and_preserves_legacy_shelves() {
+        let offline = |i: usize| Remembered::Offline {
+            name: format!("QA_{i}"),
+        };
+        let mut entries: Vec<_> = (0..4).map(offline).collect();
+        assert_eq!(account_slot(&entries, &offline(4), None, true), Ok(None));
+        entries.push(offline(4));
+        assert!(account_slot(&entries, &offline(5), None, true).is_err());
+        assert_eq!(account_slot(&entries, &offline(5), None, false), Ok(None));
+        assert_eq!(account_slot(&entries, &offline(2), None, true), Ok(Some(2)));
+
+        entries.push(offline(5));
+        assert!(account_slot(&entries, &offline(6), None, true).is_err());
+        assert_eq!(account_slot(&entries, &offline(5), None, true), Ok(Some(5)));
+    }
+
+    #[test]
+    fn android_account_limit_allows_refresh_and_matches_identity_not_display_name() {
+        let online = |uuid: &str, name: &str| Remembered::Microsoft {
+            profile: Some(account::Account {
+                uuid: uuid.into(),
+                name: name.into(),
+                skin: None,
+                cape: None,
+            }),
+            refresh_token: "fixture".into(),
+        };
+        let mut entries: Vec<_> = (0..4)
+            .map(|i| Remembered::Offline {
+                name: format!("QA_{i}"),
+            })
+            .collect();
+        entries.push(online("a", "QA_4"));
+        let renamed = online("a", "Renamed");
+        assert_eq!(account_slot(&entries, &renamed, None, true), Ok(Some(4)));
+        assert!(account_slot(&entries, &online("b", "QA_4"), None, true).is_err());
+
+        // A legacy entry may not have a cached profile until its first refresh.
+        entries[4] = Remembered::Microsoft {
+            profile: None,
+            refresh_token: "fixture".into(),
+        };
+        assert_eq!(account_slot(&entries, &renamed, Some(4), true), Ok(Some(4)));
+    }
 
     #[test]
     fn capes_wait_for_restore_and_show_its_account_scoped_failure() {
@@ -1811,6 +2288,19 @@ mod account_tests {
         }
         assert_eq!(backend.capes(), CapeState::Failed("Restore failed.".into()));
         {
+            // An expired session stays after a failed restore.
+            let owner: account::Account = serde_json::from_value(serde_json::json!(
+                {"uuid": "069a79f444e94726a5befca90e38aaf5", "name": "n", "skin": null, "cape": null}
+            ))
+            .unwrap();
+            let secrets = serde_json::from_value(serde_json::json!(
+                {"refresh_token": "r", "minecraft_token": "t", "minecraft_expires_at": 0}
+            ))
+            .unwrap();
+            backend.identity.lock().unwrap().session = Some(Session::Microsoft(owner, secrets));
+        }
+        assert_eq!(backend.capes(), CapeState::Failed("Restore failed.".into()));
+        {
             let mut identity = backend.identity.lock().unwrap();
             identity.shelf.entries.push(Remembered::Offline {
                 name: "Steve".into(),
@@ -1818,6 +2308,51 @@ mod account_tests {
             identity.shelf.active = Some(1);
         }
         assert_eq!(backend.capes(), CapeState::Idle);
+        drop(backend);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn offline_wardrobe_uses_the_right_cached_microsoft_capes() {
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "meridian-cape-cache-{}", u64::from_ne_bytes(nonce)
+        ));
+        fs::create_dir(&root).unwrap();
+        let mut backend = Real::with_store(root.clone(), None);
+        let account = |uuid: &str, name: &str| Remembered::Microsoft {
+            refresh_token: "fixture".into(),
+            profile: Some(account::Account {
+                uuid: uuid.into(), name: name.into(), skin: None, cape: None,
+            }),
+        };
+        let key;
+        {
+            let mut identity = backend.identity.lock().unwrap();
+            identity.shelf.entries = vec![
+                account("069a79f444e94726a5befca90e38aaf5", "One"),
+                account("5627dd98e6be3c21b8a8e92344183641", "Two"),
+            ];
+            key = skin_slots::account_key(&identity.shelf.entries[0]).unwrap();
+            identity.shelf.active = Some(0);
+            identity.sign_in = SignIn::Failed("Offline".into());
+        }
+        let item = |id: &str, active| Cape { id: id.into(), name: id.into(), url: None, active };
+        backend.appearance.remember_capes(&root, &key, &[item("a", true), item("b", false)]).unwrap();
+        backend.appearance = appearance::Store::default(); // reconnect nothing, read the persisted list
+        backend.load_capes();
+        assert_eq!(backend.capes(), CapeState::Ready(vec![item("a", true), item("b", false)]));
+        assert!(backend.use_cape(Some("unknown".into())).is_err());
+        backend.use_cape(Some("b".into())).unwrap();
+        assert_eq!(backend.capes(), CapeState::Ready(vec![item("a", false), item("b", true)]));
+        assert!(backend.appearance.pending(&root, &key).unwrap());
+        assert_eq!(backend.appearance_sync(), AppearanceSync::Idle);
+        backend.appearance = appearance::Store::default();
+        assert_eq!(backend.capes(), CapeState::Ready(vec![item("a", false), item("b", true)]));
+        backend.identity.lock().unwrap().shelf.active = Some(1);
+        assert!(!matches!(backend.capes(), CapeState::Ready(_)));
+        assert!(backend.use_cape(Some("b".into())).is_err());
         drop(backend);
         fs::remove_dir_all(root).unwrap();
     }
@@ -1842,13 +2377,24 @@ mod account_tests {
         identity.shelf.active = Some(1);
         assert!(!identity.needs_restore_retry());
         identity.shelf.active = Some(0);
-        identity.session = Some(Session::Ely(
-            serde_json::from_str(
-                r#"{"name":"n","uuid":"u","token":"t","client":"c"}"#,
-            )
-            .unwrap(),
-        ));
+        // A cancelled or dismissed restore leaves no one running one.
+        identity.sign_in = SignIn::Idle;
+        assert!(identity.needs_restore_retry());
+        let owner: account::Account = serde_json::from_value(serde_json::json!(
+            {"uuid": "069a79f444e94726a5befca90e38aaf5", "name": "n", "skin": null, "cape": null}
+        ))
+        .unwrap();
+        let secrets = |expires: u64| {
+            serde_json::from_value(serde_json::json!(
+                {"refresh_token": "r", "minecraft_token": "t", "minecraft_expires_at": expires}
+            ))
+            .unwrap()
+        };
+        identity.session = Some(Session::Microsoft(owner.clone(), secrets(u64::MAX)));
         assert!(!identity.needs_restore_retry());
+        // An expired session is renewed while the launcher stays open.
+        identity.session = Some(Session::Microsoft(owner, secrets(0)));
+        assert!(identity.needs_restore_retry());
         identity.session = None;
         identity.shelf.entries[0] = Remembered::Ely(
             serde_json::from_str(r#"{"name":"n","uuid":"u","token":"t","client":"c"}"#).unwrap(),
@@ -1976,5 +2522,68 @@ mod account_tests {
         assert!(!path.exists());
         assert!(launcher().account().is_none());
         fs::remove_dir(dir).unwrap();
+    }
+}
+
+/// A terminal profile error is not a missing shared game install. Keep running jobs and
+/// cold failures unchanged; only a positively verified warm base permits other profiles.
+#[cfg(any(test, all(target_os = "android", target_arch = "aarch64")))]
+fn android_launch_setup(setup: &Setup, base_ready: bool) -> &Setup {
+    if base_ready && matches!(setup, Setup::Failed { .. }) {
+        &Setup::Ready
+    } else {
+        setup
+    }
+}
+
+#[cfg(test)]
+mod android_launch_setup_tests {
+    use super::*;
+
+    #[test]
+    fn warm_terminal_failure_does_not_poison_shared_runtime() {
+        for error in ["Setup canceled", "Mod registry unavailable"] {
+            let failed = Setup::Failed { stage: Stage::Download, error: error.into() };
+            assert!(matches!(android_launch_setup(&failed, true), Setup::Ready));
+            assert!(std::ptr::eq(android_launch_setup(&failed, false), &failed));
+            assert!(matches!(failed, Setup::Failed { .. }));
+        }
+        let running = Setup::Running(crate::Progress {
+            stage: Stage::Check, done: 0, total: 0, bytes_per_second: 0, note: None,
+        });
+        assert!(std::ptr::eq(android_launch_setup(&running, true), &running));
+        let needed = Setup::Needed;
+        assert!(std::ptr::eq(android_launch_setup(&needed, true), &needed));
+    }
+}
+
+#[cfg(test)]
+mod game_options_tests {
+    use super::*;
+
+    #[test]
+    fn one_switch_before_the_first_play_keeps_vanillas_other_settings() {
+        let mut nonce = [0; 8];
+        getrandom::fill(&mut nonce).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "meridian-options-{:016x}",
+            u64::from_ne_bytes(nonce)
+        ));
+        let profile = root.join("profiles/new");
+        fs::create_dir_all(&profile).unwrap();
+        let vanilla = "version:4892\nrenderDistance:9\nautoJump:true\nmaxFps:90\n";
+        fs::write(root.join("options.txt"), vanilla).unwrap();
+        let mut real = Real::with_store(root.clone(), None);
+        let mut options = real.game_options("new");
+        assert!(options.auto_jump, "Vanilla's, while the profile has none");
+        options.coords = true;
+        real.set_game_options("new", options).unwrap();
+        let saved = fs::read_to_string(profile.join("options.txt")).unwrap();
+        for line in ["renderDistance:9", "autoJump:true", "maxFps:90"] {
+            assert!(saved.lines().any(|l| l == line), "{line}: {saved}");
+        }
+        assert!(real.game_options("new").coords);
+        assert_eq!(fs::read_to_string(root.join("options.txt")).unwrap(), vanilla);
+        let _ = fs::remove_dir_all(root);
     }
 }

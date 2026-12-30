@@ -1,6 +1,7 @@
-//! The "No AI" switch: one setting that hides and turns off every AI feature of Horizon (the
-//! companion, agent control through the control socket, `horizon-ctl`, its MCP server and the
-//! launcher's). The launcher and the game both read and write it here, so they always agree.
+//! The "No AI" switch: one setting that turns off every AI feature of Horizon (the companion,
+//! agent control through the control socket, `horizon-ctl`, its MCP server and the launcher's)
+//! and hides or greys out the controls that reach them. The launcher and the game both read and
+//! write it here, so they always agree.
 //!
 //! It is the `noAi` line of the game's `horizon-extras.txt`, in the game's home (the folder
 //! with `options.txt`). Missing means off: AI features are available. See docs/agent-control.md.
@@ -52,7 +53,7 @@ pub fn set(home: &Path, on: bool) -> io::Result<()> {
         Err(e) => return Err(e),
     };
     fs::create_dir_all(home)?;
-    fs::write(path, with(&text, on))
+    crate::settings_file::write(&path, &with(&text, on))
 }
 
 /// `Err(REFUSAL)` while No AI is on in `home`.
@@ -87,7 +88,15 @@ mod tests {
         assert!(is_on(&home));
         assert_eq!(check(&home), Err(REFUSAL));
         fs::write(home.join(FILE), "fps:true\nnoAi:true\n").unwrap();
+        #[cfg(unix)]
+        let mut open = fs::File::open(home.join(FILE)).unwrap();
         set(&home, false).unwrap();
+        #[cfg(unix)]
+        {
+            let mut old = String::new();
+            std::io::Read::read_to_string(&mut open, &mut old).unwrap();
+            assert_eq!(old, "fps:true\nnoAi:true\n");
+        }
         assert_eq!(
             fs::read_to_string(home.join(FILE)).unwrap(),
             "fps:true\nnoAi:false\n"

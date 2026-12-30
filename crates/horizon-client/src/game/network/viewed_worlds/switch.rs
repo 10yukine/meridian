@@ -34,6 +34,9 @@ impl Game<'_> {
     /// Respawn drops every viewed world (the server opens again what it still views) and enters
     /// the level with its loading screen.
     pub(in crate::game) fn enter_respawn_level(&mut self, p: &play::Respawn, reason: Reason) {
+        // ClientPacketListener.handleRespawn: `if (oldPlayer.hasContainerOpen())
+        // oldPlayer.closeContainer()` before building the replacement player.
+        self.remote_close_open_container();
         let Some(travel) = self.take_travel(p) else {
             if let Some(r) = self.remote.as_mut() {
                 r.viewed.clear();
@@ -41,7 +44,12 @@ impl Game<'_> {
             self.enter_remote_dimension(&p.spawn, true, reason);
             return;
         };
-        self.keep_as_viewed(travel.slot, travel.entered.columns, p.spawn.seed);
+        let seed = self
+            .remote
+            .as_ref()
+            .and_then(|r| r.session.biome_seed())
+            .unwrap_or(0);
+        self.keep_as_viewed(travel.slot, travel.entered.columns, seed);
         self.enter_remote_dimension(&p.spawn, true, reason);
         self.adopt_viewed_world(travel.entered);
     }
@@ -52,7 +60,6 @@ impl Game<'_> {
         if p.keep != KEEP_ALL_DATA {
             return None;
         }
-        let base = self.res.environment();
         let r = self.remote.as_mut()?;
         if p.spawn.dimension == r.level {
             return None;
@@ -61,7 +68,7 @@ impl Game<'_> {
         let opened = r.viewed.get_mut(slot)?.world.shape;
         // A level whose dimension type changed since its `open` (a server's error) is entered
         // afresh: its columns would not fit.
-        if r.level_format(&p.spawn, base).shape != opened {
+        if r.terrain_format(&p.spawn).shape != opened {
             return None;
         }
         let entered = r.viewed.take(slot)?;
@@ -74,11 +81,21 @@ impl Game<'_> {
     /// mods, as when it goes (`forget_all_remote_columns`); a placeholder stands until
     /// `enter_remote_dimension` makes the new level's world.
     fn keep_as_viewed(&mut self, slot: i32, cap: u32, seed: i64) {
+        // A viewed world takes no new column past its cap. Columns outside the view, which
+        // moving the centre only retains, stay behind when they would put it past.
+        if self.world.chunks.len() > cap as usize
+            && let Some(r) = self.remote.as_ref()
+        {
+            let (center, distance) = (r.chunk_center, r.view_distance);
+            self.drop_remote_chunks_out_of_range(center, distance);
+        }
         let mut columns: Vec<(i32, i32)> = self.world.chunks.keys().copied().collect();
         columns.sort_unstable();
         for (x, z) in columns {
             self.client_chunk_unload(x, z, false);
         }
+        // The mods' ghost blocks are not part of the level kept.
+        self.world.end_all_ghosts();
         let air = self.res.facts().air;
         let world = std::mem::replace(&mut self.world, Self::world_for_mods(air, seed));
         let Some(r) = self.remote.as_mut() else {
@@ -119,7 +136,7 @@ impl Game<'_> {
                 self.sync_block_entity(pos, None, state);
             }
         }
-        for key in columns {
+        for &key in &columns {
             if let Some(infos) = sent.remove(&key) {
                 self.load_block_entities(key, &infos);
             }
@@ -127,6 +144,7 @@ impl Game<'_> {
             self.client_chunk_load(key.0, key.1);
         }
         if let Some(r) = self.remote.as_mut() {
+            r.chunk_slots.rebuild(r.view_distance, &columns);
             r.level_load.finish();
         }
         self.send(S::PlayerLoaded(Empty));
@@ -213,6 +231,37 @@ mod tests {
         game.handle_packet(run(1, &[column(6, 6)])).unwrap();
         let b = viewed(&game, 1).unwrap();
         assert!(b.chunks.contains_key(&(5, 5)) && b.chunks.contains_key(&(6, 6)));
+    }
+
+    /// The level left keeps its columns outside the view, as one adopted from a viewed level may
+    /// have them, unless they would put it past its column cap.
+    #[test]
+    #[ignore = "daily"]
+    fn a_travel_drops_columns_outside_the_view_only_past_the_cap() {
+        let mut resources = None;
+        for (cap, kept) in [(2048, true), (1, false)] {
+            let mut game = client(&mut resources);
+            game.handle_packet(column(0, 0)).unwrap();
+            game.handle_packet(C::SetChunkCacheCenter(play::SetChunkCacheCenter {
+                x: 400,
+                z: 1,
+            }))
+            .unwrap();
+            game.handle_packet(column(400, 1)).unwrap();
+            game.handle_packet(open(1, NETHER)).unwrap();
+            game.remote
+                .as_mut()
+                .unwrap()
+                .viewed
+                .get_mut(1)
+                .unwrap()
+                .columns = cap;
+            game.handle_packet(respawn(NETHER, 3)).unwrap();
+            game.handle_packet(swap(1)).unwrap();
+            let left = viewed(&game, 1).unwrap();
+            assert!(left.chunks.contains_key(&(400, 1)));
+            assert_eq!(left.chunks.contains_key(&(0, 0)), kept, "cap {cap}");
+        }
     }
 
     /// A travel the client does not take as a swap, here into a viewed level whose dimension type
@@ -348,6 +397,25 @@ mod tests {
         assert_eq!(viewed(&game, 1).unwrap().block(3, 70, 5), AIR);
         assert_eq!(game.world.block(84, 70, 85), AIR);
         assert_eq!(viewed(&game, 1).unwrap().block(3, 71, 5), STONE);
+    }
+
+    /// A client mod's ghost block does not wait in the viewed world the travel keeps.
+    #[test]
+    #[ignore = "daily"]
+    fn a_travel_ends_the_ghost_blocks_of_the_level_left() {
+        let mut resources = None;
+        let mut game = client(&mut resources);
+        game.handle_packet(column(0, 0)).unwrap();
+        game.handle_packet(open(1, NETHER)).unwrap();
+        game.handle_packet(run(1, &[column(5, 5)])).unwrap();
+        assert!(game.client_set_block([3, 70, 5], AIR));
+        assert_eq!(game.world.drawn_block(3, 70, 5), AIR);
+        game.handle_packet(respawn(NETHER, 3)).unwrap();
+        game.handle_packet(swap(1)).unwrap();
+        assert_eq!(viewed(&game, 1).unwrap().drawn_block(3, 70, 5), STONE);
+        game.handle_packet(respawn(OVERWORLD, 3)).unwrap();
+        game.handle_packet(swap(1)).unwrap();
+        assert_eq!(game.world.drawn_block(3, 70, 5), STONE);
     }
 
     /// Block entities go with their level both ways: a Nether chest its chunk packet listed is the

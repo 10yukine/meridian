@@ -2,8 +2,6 @@
 #[allow(dead_code)]
 #[path = "fixture/src/capability_registration.rs"]
 mod fixture;
-#[path = "support/no_hooks.rs"]
-mod no_hooks;
 #[path = "../src/test_stack.rs"]
 mod test_stack;
 
@@ -53,14 +51,11 @@ fn package_info(id: &str) -> mod_api::PackageInfo {
 
 fn with_guest(conflict: Option<&str>, f: impl FnOnce() + Send) {
     test_stack::on_guest_stack(|| {
-        let path = std::env::var("HORIZON_WASM_FIXTURE").expect(
-            "build tests/fixture with cargo horizon-mod build --wasm --catalog points.json",
-        );
+        let path = std::env::var("HORIZON_WASM_FIXTURE")
+            .expect("build tests/fixture with cargo horizon-mod build --wasm");
         let std = std::env::var("HORIZON_WASM_STD").expect("build the fixture's shared wasm std");
         let path = std::path::Path::new(&path);
-        let mut manifest = Package::read(path).unwrap().manifest;
-        // No injection points: this regression exercises only the generated public API.
-        manifest.inject.clear();
+        let manifest = Package::read(path).unwrap().manifest;
         let mut infos = vec![package_info("wasm_fixture"), package_info(fixture::PROBE)];
         if let Some(marker) = conflict {
             infos.push(package_info(marker));
@@ -178,6 +173,24 @@ fn compiled_guest_capability_registration_order_and_proxy_metadata() {
         // These host-side reads and the guest's imported reads must see the same publication.
         let names = mod_api::block_capability_names(&host);
         assert!(names.iter().any(|name| name == fixture::BLOCK.name));
+        for name in [
+            "horizon:items",
+            "horizon:fluids",
+            "horizon:energy",
+            "horizon:energy_long",
+            "horizon:storage",
+        ] {
+            assert!(
+                mod_api::block_capability_proxyable_names(&host)
+                    .iter()
+                    .any(|entry| entry == name)
+            );
+            assert!(mod_api::block_capability_proxyable(&host, name));
+        }
+        assert!(!mod_api::block_capability_proxyable(
+            &host,
+            "horizon:kinetic"
+        ));
         assert!(!mod_api::block_capability_proxyable(
             &host,
             fixture::BLOCK.name

@@ -8,6 +8,11 @@ entities with their position relative to the schematic's minimum corner.
 import gzip
 import struct
 
+try:
+    from .modified_utf8 import decode_mutf8
+except ImportError:
+    from modified_utf8 import decode_mutf8
+
 
 def _nbt(data):
     pos = 0
@@ -36,7 +41,14 @@ def _nbt(data):
         if kind == 7:
             return take(struct.unpack('>i', take(4))[0])
         if kind == 8:
-            return take(struct.unpack('>H', take(2))[0]).decode('utf-8', 'replace')
+            raw = take(struct.unpack('>H', take(2))[0])
+            # Java NBT uses modified UTF-8. Older schematic writers (e.g. WorldEdit's
+            # JNBT writer) used ordinary UTF-8, including four-byte code points.
+            # Accept either losslessly; never substitute characters in saved data.
+            try:
+                return decode_mutf8(raw)
+            except ValueError:
+                return raw.decode('utf-8')
         if kind == 9:
             inner, count = struct.unpack('>bi', take(5))
             return [payload(inner) for _ in range(max(count, 0))]
@@ -94,7 +106,8 @@ def parse_state(text):
 
 
 def read(path):
-    """The schematic at `path`: size, data version, cells [(x, y, z, state string)] without air, block entities."""
+    """The schematic at `path`: size, data version, cells [(x, y, z, state string)] without air, block entities,
+    entities (as saved)."""
     root = _nbt(gzip.decompress(path.read_bytes()))
     if 'Schematic' in root and isinstance(root['Schematic'], dict):
         root = root['Schematic']
@@ -116,4 +129,5 @@ def read(path):
     for entity in blocks.get('BlockEntities', root.get('TileEntities', [])):
         data = entity.get('Data', entity) if version >= 3 else entity
         entities.append({'pos': list(entity['Pos']), 'id': entity.get('Id', data.get('id', '')), 'data': data})
-    return {'size': [width, height, length], 'data_version': root.get('DataVersion', 0), 'cells': cells, 'block_entities': entities}
+    return {'size': [width, height, length], 'data_version': root.get('DataVersion', 0), 'cells': cells, 'block_entities': entities,
+            'entities': root.get('Entities', [])}

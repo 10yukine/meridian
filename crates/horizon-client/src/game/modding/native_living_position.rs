@@ -9,7 +9,8 @@ impl Game<'_> {
     /// `LivingEntity.hasLineOfSight(Entity)`: whether nothing that collides
     /// (`ClipContext.Block.COLLIDER`, fluids ignored) lies between the
     /// living entity's eyes and `target`'s eye height, within 128 blocks.
-    /// False for a target in another level. None for a stale or unavailable
+    /// False for a target in another level, and for a stunned or roaring
+    /// ravager (`Ravager.hasLineOfSight`). None for a stale or unavailable
     /// living entity or target, one outside the level in place, or on a
     /// client.
     pub(super) fn living_has_line_of_sight(
@@ -28,6 +29,14 @@ impl Game<'_> {
         let feet = self.entity_position(living.entity())?;
         let from = self.entity_eye_position(living.entity())?;
         let to = self.entity_eye_position(target)?;
+        if let Target::Mob(id) = viewer
+            && self
+                .mobs
+                .iter()
+                .any(|m| m.id == id && !m.removed && horizon_client::mobs::ravager::blind(m))
+        {
+            return Some(false);
+        }
         let w = self.mob_world_base(&[]);
         Some(w.line_of_sight_for(
             Some(feet[1]),
@@ -93,7 +102,7 @@ impl Game<'_> {
                 Some([dims.0, dims.1, dims.2].map(|v| f64::from(v as f32 * scale)))
             }
             Target::Dragon(id) => {
-                self.dragon.as_ref().filter(|d| d.id == id)?;
+                self.dragon.get(id)?;
                 // EntityTypes.ENDER_DRAGON: scalable(16, 8), default eye
                 // height 8 * 0.85. Dragons are not in the ordinary mob table.
                 let scale = self.native_target_attribute(
@@ -157,6 +166,7 @@ impl Game<'_> {
                         &w,
                         at,
                         avoid,
+                        true,
                         &mut events,
                     );
                     teleported = moved.then_some((from, m.position));
@@ -169,6 +179,12 @@ impl Game<'_> {
                 if let Some((from, to)) = teleported {
                     let (from, to) = ([from.x, from.y, from.z], [to.x, to.y, to.z]);
                     self.entity_section_moved(id, Some(from), to);
+                    // `Entity.teleport` walks no distance: no STEP from where
+                    // it was (as `/tp` does through `place_teleport_in_level`).
+                    if let Some(m) = self.mobs.iter().find(|m| m.id == id && !m.removed) {
+                        let at = m.position;
+                        self.sculk_mob_teleported(id, at);
+                    }
                 }
                 moved
             }

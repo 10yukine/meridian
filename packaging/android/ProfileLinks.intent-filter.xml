@@ -1,0 +1,8 @@
+<!-- Build-Apk.ps1 appends this to production MeridianActivity only for a verified,
+     explicitly opted-in regular release. Never include in Offline QA. -->
+<intent-filter xmlns:android="http://schemas.android.com/apk/res/android" android:autoVerify="true">
+    <action android:name="android.intent.action.VIEW" />
+    <category android:name="android.intent.category.DEFAULT" />
+    <category android:name="android.intent.category.BROWSABLE" />
+    <data android:scheme="https" android:host="playmeridian.dev" android:pathPrefix="/share/p/" />
+</intent-filter>
