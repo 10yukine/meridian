@@ -1,13 +1,16 @@
 [package]
 name = "meridian-launcher"
-version = "0.1.6"
+version = "0.2.0"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+base64 = "0.22"
 getrandom = "0.3"
 png = "0.18"
+image-webp = { version = "0.2", default-features = false }
+zune-jpeg = { version = "0.4", default-features = false, features = ["std"] }
 horizon-core = { path = "../horizon-core" }
 horizon-protocol = { path = "../horizon-protocol" }
 horizon-mod-package = { path = "../horizon-mod-package", features = ["index"] }
@@ -32,4 +35,4 @@ xz4rust = { version = "0.2.3", default-features = false, features = ["std", "crc
 tar = { version = "0.4", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_UI_Controls_Dialogs", "Win32_UI_Controls", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security_Cryptography", "Win32_System_LibraryLoader", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_Controls_Dialogs", "Win32_UI_Controls", "Win32_UI_WindowsAndMessaging"] }

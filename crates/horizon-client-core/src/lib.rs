@@ -5,6 +5,15 @@
 //! horizon-client re-exports each module under its old path
 //! (`horizon_client::text`, ...).
 #![forbid(unsafe_code)]
+
+#[cfg(any(target_os = "android", test))]
+#[doc(hidden)]
+pub mod android_tls;
+
+#[cfg(target_os = "android")]
+macro_rules! thread_local {
+    ($($decl:tt)*) => { crate::android_thread_local! { $($decl)* } };
+}
 pub mod block_entity_nbt;
 pub mod block_entity_types;
 pub mod bossbar;
@@ -18,7 +27,7 @@ pub mod lang;
 pub mod nbt_path;
 pub mod nbt_value;
 pub mod particle_type;
-pub mod pattern;
+pub use horizon_world::pattern;
 pub mod potions;
 pub mod registries;
 pub mod scoreboard;

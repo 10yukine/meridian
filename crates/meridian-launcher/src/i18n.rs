@@ -1,4 +1,5 @@
-//! The launcher's languages: English is built in; any other language in [`Language::ALL`] is
+//! Android and Windows embed all launcher languages for first-run and offline use. On other platforms,
+//! English is built in; any other language in [`Language::ALL`] is
 //! downloaded on demand from the pinned manifest (`assets/launcher-languages.json`), checked
 //! against its SHA-256 before it is saved under `launcher-lang/<code>.json`, and falls back to
 //! English when missing or while downloading.
@@ -929,6 +930,27 @@ pub fn load_table_bytes(language: Language, json: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// The launcher tables are part of the signed Android app and of the Windows program.
+#[cfg(any(target_os = "android", windows))]
+mod android_packs {
+    include!("android_language_tables.rs");
+}
+
+/// Only the selected table is parsed. Do not let stale downloaded data override the
+/// exact catalogue shipped with this app. Other platforms keep checksum-verified downloads.
+pub(crate) fn load_for_launcher(root: &Path, language: Language) -> Result<(), String> {
+    #[cfg(any(target_os = "android", windows))]
+    {
+        let _ = root;
+        if language == Language::English || is_loaded(language) {
+            return Ok(());
+        }
+        load_table_bytes(language, android_packs::table(language))
+    }
+    #[cfg(not(any(target_os = "android", windows)))]
+    load_from_disk(root, language)
+}
+
 /// The language saved in `root/launcher-language.txt`, or English.
 pub fn saved_language(root: &Path) -> Language {
     fs::read_to_string(root.join(SAVED_FILE))
@@ -1070,10 +1092,26 @@ pub fn tr<'a>(en: &'a str) -> &'a str {
 
 /// `en` in the launcher's current language with its `{name}` holes filled.
 pub fn trf(en: &str, args: &[(&str, &str)]) -> String {
-    let mut out = tr(en).to_owned();
-    for (name, value) in args {
-        out = out.replace(&format!("{{{name}}}"), value);
+    // Substitute in the template once: a profile name containing "{count}" is data,
+    // never a second formatting instruction.
+    let mut template = tr(en);
+    let mut out = String::with_capacity(template.len());
+    while let Some(open) = template.find('{') {
+        out.push_str(&template[..open]);
+        let after = &template[open + 1..];
+        let Some(close) = after.find('}') else {
+            out.push_str(&template[open..]);
+            return out;
+        };
+        let name = &after[..close];
+        if let Some((_, value)) = args.iter().find(|(key, _)| *key == name) {
+            out.push_str(value);
+        } else {
+            out.push_str(&template[open..open + close + 2]);
+        }
+        template = &after[close + 1..];
     }
+    out.push_str(template);
     out
 }
 

@@ -1,4 +1,4 @@
-//! Read-only checks of Meridian's public release channel. Installation remains with Android.
+//! Meridian's public release channel. Android opens the release page; Windows stages a ZIP.
 
 use std::{
     io::Read,
@@ -73,9 +73,89 @@ fn check_channel() -> State {
     check_url(CHANNEL, crate::VERSION)
 }
 
+#[derive(Debug)]
+pub enum PublicReleaseError {
+    Network,
+    Invalid,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublicRelease {
+    pub id: u64,
+    pub title: String,
+    pub tag: String,
+    pub url: String,
+}
+
+/// The same public stable GitHub release channel used by the updater. Unlike
+/// an update offer, an announcement does not require a newer version or APK.
+pub fn latest_public_release() -> Result<Option<PublicRelease>, PublicReleaseError> {
+    let reply = release_document(CHANNEL, Duration::from_secs(5))?;
+    let release = match &reply {
+        Some(body) => Some(public_release(body).ok_or(PublicReleaseError::Invalid)?),
+        None => None,
+    };
+    // No release is kept too, as an empty reply, so a withdrawn one doesn't come back.
+    horizon_core::disk_cache::store(CHANNEL, reply.as_deref().unwrap_or_default());
+    Ok(release)
+}
+
+/// The release [`latest_public_release`] last answered, to announce until it answers again. The
+/// update check never reads it.
+pub fn stored_public_release() -> Option<PublicRelease> {
+    let body = horizon_core::disk_cache::load(CHANNEL)?;
+    public_release(&body)
+}
+
+fn same_release_url(tag: &str) -> String {
+    format!("{RELEASE_PAGE}{tag}")
+}
+
+fn stable_tag(data: &serde_json::Value) -> Option<&str> {
+    if data.get("draft")?.as_bool()? || data.get("prerelease")?.as_bool()? {
+        return None;
+    }
+    let tag = data.get("tag_name")?.as_str()?;
+    version(tag)?;
+    Some(tag)
+}
+
+fn public_release(body: &[u8]) -> Option<PublicRelease> {
+    let data = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    let tag = stable_tag(&data)?;
+    let id = data.get("id")?.as_u64().filter(|id| *id > 0)?;
+    let title = data.get("name").and_then(|name| name.as_str()).unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}'
+            | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        .take(256)
+        .collect::<String>();
+    let title = title.trim();
+    Some(PublicRelease {
+        id,
+        title: if title.is_empty() { tag } else { title }.to_owned(),
+        tag: tag.to_owned(),
+        url: same_release_url(tag),
+    })
+}
+
 fn check_url(url: &str, current: &str) -> State {
+    match release_document(url, Duration::from_secs(15)) {
+        Ok(Some(body)) => release_state(&body, current, ASSET.0, ASSET.1),
+        Ok(None) => State::NoRelease,
+        Err(PublicReleaseError::Network) => {
+            State::Unavailable("Could not check Meridian releases. Try again later.".into())
+        }
+        Err(PublicReleaseError::Invalid) => {
+            State::Unavailable("Could not read the release information.".into())
+        }
+    }
+}
+
+fn release_document(url: &str, timeout: Duration) -> Result<Option<Vec<u8>>, PublicReleaseError> {
     let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(15))
+        .timeout(timeout)
+        .redirects(0)
         .build();
     let response = match agent
         .get(url)
@@ -83,11 +163,9 @@ fn check_url(url: &str, current: &str) -> State {
         .set("Accept", "application/vnd.github+json")
         .call()
     {
-        Ok(response) => response,
-        Err(ureq::Error::Status(404, _)) => return State::NoRelease,
-        Err(_) => {
-            return State::Unavailable("Could not check Meridian releases. Try again later.".into());
-        }
+        Ok(response) if response.status() == 200 => response,
+        Err(ureq::Error::Status(404, _)) => return Ok(None),
+        _ => return Err(PublicReleaseError::Network),
     };
     let mut body = Vec::new();
     if response
@@ -97,9 +175,9 @@ fn check_url(url: &str, current: &str) -> State {
         .is_err()
         || body.len() as u64 > MAX_REPLY
     {
-        return State::Unavailable("Could not read the release information.".into());
+        return Err(PublicReleaseError::Invalid);
     }
-    release_state(&body, current, ASSET.0, ASSET.1)
+    Ok(Some(body))
 }
 
 /// Stable three-part versions only: prereleases and unusual tags need an explicit release policy.
@@ -123,12 +201,7 @@ fn release_state(body: &[u8], current: &str, asset: Option<&str>, missing_is_err
     let Ok(data) = serde_json::from_slice::<serde_json::Value>(body) else {
         return invalid();
     };
-    if data.get("draft").and_then(|v| v.as_bool()) != Some(false)
-        || data.get("prerelease").and_then(|v| v.as_bool()) != Some(false)
-    {
-        return invalid();
-    }
-    let Some(tag) = data.get("tag_name").and_then(|v| v.as_str()) else {
+    let Some(tag) = stable_tag(&data) else {
         return invalid();
     };
     let (Some(candidate), Some(installed)) = (version(tag), version(current)) else {
@@ -156,7 +229,7 @@ fn release_state(body: &[u8], current: &str, asset: Option<&str>, missing_is_err
     }
     State::Available(Offer {
         version: tag.to_owned(),
-        url: format!("{RELEASE_PAGE}{tag}"),
+        url: same_release_url(tag),
     })
 }
 
@@ -194,6 +267,28 @@ mod tests {
             release_state(b"not json", "0.1.0", Some(APK), true),
             State::Unavailable(_)
         ));
+    }
+
+    #[test]
+    fn public_metadata_uses_published_name_and_only_the_canonical_tag_link() {
+        let fixture = br#"{"id":218700555,"name":"The Cherry Grove Update!",
+            "tag_name":"v0.2.1","draft":false,"prerelease":false,
+            "html_url":"https://untrusted.invalid/release"}"#;
+        let release = public_release(fixture).unwrap();
+        assert_eq!(release.id, 218700555);
+        assert_eq!(release.title, "The Cherry Grove Update!");
+        assert_eq!(release.url, format!("{RELEASE_PAGE}v0.2.1"));
+        let nameless = br#"{"id":218700556,"name":"  ","tag_name":"v0.2.2",
+            "draft":false,"prerelease":false}"#;
+        assert_eq!(public_release(nameless).unwrap().title, "v0.2.2");
+        for invalid in [
+            r#"{"id":1,"tag_name":"v0.2.1","draft":true,"prerelease":false}"#,
+            r#"{"id":1,"tag_name":"v0.2.1","draft":false,"prerelease":true}"#,
+            r#"{"id":1,"tag_name":"v0.2.1/other","draft":false,"prerelease":false}"#,
+            r#"{"id":0,"tag_name":"v0.2.1","draft":false,"prerelease":false}"#,
+        ] {
+            assert!(public_release(invalid.as_bytes()).is_none(), "{invalid}");
+        }
     }
 
     #[test]
@@ -242,3 +337,6 @@ mod tests {
         assert!(matches!(check_url(&url, "0.1.0"), State::Unavailable(_)));
     }
 }
+
+#[cfg(any(windows, test))]
+pub mod desktop;

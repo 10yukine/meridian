@@ -300,6 +300,17 @@ pub fn ime_height() -> u32 {
     IME_HEIGHT.get().map_or(0, |platform| platform())
 }
 
+/// Launcher-only keyboard overlap, including the Android 8â€“10 fallback.
+static LAUNCHER_IME_HEIGHT: OnceLock<fn() -> u32> = OnceLock::new();
+
+pub fn set_launcher_ime_height(height: fn() -> u32) {
+    let _ = LAUNCHER_IME_HEIGHT.set(height);
+}
+
+pub fn launcher_ime_height() -> u32 {
+    LAUNCHER_IME_HEIGHT.get().map_or_else(ime_height, |platform| platform())
+}
+
 /// Meridian: how the platform reads its display cutout (`MeridianActivity.safeInsets`).
 static SAFE_INSETS: OnceLock<fn() -> [u32; 4]> = OnceLock::new();
 
@@ -314,6 +325,24 @@ pub fn safe_insets() -> [u32; 4] {
     SAFE_INSETS.get().map_or([0; 4], |platform| platform())
 }
 
+/// Launcher window insets in pixels: full safe area includes gestures, while
+/// occupied edges include only visible bars and cutouts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LauncherInsets {
+    pub safe: [u32; 4],
+    pub occupied_bottom: Option<u32>,
+    pub occupied_top: Option<u32>,
+}
+static LAUNCHER_INSETS: OnceLock<fn() -> LauncherInsets> = OnceLock::new();
+
+pub fn set_launcher_insets(insets: fn() -> LauncherInsets) {
+    let _ = LAUNCHER_INSETS.set(insets);
+}
+
+pub fn launcher_insets() -> LauncherInsets {
+    LAUNCHER_INSETS.get().map_or_else(LauncherInsets::default, |platform| platform())
+}
+
 /// Meridian: how the platform shares a file (`MeridianActivity.shareFile`).
 static SHARE_FILE: OnceLock<fn(&str) -> bool> = OnceLock::new();
 
@@ -325,6 +354,45 @@ pub fn set_share_file(share: fn(&str) -> bool) {
 /// Offers the file at `path` (a diagnostic ZIP) to the platform's share sheet; false where none can.
 pub fn share_file(path: &str) -> bool {
     SHARE_FILE.get().is_some_and(|platform| platform(path))
+}
+
+pub mod launcher_text;
+
+/// Profile posters travel as bounded PNG bytes, never as caller-selected filesystem paths.
+type ShareProfileCard = fn(&[u8], &str, &str, i32, i64) -> bool;
+type ProfileCardStatus = fn(i64, bool) -> i32;
+static SHARE_PROFILE_CARD: OnceLock<(ShareProfileCard, ProfileCardStatus)> = OnceLock::new();
+
+pub fn set_share_profile_card(share: ShareProfileCard, status: ProfileCardStatus) {
+    let _ = SHARE_PROFILE_CARD.set((share, status));
+}
+
+/// True means submitted, not successfully delivered.
+pub fn share_profile_card(png: &[u8], url: &str, caption: &str, destination: i32, ticket: i64) -> bool {
+    ticket > 0 && (0..=4).contains(&destination)
+        && url.len() <= 720 && caption.len() <= 1024
+        && (45..=8 * 1024 * 1024).contains(&png.len()) && png.starts_with(b"\x89PNG\r\n\x1a\n")
+        && SHARE_PROFILE_CARD.get().is_some_and(|(platform, _)| platform(png, url, caption, destination, ticket))
+}
+
+pub fn profile_card_status(ticket: i64, cancel: bool) -> i32 {
+    SHARE_PROFILE_CARD.get().map_or(-1, |(_, status)| status(ticket, cancel))
+}
+
+type ShareProfileLink = fn(&str, &str, i32, i64) -> bool;
+type TakeProfileLink = fn() -> Option<String>;
+static PROFILE_LINKS: OnceLock<(ShareProfileLink, TakeProfileLink)> = OnceLock::new();
+
+pub fn set_profile_links(share: ShareProfileLink, receive: TakeProfileLink) {
+    let _ = PROFILE_LINKS.set((share, receive));
+}
+
+pub fn share_profile_link(url: &str, caption: &str, destination: i32, ticket: i64) -> bool {
+    PROFILE_LINKS.get().is_some_and(|(platform, _)| platform(url, caption, destination, ticket))
+}
+
+pub fn take_profile_link() -> Option<String> {
+    PROFILE_LINKS.get().and_then(|(_, take)| take())
 }
 
 /// Meridian: how the platform buzzes the phone (`MeridianActivity.vibrate`).

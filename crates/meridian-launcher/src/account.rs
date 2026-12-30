@@ -26,6 +26,32 @@ const SIGN_IN_AGAIN: &str = "Your Microsoft sign-in expired. Sign in again.";
 const NO_PROFILE: &str =
     "This account has no Minecraft profile yet. Create one at minecraft.net, then sign in again.";
 
+/// Why a sign-in step failed. Only [`send`] makes an `offline` one: a request that got no answer
+/// at all. Anything made from a message is a refusal.
+#[derive(Debug)]
+pub struct SignInError {
+    pub message: String,
+    pub offline: bool,
+}
+
+impl From<String> for SignInError {
+    fn from(message: String) -> Self {
+        Self { message, offline: false }
+    }
+}
+
+impl From<&str> for SignInError {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+impl From<SignInError> for String {
+    fn from(error: SignInError) -> Self {
+        error.message
+    }
+}
+
 /// The configured Azure app, if any: the run-time variable wins over the build-time one, and an
 /// empty value means none.
 pub fn client_id() -> Option<String> {
@@ -123,7 +149,7 @@ pub(crate) fn send(
     request: ureq::Request,
     body: Option<Body>,
     service: &str,
-) -> Result<(u16, Value), String> {
+) -> Result<(u16, Value), SignInError> {
     let result = match body {
         None => request.call(),
         Some(Body::Form(fields)) => request.send_form(&fields),
@@ -133,9 +159,10 @@ pub(crate) fn send(
         Ok(r) => r,
         Err(ureq::Error::Status(_, r)) => r,
         Err(ureq::Error::Transport(_)) => {
-            return Err(format!(
-                "Could not reach {service}. Check your internet connection."
-            ));
+            return Err(SignInError {
+                message: format!("Could not reach {service}. Check your internet connection."),
+                offline: true,
+            });
         }
     };
     let status = response.status();
@@ -199,7 +226,7 @@ pub enum Poll {
     Done(MsTokens),
 }
 
-pub fn device_code(ep: &Endpoints, client_id: &str) -> Result<DeviceCode, String> {
+pub fn device_code(ep: &Endpoints, client_id: &str) -> Result<DeviceCode, SignInError> {
     let (status, v) = send(
         request_to("POST", &format!("{}/devicecode", ep.microsoft)),
         Some(Body::Form(vec![("client_id", client_id), ("scope", SCOPE)])),
@@ -228,7 +255,7 @@ pub fn device_code(ep: &Endpoints, client_id: &str) -> Result<DeviceCode, String
             ),
             device_code,
         }),
-        _ => Err(oauth_error(&v)),
+        _ => Err(oauth_error(&v).into()),
     }
 }
 
@@ -249,7 +276,7 @@ fn oauth_error(v: &Value) -> String {
 /// One poll of the token endpoint while the player signs in. A request that never got an answer
 /// (the phone's network blinked while they were in the browser) counts as "not yet": the code's
 /// expiry still ends the wait. Any answer from Microsoft, an error one included, is final.
-pub fn poll(ep: &Endpoints, client_id: &str, code: &DeviceCode) -> Result<Poll, String> {
+pub fn poll(ep: &Endpoints, client_id: &str, code: &DeviceCode) -> Result<Poll, SignInError> {
     let Ok((status, v)) = send(
         request_to("POST", &format!("{}/token", ep.microsoft)),
         Some(Body::Form(vec![
@@ -269,14 +296,14 @@ pub fn poll(ep: &Endpoints, client_id: &str, code: &DeviceCode) -> Result<Poll, 
     ms_tokens(status, &v).map(Poll::Done)
 }
 
-fn ms_tokens(status: u16, v: &Value) -> Result<MsTokens, String> {
+fn ms_tokens(status: u16, v: &Value) -> Result<MsTokens, SignInError> {
     match (
         status,
         str_field(v, "access_token"),
         str_field(v, "refresh_token"),
     ) {
         (200, Some(access), Some(refresh)) => Ok(MsTokens { access, refresh }),
-        _ => Err(oauth_error(v)),
+        _ => Err(oauth_error(v).into()),
     }
 }
 
@@ -287,7 +314,7 @@ pub fn wait_for_sign_in(
     client_id: &str,
     code: &DeviceCode,
     cancelled: &dyn Fn() -> bool,
-) -> Result<MsTokens, String> {
+) -> Result<MsTokens, SignInError> {
     let mut interval = code.interval;
     loop {
         let until = std::time::Instant::now() + Duration::from_secs(interval);
@@ -308,7 +335,7 @@ pub fn wait_for_sign_in(
     }
 }
 
-pub(crate) fn refresh(ep: &Endpoints, client_id: &str, refresh: &str) -> Result<MsTokens, String> {
+pub(crate) fn refresh(ep: &Endpoints, client_id: &str, refresh: &str) -> Result<MsTokens, SignInError> {
     let (status, v) = send(
         request_to("POST", &format!("{}/token", ep.microsoft)),
         Some(Body::Form(vec![
@@ -346,7 +373,7 @@ fn minecraft_login(
     ep: &Endpoints,
     ms_access: &str,
     progress: &dyn Fn(session::Phase),
-) -> Result<Minecraft, String> {
+) -> Result<Minecraft, SignInError> {
     progress(session::Phase::Xbox);
     let (status, xbl) = send(
         request_to("POST", &ep.xbox_user),
@@ -374,7 +401,7 @@ fn minecraft_login(
         "Xbox Live",
     )?;
     if let Some(code) = xsts.get("XErr").and_then(Value::as_u64) {
-        return Err(xsts_error(code));
+        return Err(xsts_error(code).into());
     }
     let claims = xsts.pointer("/DisplayClaims/xui/0");
     let (Some(xsts_token), Some(uhs)) = (
@@ -398,7 +425,7 @@ fn minecraft_login(
 /// joining an online-mode server answers "Profile not found" (found and diagnosed by
 /// martipops). `login_with_xbox` stays the fallback, so a sign-in that worked before still does
 /// when the other refuses.
-fn minecraft_token(ep: &Endpoints, xtoken: &str) -> Result<(String, u64), String> {
+fn minecraft_token(ep: &Endpoints, xtoken: &str) -> Result<(String, u64), SignInError> {
     let lifetime = |v: &Value| v.get("expires_in").and_then(Value::as_u64).unwrap_or(86400);
     let launcher = send(
         request_to("POST", &format!("{}/launcher/login", ep.minecraft)),
@@ -434,7 +461,7 @@ fn bearer(request: ureq::Request, token: &str) -> ureq::Request {
 }
 
 /// Whether the account owns Minecraft: Java Edition (Game Pass included).
-fn owns_game(ep: &Endpoints, token: &str) -> Result<bool, String> {
+fn owns_game(ep: &Endpoints, token: &str) -> Result<bool, SignInError> {
     let (status, v) = send(
         bearer(
             request_to("GET", &format!("{}/entitlements/mcstore", ep.minecraft)),
@@ -472,7 +499,7 @@ pub struct Account {
 }
 
 /// The profile; none when the account has none (it doesn't own the game, or never made one).
-fn profile(ep: &Endpoints, token: &str) -> Result<Option<Account>, String> {
+fn profile(ep: &Endpoints, token: &str) -> Result<Option<Account>, SignInError> {
     let (status, v) = send(
         bearer(
             request_to("GET", &format!("{}/minecraft/profile", ep.minecraft)),
@@ -537,7 +564,7 @@ impl std::fmt::Debug for Secrets {
 }
 
 /// From Microsoft tokens to a ready account: Xbox, XSTS, Minecraft, ownership, profile.
-pub fn finish_sign_in(ep: &Endpoints, ms: MsTokens) -> Result<(Account, Secrets), String> {
+pub fn finish_sign_in(ep: &Endpoints, ms: MsTokens) -> Result<(Account, Secrets), SignInError> {
     finish_sign_in_with_progress(ep, ms, &|_| {})
 }
 
@@ -545,7 +572,7 @@ pub fn finish_sign_in_with_progress(
     ep: &Endpoints,
     ms: MsTokens,
     progress: &dyn Fn(session::Phase),
-) -> Result<(Account, Secrets), String> {
+) -> Result<(Account, Secrets), SignInError> {
     let mc = minecraft_login(ep, &ms.access, progress)?;
     progress(session::Phase::Ownership);
     if !owns_game(ep, &mc.token)? {
@@ -693,5 +720,32 @@ mod tests {
         let tokens = wait_for_sign_in(&ep, "fixture-id", &code, &|| false).unwrap();
         assert_eq!(tokens.access, "a");
         fixture.join().unwrap();
+    }
+
+    #[test]
+    fn only_a_request_without_an_answer_counts_as_no_connection() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let ep = Endpoints {
+            minecraft: base.clone(),
+            microsoft: base,
+            ..Endpoints::live()
+        };
+        let fixture = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            while line != "\r\n" {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            }
+            stream
+                .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        });
+        assert!(!profile(&ep, "fixture").unwrap_err().offline);
+        // The listener is gone with its thread: nothing answers any more.
+        fixture.join().unwrap();
+        assert!(refresh(&ep, "fixture-id", "fixture").unwrap_err().offline);
     }
 }

@@ -94,6 +94,13 @@ fn official_runtimes() -> Vec<PathBuf> {
         .collect()
 }
 
+/// The runtimes downloaded for the main version, when `home` is Meridian's folder.
+fn launchers_runtimes(home: Option<std::ffi::OsString>) -> Vec<PathBuf> {
+    home.map_or_else(Vec::new, |home| {
+        java::minecraft_runtimes(&Path::new(&home).join(".local/launcher-downloads/runtime"))
+    })
+}
+
 /// Finds a Java for preparing `version` (needing `major`), or plans downloading Mojang's.
 pub(super) fn plan(
     root: &Path,
@@ -106,6 +113,9 @@ pub(super) fn plan(
     let compiler = !horizon_prepare::exporters::available(root);
     let runtime = game.join("runtime");
     let mut homes = java::minecraft_runtimes(&runtime);
+    // A second program preparing for the launcher: the launcher's own runtime, so it isn't
+    // downloaded again. The folder is the one the launcher named, never one from a saved file.
+    homes.extend(launchers_runtimes(std::env::var_os("MERIDIAN_ENGINE_HOME")));
     homes.extend(official_runtimes());
     let missing = match find(major, compiler, &homes) {
         Ok(jdk) => return Ok(Java::Found(jdk)),
@@ -205,6 +215,19 @@ impl Java {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_program_finds_the_runtime_in_the_launchers_folder() {
+        let temp = crate::launch::NamedVanillaTestRoot::new();
+        let home = temp.path().join(
+            ".local/launcher-downloads/runtime/java-runtime-epsilon/windows-x64/java-runtime-epsilon",
+        );
+        std::fs::create_dir_all(home.join("bin")).unwrap();
+        std::fs::write(home.join("bin/java"), []).unwrap();
+        std::fs::write(home.join("bin/java.exe"), []).unwrap();
+        assert_eq!(launchers_runtimes(Some(temp.path().into())), [home]);
+        assert!(launchers_runtimes(None).is_empty());
+    }
 
     #[test]
     fn a_runtime_manifest_becomes_files_under_its_home() {

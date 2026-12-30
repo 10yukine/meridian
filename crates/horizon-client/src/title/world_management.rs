@@ -1,14 +1,16 @@
 //! World-list operations. Metadata edits preserve every other NBT field;
 //! backups use vanilla's ZIP layout and never include the session lock.
-use crate::save::{read_dat, write_dat};
+use crate::save::{SessionLock, read_current_level_dat, write_level_dat};
 use horizon_core::nbt::Tag;
 use std::{
     fs,
     io::{self, Seek, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
-fn world_path(saves: &Path, folder: &str) -> crate::Result<PathBuf> {
+/// `saves/<folder>`, for a folder naming exactly one entry directly in `saves`.
+fn world_folder_path(saves: &Path, folder: &str) -> crate::Result<PathBuf> {
     if Path::new(folder).components().count() != 1
         || !matches!(
             Path::new(folder).components().next(),
@@ -17,7 +19,11 @@ fn world_path(saves: &Path, folder: &str) -> crate::Result<PathBuf> {
     {
         return Err("Invalid world folder".into());
     }
-    let path = saves.join(folder);
+    Ok(saves.join(folder))
+}
+
+pub(super) fn world_path(saves: &Path, folder: &str) -> crate::Result<PathBuf> {
+    let path = world_folder_path(saves, folder)?;
     if !fs::symlink_metadata(&path)?.is_dir() {
         return Err("World folder is not a directory".into());
     }
@@ -25,14 +31,60 @@ fn world_path(saves: &Path, folder: &str) -> crate::Result<PathBuf> {
 }
 
 /// `DirectoryValidator.validateDirectory`: every symbolic link under the
-/// world folder, never following one. `LevelStorageSource.validateAndCreateAccess`
+/// world folder, never following one, and the world folder itself when it
+/// is a link (which `world_path` would otherwise only report as not a
+/// directory, hiding the link from callers that check the returned list).
+/// `LevelStorageSource.validateAndCreateAccess`
 /// asks this before it makes an access, and a world holding any link is not
 /// opened at all (`ContentValidationException`), so a link planted in a
 /// downloaded world cannot point the game at the rest of the disk.
+///
+/// Deliberate divergence from vanilla: `validateDirectory(levelPath, true)`
+/// passes `allowTopSymlink` — it resolves a top-level link and walks its
+/// target, forbidding only inner links. Horizon refuses the top link itself
+/// (#21627): opening through it would write `session.lock` and saves into
+/// the target directory, outside `saves`.
 pub fn symlinks(saves: &Path, folder: &str) -> crate::Result<Vec<PathBuf>> {
+    let path = world_folder_path(saves, folder)?;
+    if fs::symlink_metadata(&path)?.file_type().is_symlink() {
+        return Ok(vec![path]);
+    }
     let mut found = Vec::new();
     collect_symlinks(&world_path(saves, folder)?, &mut found)?;
     Ok(found)
+}
+
+/// `LevelStorageSource.validateAndCreateAccess` for a world opened by its path, not from the
+/// world list (the dedicated server's `Main`, a world named when the game starts): an error naming
+/// every symbolic link under `world` (vanilla's `ContentValidationException`), so nothing writes
+/// through one. As vanilla's `validateDirectory(levelPath, true)`, a `world` that is itself a link
+/// is followed and its folder checked; a world not made yet holds no links.
+pub fn validate_world_folder(world: &Path) -> crate::Result<()> {
+    let mut found = Vec::new();
+    match fs::metadata(world) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+        Ok(meta) if !meta.is_dir() => {
+            return Err(format!("Path {} is not a directory", world.display()).into());
+        }
+        Ok(_) => collect_symlinks(world, &mut found)?,
+    }
+    if found.is_empty() {
+        return Ok(());
+    }
+    let links: Vec<String> = found
+        .iter()
+        .map(|link| {
+            let target = fs::read_link(link).unwrap_or_default();
+            format!("{}->{}", link.display(), target.display())
+        })
+        .collect();
+    Err(format!(
+        "Failed to validate '{}'. Found forbidden symlinks: {}",
+        world.display(),
+        links.join(", ")
+    )
+    .into())
 }
 
 fn collect_symlinks(dir: &Path, found: &mut Vec<PathBuf>) -> crate::Result<()> {
@@ -50,18 +102,24 @@ fn collect_symlinks(dir: &Path, found: &mut Vec<PathBuf>) -> crate::Result<()> {
 
 pub fn rename(saves: &Path, folder: &str, name: &str) -> crate::Result<()> {
     let world = world_path(saves, folder)?;
+    let _lock = crate::save::SessionLock::acquire(&world)?;
+    crate::save::require_no_conversion_journal(&world)?;
     crate::save::refuse_newer_world(&world)?;
-    let path = world.join("level.dat");
-    let mut root = read_dat(&path).ok_or("Could not read level.dat")?;
+    let mut root = read_current_level_dat(&world).ok_or("Could not read level metadata")?;
     let Some(Tag::Compound(data)) = root.get_mut("Data") else {
         return Err("Missing level data".into());
     };
-    data.insert("LevelName".into(), Tag::String(name.trim().into()));
-    write_dat(&path, root)
+    data.insert(
+        "LevelName".into(),
+        Tag::String(horizon_core::java_character::trim(name).into()),
+    );
+    write_level_dat(&world, root)
 }
 
 pub(super) fn reset_icon(saves: &Path, folder: &str) -> crate::Result<()> {
     let world = world_path(saves, folder)?;
+    let _lock = crate::save::SessionLock::acquire(&world)?;
+    crate::save::require_no_conversion_journal(&world)?;
     crate::save::refuse_newer_world(&world)?;
     fs::remove_file(world.join("icon.png"))?;
     Ok(())
@@ -128,28 +186,50 @@ pub(super) fn open_folder(path: &Path) -> crate::Result<()> {
 
 /// A zip of the whole world folder in the backups folder: where it is, and its size.
 pub fn backup(saves: &Path, folder: &str) -> crate::Result<(PathBuf, u64)> {
+    backup_with_session(saves, folder, None)
+}
+
+/// Optimize already owns the session from its format check through the upgrade.
+/// Opening session.lock a second time would conflict with that same session.
+pub(super) fn backup_with_session(
+    saves: &Path,
+    folder: &str,
+    session: Option<Arc<SessionLock>>,
+) -> crate::Result<(PathBuf, u64)> {
     let world = world_path(saves, folder)?;
+    let _lock = match session {
+        Some(lock) => lock,
+        None => Arc::new(SessionLock::acquire(&world)?),
+    };
+    crate::save::require_no_conversion_journal(&world)?;
     let backups = backups_path(saves);
     fs::create_dir_all(&backups)?;
+    remove_partial_backups(&backups, folder);
     let base = format!(
         "{}_{}",
         chrono::Local::now().format("%Y-%m-%d_%H-%M-%S"),
         folder
     );
     let mut index = 0;
-    let (path, file) = loop {
+    // Written as `.zip.part`: a backup the app was killed during doesn't look finished.
+    let (path, part, file) = loop {
         let name = if index == 0 {
             format!("{base}.zip")
         } else {
             format!("{base} ({index}).zip")
         };
         let path = backups.join(name);
+        if path.symlink_metadata().is_ok() {
+            index += 1;
+            continue;
+        }
+        let part = path.with_extension("zip.part");
         match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&path)
+            .open(&part)
         {
-            Ok(file) => break (path, file),
+            Ok(file) => break (path, part, file),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => index += 1,
             Err(e) => return Err(e.into()),
         }
@@ -157,13 +237,39 @@ pub fn backup(saves: &Path, folder: &str) -> crate::Result<(PathBuf, u64)> {
     let result: crate::Result<u64> = (|| {
         let mut zip = zip::ZipWriter::new(file);
         write_tree(&mut zip, &world, &world, folder)?;
-        Ok(zip.finish()?.metadata()?.len())
+        let file = zip.finish()?;
+        file.sync_all()?;
+        let bytes = file.metadata()?.len();
+        drop(file);
+        fs::rename(&part, &path)?;
+        Ok(bytes)
     })();
     match result {
         Ok(bytes) => Ok((path, bytes)),
         Err(e) => {
-            let _ = fs::remove_file(path);
+            let _ = fs::remove_file(part);
             Err(e)
+        }
+    }
+}
+
+/// Removes what killed backups of `folder` left: `<time>_<folder>.zip.part`, or with ` (n)`.
+/// The time and its `_` are 20 bytes, so another world's name can't pass for this one's.
+fn remove_partial_backups(backups: &Path, folder: &str) {
+    for entry in fs::read_dir(backups).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let of_this_world = name
+            .to_str()
+            .and_then(|n| n.strip_suffix(".zip.part")?.get(20..)?.strip_prefix(folder))
+            .is_some_and(|rest| {
+                rest.is_empty()
+                    || rest
+                        .strip_prefix(" (")
+                        .and_then(|n| n.strip_suffix(')'))
+                        .is_some_and(|n| n.parse::<u32>().is_ok())
+            });
+        if of_this_world {
+            let _ = fs::remove_file(entry.path());
         }
     }
 }

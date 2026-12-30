@@ -1070,7 +1070,7 @@ impl PackScreen {
 
         let browser = self.browser.as_mut()?;
         match browser.poll()? {
-            Message::Results(_) => {
+            Message::Results(_) | Message::Stored(_) => {
                 browser.fetch_icons();
                 self.release_browser_icons();
             }
@@ -1221,10 +1221,10 @@ impl PackScreen {
             dy,
             0,
         );
-        self.search.draw(&mut out, m, blink_ms, None);
-        if self.browser.is_none() && self.search.contains(f64::from(mouse.0), f64::from(mouse.1)) {
-            crate::widgets::text_cursor(true, true);
-        }
+        let hovered =
+            self.browser.is_none() && self.search.contains(f64::from(mouse.0), f64::from(mouse.1));
+        self.search
+            .draw_hovered(&mut out, m, blink_ms, None, hovered);
         for side in 0..2 {
             self.draw_list(&mut out, m, side, mouse);
         }
@@ -1508,10 +1508,8 @@ impl PackScreen {
         field.x = qx;
         field.y = qy;
         field.width = self.browser_search_width();
-        field.draw(out, m, blink_ms, None);
-        if field.contains(f64::from(mouse.0), f64::from(mouse.1)) {
-            crate::widgets::text_cursor(true, true);
-        }
+        let hovered = field.contains(f64::from(mouse.0), f64::from(mouse.1));
+        field.draw_hovered(out, m, blink_ms, None, hovered);
         let (sbx, sby) = self.browser_search_button();
         if !browser.busy {
             crate::widgets::target([sbx as f32, sby as f32, SEARCH_BTN_W as f32, 18.0]);

@@ -7,9 +7,10 @@ mod native_libraries;
 pub use native_libraries::{GAME_BUILD_ID, RUSTC_VERSION, load_from_dir, main, run_with_native_dir};
 
 mod loading;
-pub use loading::{main_with, main_with_runtime};
+pub use loading::{BuiltinMod, main_with, main_with_runtime, register_builtin};
 #[cfg(target_os = "android")]
 pub use loading::main_with_android_built_mods;
+mod mods_button;
 
 /// Establish main-thread stack capacity before compiler-child handling.
 pub use horizon_guest_stack::prepare_main as prepare_main_stack;
@@ -23,9 +24,17 @@ pub fn exit_if_compile_child() {
     }
 }
 
-/// A typed API-point listener supplied by generated native startup.
-pub use mod_points::__private::SlotListener;
+// Keeps the empty `mod_points` in the SDK build (Cargo.toml says why).
+use mod_points as _;
+
+/// A point listener of generated native startup; none exists since #19576.
+pub use mod_api::__private::native::SlotListener;
 
 /// Types consumed by generated Android native-mod startup.
 pub use mod_api::ModEntry;
 pub use mod_api::__private::native::BuiltMod;
+
+#[cfg(test)]
+#[path = "../build_identity.rs"]
+#[allow(dead_code)] // `resolve` runs `git`; only build.rs calls it, the tests stay off processes
+mod build_identity;

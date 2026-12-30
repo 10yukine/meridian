@@ -21,9 +21,10 @@ from pathlib import Path
 import subprocess
 import tempfile
 try:
-    from . import lab, test_rust_parity as base, test_model_baking_parity as baking
+    from . import fast_bins, lab, test_rust_parity as base, test_model_baking_parity as baking
     from .integration_env import run_game
 except ImportError:
+    import fast_bins
     import lab
     import test_rust_parity as base
     import test_model_baking_parity as baking
@@ -33,6 +34,8 @@ SOURCES = [
     'crates/horizon-client/src/game.rs',
     'crates/horizon-client/src/game/entities/boat_rider_fixture.rs',
     'crates/horizon-client/src/game/network/remote_vehicles.rs',
+    'crates/horizon-client/src/game/network/remote/apply_packet.rs',
+    'crates/horizon-client/src/game/network/remote/entities.rs',
     'crates/horizon-client/src/game/entities/boats/mod.rs',
     'crates/horizon-client/src/game/network/remote_objects.rs',
     'crates/horizon-client/src/game/items/hand.rs',
@@ -69,7 +72,7 @@ def compare_outputs(inputs, native, rust):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--binary', type=Path, help='use an already built debug client')
+    parser.add_argument('--binary', type=Path, help='use an already built client')
     parser.add_argument('--resources', type=Path, default=lab.RESOURCES)
     parser.add_argument('--java-only', action='store_true')
     args = parser.parse_args()
@@ -99,13 +102,17 @@ def main():
            ('ParityData', 'VanillaVehicleContainerOracle', 'VanillaBoatRiderOracle'))], 'compile-java')
     run(['java', '-cp', str(classes) + os.pathsep + dependencies,
          'dev.horizonlab.parity.VanillaBoatRiderOracle', work / 'inputs.json', work / 'vanilla.json'], 'vanilla')
+    packet_trace = json.loads((work / 'vanilla-packets.json').read_text(encoding='utf-8'))
+    assert packet_trace == dict(unknown=[2], replacement=[4], ejected=True, detached=True,
+                                carried_detached=True, remaining=5, unrelated=3,
+                                ghast_timeout=0, dismount=False), packet_trace
     if args.java_only:
         print(f'actual Java passenger methods: {len(inputs)} cases')
         return
     binary = args.binary
     if binary is None:
-        run(['cargo', 'build', '-p', 'horizon-game', '--bin', 'horizon-client'], 'compile-rust')
-        binary = lab.cargo_target() / 'debug' / ('horizon-client.exe' if os.name == 'nt' else 'horizon-client')
+        run(fast_bins.command('horizon-client'), 'compile-rust')
+        binary = lab.cargo_target() / 'fast' / ('horizon-client.exe' if os.name == 'nt' else 'horizon-client')
     with tempfile.TemporaryDirectory(prefix='hz-boat-rider-') as scratch:
         with (work / 'rust.log').open('w', encoding='utf-8') as log:
             run_game([str(binary.resolve()), '--headless', '--resources', str(args.resources.resolve()),
@@ -115,6 +122,8 @@ def main():
                      stdout=log, stderr=subprocess.STDOUT, check=True, timeout=180)
     native = json.loads((work / 'vanilla.json').read_text(encoding='utf-8'))
     rust = json.loads((work / 'rust.json').read_text(encoding='utf-8'))
+    received = json.loads((work / 'rust-packets.json').read_text(encoding='utf-8'))
+    assert received == packet_trace, (packet_trace, received)
     errors = compare_outputs(inputs, native, rust)
     if errors:
         raise AssertionError(f'{len(errors)}/{len(inputs)} boat rider cases differ: {errors[:2]}')

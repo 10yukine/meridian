@@ -1,6 +1,5 @@
-//! The PC's file picker (Windows' Open dialog) and what the launcher does with a choice: the
-//! same files Android's picker leaves in the app folder (`picked-skin.png`; `picked-import.bin`
-//! with `.name`, or `.cancelled`), so the launcher reads them one way on both.
+//! Windows' Open dialog. Native skin choices use a bounded in-memory receipt (including cancel).
+//! Dropped skin PNGs and other imports retain the existing files shared with Android's readers.
 use std::path::{Path, PathBuf};
 
 const PICKED_SKIN: &str = "picked-skin.png";
@@ -95,18 +94,34 @@ fn foreground_window() -> isize {
     0
 }
 
-/// The skin picker: the Open dialog on a worker thread, the choice staged as a skin.
-pub fn pick_skin(root: PathBuf) -> bool {
+// Separate the native picker from intentionally dropped files. The result belongs to the
+// launcher ticket that opened the dialog; cancellation works even with a full disk.
+static SKIN_PICKER_RESULT: std::sync::Mutex<Option<Result<Option<Vec<u8>>, String>>> = std::sync::Mutex::new(None);
+
+pub(super) fn take_skin_picker_result() -> Option<Result<Option<Vec<u8>>, String>> {
+    SKIN_PICKER_RESULT.lock().unwrap().take()
+}
+
+/// The skin picker: read a bounded PNG or return cancellation from the Open dialog worker.
+pub fn pick_skin(_root: PathBuf) -> bool {
     let owner = foreground_window();
     cfg!(windows)
         && std::thread::Builder::new()
         .name("Meridian skin picker".into())
         .spawn(move || {
-            if let Some(path) = open_dialog(owner, "Choose a skin", &["png"])
-                && let Err(e) = stage_skin(&path, &root)
-            {
-                eprintln!("Meridian: skin not staged: {e}");
-            }
+            use std::io::Read;
+            let result = match open_dialog(owner, "Choose a skin", &["png"]) {
+                None => Ok(None),
+                Some(path) => (|| {
+                    let max = crate::account::skins::MAX_PNG as u64;
+                    let mut png = Vec::new();
+                    std::fs::File::open(path).and_then(|file| file.take(max + 1).read_to_end(&mut png))
+                        .map_err(|e| format!("Could not read the file: {e}"))?;
+                    if png.len() as u64 > max { return Err("Choose a 64x64 PNG skin.".into()); }
+                    Ok(Some(png))
+                })(),
+            };
+            *SKIN_PICKER_RESULT.lock().unwrap() = Some(result);
         })
         .is_ok()
 }
@@ -121,11 +136,23 @@ pub fn pick_import(root: PathBuf, dest: String, max_bytes: u64) -> bool {
     std::thread::Builder::new()
         .name("Meridian import picker".into())
         .spawn(move || {
-            let staged = open_dialog(owner, "Choose a file", &[])
+            let cover = dest == crate::profile_art::PICKED_FILE;
+            let staged = open_dialog(owner, if cover { "Choose cover" } else { "Choose a file" },
+                if cover { &["png", "jpg", "jpeg", "webp"] } else { &[] })
                 .map(|path| stage(&path, &root, &dest, max_bytes, true));
             if !matches!(staged, Some(Ok(()))) {
                 if let Some(Err(e)) = staged {
                     eprintln!("Meridian: import not staged: {e}");
+                    if cover {
+                        // The artwork decoder already understands error receipts.
+                        // Do not silently treat a rejected upload as user cancellation.
+                        let _ = std::fs::remove_file(root.join(format!("{dest}.part")));
+                        let _ = std::fs::remove_file(root.join(format!("{dest}.name")));
+                        let error = if e.to_string() == "too big" {
+                            "Image must be no larger than 2 MiB.".to_owned()
+                        } else { format!("Could not import image: {e}") };
+                        if std::fs::write(root.join(format!("{dest}.error")), error).is_ok() { return; }
+                    }
                 }
                 let _ = std::fs::write(root.join(format!("{dest}.cancelled")), b"");
             }

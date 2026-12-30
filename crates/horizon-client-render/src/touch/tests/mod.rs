@@ -1,6 +1,7 @@
 // Adapted from Starling's touch.rs tests (see the header of touch.rs).
 use super::*;
 
+mod custom;
 mod gestures;
 
 fn role(t: &TouchControls, id: u64) -> Role {
@@ -476,7 +477,7 @@ fn a_key_button_holds_its_key_until_the_finger_lifts_or_the_controls_clear() {
     t.clear();
     assert_eq!(t.key_events(), [g(true), g(false)]);
     // A name the editor never offers is no button: the touch is the world's.
-    t.settings.keys[mode][0].key = "W".into();
+    t.settings.keys[mode].last_mut().unwrap().key = "W".into();
     t.update(3, at, true, false);
     assert!(t.key_events().is_empty());
 }
@@ -514,26 +515,57 @@ fn a_toggle_key_button_presses_on_one_tap_and_lets_go_on_the_next() {
     assert_eq!(t.key_events(), [g(true), g(false)]);
 }
 
-/// Pick sends the game's pick block action, down on the press and up on the lift.
+/// With a crosshair, Pick sends the game's pick block action, down on the press and up on the
+/// lift. Without one it lights up and the next tap on the world picks what it lands on, once.
+/// It is there in creative only.
 #[test]
-fn the_pick_button_sends_the_pick_block_action() {
-    assert!(layout::KEYS.contains(&"Pick"));
+fn the_pick_button_picks_at_the_crosshair_or_what_the_next_tap_lands_on() {
     let mut t = TouchControls::default();
     t.viewport(2400, 1080);
-    let mode = t.settings.mode.index();
-    t.settings.keys[mode].push(layout::KeyButton {
-        key: "Pick".into(),
-        place: layout::NEW_KEY,
-        toggle: false,
-    });
-    t.settings.sanitize();
-    assert_eq!(t.settings.keys[mode].len(), 1, "a known key");
-    let at = layout::NEW_KEY.center;
+    // Set to Toggle, it would pick on every second tap only.
+    t.settings.keys.iter_mut().for_each(|keys| keys[0].toggle = true);
+    let at = layout::NEW_PICK.center;
     let pick = |down| ("action:key.pickItem".to_owned(), down);
-    t.update(1, at, true, false);
-    assert_eq!(t.key_events(), [pick(true)]);
-    t.update(1, at, false, true);
-    assert_eq!(t.key_events(), [pick(false)]);
+    let press = |t: &mut TouchControls, id| {
+        t.update(id, at, true, false);
+        t.update(id, at, false, true);
+    };
+
+    t.settings.mode = Mode::Crosshair;
+    press(&mut t, 1);
+    assert!(t.key_events().is_empty(), "survival");
+    t.creative = true;
+    press(&mut t, 1);
+    assert_eq!(t.key_events(), [pick(true), pick(false)]);
+    assert!(!t.pick_armed);
+
+    t.settings.mode = Mode::Tap;
+    let block = [0.55, 0.4];
+    // A camera turn keeps it armed; a finger that rests on the block aims and never mines.
+    press(&mut t, 1);
+    assert!(t.pick_armed && t.key_events().is_empty());
+    t.update(2, block, true, false);
+    t.update(2, [0.65, 0.4], false, false);
+    t.update(2, [0.65, 0.4], false, true);
+    t.poll_state();
+    assert!(t.pick_armed && !t.take_pick());
+    t.update(3, block, true, false);
+    let Some((Role::Look { since, .. }, _)) = t.fingers.get_mut(&3) else {
+        panic!("a world finger");
+    };
+    *since -= CREATIVE_HOLD_DELAY;
+    assert_eq!(t.poll_state().triggers, [0.0, 0.0]);
+    assert!(!t.holding && t.aim == Some(block));
+    t.update(3, block, false, true);
+    t.poll_state();
+    assert!(t.take_pick() && t.aim == Some(block) && t.take_tap().is_none());
+    // The next tap is a plain one again, and a second press calls an armed pick off.
+    t.update(4, block, true, false);
+    t.update(4, block, false, true);
+    assert!(!t.take_pick() && t.take_tap().is_some());
+    press(&mut t, 5);
+    press(&mut t, 5);
+    assert!(!t.pick_armed && t.key_events().is_empty());
 }
 
 #[test]

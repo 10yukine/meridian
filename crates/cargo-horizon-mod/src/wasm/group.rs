@@ -10,8 +10,6 @@ struct Member {
     /// The library's crate root, relative to the package.
     lib: PathBuf,
     package: String,
-    registrations: String,
-    points: String,
 }
 
 /// The wrapper config a member was last built with, beside it in the stage ([`track_wrapper`]).
@@ -163,9 +161,8 @@ fn writable(path: &Path) -> Result<(), String> {
     std::fs::set_permissions(path, permissions).map_err(|e| e.to_string())
 }
 
-/// Cargo doesn't see what the wrapper hands a member's rustc (its registrations, points, and the
-/// id and version in its metadata): an edit of only an `[[inject]]` priority changes none of the
-/// member's sources. The member's config is recorded beside it, and a changed one gives the crate
+/// Cargo doesn't see what the wrapper hands a member's rustc (the id and version in its
+/// metadata): an edit of only the manifest's version changes none of the member's sources. The member's config is recorded beside it, and a changed one gives the crate
 /// root a fresh time, so cargo rebuilds the member.
 fn track_wrapper(stage: &Path, crate_root: &Path, config: &Value) -> Result<(), String> {
     let record = serde_json::to_vec(config).map_err(|e| e.to_string())?;
@@ -194,8 +191,6 @@ fn wrapper_config(member: &Member, crates: &[String]) -> Value {
         "id": member.manifest["id"].as_str(),
         "version": member.manifest["version"].as_str(),
         "stage": member.stage,
-        "registrations": member.registrations,
-        "points": member.points,
         "provided": crates
             .iter()
             .filter(|c| **c != member.krate)
@@ -354,11 +349,47 @@ fn mod_dependencies(
     }
 }
 
-pub(super) fn build(
+/// Validates every participating manifest, then unlinks each member's stale package in the
+/// shared output directory. A malformed manifest leaves every previous package untouched, and
+/// a failed compilation cannot leave an additional member's old package for a later `check` to
+/// accept (the root member was already invalidated by the caller, before this build ran).
+fn invalidate_member_outputs(root: &Path, target: &Path, members: &[Member]) -> Result<(), String> {
+    let mut manifests = Vec::with_capacity(members.len());
+    for member in members {
+        let mut manifest = member.manifest.clone();
+        manifest["wasm"]["sha512"] = toml_edit::value("0".repeat(128));
+        manifest["wasm"]["toolchain"] = toml_edit::value("pending");
+        manifests.push(super::validate(&manifest)?);
+    }
+    for manifest in &manifests {
+        crate::PackageOutput::prepare_in(root, target, manifest)?;
+    }
+    Ok(())
+}
+
+fn prepare_group_build(
     root: &Path,
-    catalog: Option<&Path>,
-    additional: &[PathBuf],
-) -> Result<(), String> {
+    stage: &Path,
+    lock: &Path,
+    mods: &[(&str, &str)],
+    features: &[String],
+    mut cargo: Command,
+    command: &mut Command,
+) -> Result<crate::game_pins::GamePins, String> {
+    let pins = crate::game_pins::GamePins::for_project(root)?;
+    write_changed(&stage.join("Cargo.lock"), pins.seed(lock)?.as_bytes())?;
+    cargo.arg("metadata").current_dir(stage);
+    command.args(["--workspace", "--locked"]);
+    if !features.is_empty() {
+        let features = features.join(",");
+        cargo.args(["--features", &features]);
+        command.args(["--features", &features]);
+    }
+    pins.resolve(cargo, TARGET, mods)?;
+    Ok(pins)
+}
+
+pub(super) fn build(root: &Path, additional: &[PathBuf]) -> Result<(), String> {
     let root = dunce::canonicalize(root).map_err(|e| e.to_string())?;
     let toolchain = toolchain()?;
     let target = root.join("target/horizon-mod");
@@ -414,8 +445,6 @@ pub(super) fn build(
             lib: lib_src_path(package)?,
             package: package["name"].as_str().ok_or("no package name")?.into(),
             manifest,
-            registrations: String::new(),
-            points: String::new(),
         });
     }
     let mut needed = std::collections::BTreeSet::new();
@@ -492,17 +521,9 @@ pub(super) fn build(
             || name == "Cargo.lock"
             || members.iter().any(|m| m.stage.file_name() == Some(name))
     })?;
-    for member in &mut members {
-        let mut manifest = member.manifest.clone();
-        manifest["wasm"]["sha512"] = toml_edit::value("0".repeat(128));
-        manifest["wasm"]["toolchain"] = toml_edit::value("pending");
-        let (registrations, points) = super::registrations(&manifest, catalog)?;
-        member.registrations = registrations;
-        member.points = points;
-    }
+    invalidate_member_outputs(&root, &target, &members)?;
     let mut configs = serde_json::Map::new();
     let mut features = Vec::new();
-    let mut point_names = std::collections::BTreeSet::<String>::new();
     for member in &members {
         copy(&member.root, &member.stage, &["Cargo.toml", WRAPPER_RECORD])?;
         let path = member.stage.join("Cargo.toml");
@@ -605,9 +626,6 @@ pub(super) fn build(
         cargo["lib"]["crate-type"] =
             toml_edit::value(["rlib", "cdylib"].into_iter().collect::<toml_edit::Array>());
         write_changed(&path, cargo.to_string().as_bytes())?;
-        point_names.extend(
-            serde_json::from_str::<Vec<String>>(&member.points).map_err(|e| e.to_string())?,
-        );
         let config = wrapper_config(member, &crates);
         track_wrapper(&member.stage, &member.stage.join(&member.lib), &config)?;
         configs.insert(member.package.clone(), config);
@@ -634,11 +652,6 @@ pub(super) fn build(
             .ok_or("no workspace root")?,
     )
     .join("Cargo.lock");
-    if lock.is_file() {
-        copy_file(&lock, &stage.join("Cargo.lock"))?;
-    } else if std::fs::symlink_metadata(stage.join("Cargo.lock")).is_ok() {
-        remove(&stage.join("Cargo.lock"))?;
-    }
     let mut workspace = toml_edit::DocumentMut::new();
     for metadata in &metadatas {
         let directory = Path::new(
@@ -677,18 +690,29 @@ pub(super) fn build(
     );
     workspace["workspace"]["resolver"] = toml_edit::value("3");
     write_changed(&stage.join("Cargo.toml"), workspace.to_string().as_bytes())?;
+    let mods = members
+        .iter()
+        .map(|m| {
+            (
+                m.package.as_str(),
+                m.manifest["id"].as_str().expect("checked mod id"),
+            )
+        })
+        .collect::<Vec<_>>();
     let mut command = cargo_command("build", "member", &stage, &target, &toolchain)?;
     command.env(
-        "HORIZON_POINT_NAMES",
-        serde_json::to_string(&point_names).map_err(|e| e.to_string())?,
-    );
-    command.arg("--workspace").env(
         "HORIZON_GROUP_WRAPPER",
         serde_json::to_string(&configs).map_err(|e| e.to_string())?,
     );
-    if !features.is_empty() {
-        command.args(["--features", &features.join(",")]);
-    }
+    let pins = prepare_group_build(
+        &root,
+        &stage,
+        &lock,
+        &mods,
+        &features,
+        pinned("cargo"),
+        &mut command,
+    )?;
     if !command.status().map_err(|e| e.to_string())?.success() {
         return Err("Cargo group build failed".into());
     }
@@ -760,7 +784,7 @@ pub(super) fn build(
     }
     for member in &members {
         // A group member packs no uses table yet, so it counts as made for its build only.
-        crate::pack_into(&member.root, &target, None)?;
+        crate::pack_into(&member.root, &target, None, Some(&pins))?;
     }
     Ok(())
 }
@@ -807,25 +831,12 @@ pub fn rustc(mut args: Vec<String>) -> Result<(), String> {
         std_identity(&mut args, &package, &version);
     }
     let mut command = Command::new(compiler);
-    command
-        .env_remove("HORIZON_GUEST_REGISTRATIONS")
-        .env_remove("HORIZON_POINT_NAMES")
-        .env_remove(PROVIDED_ENV);
+    command.env_remove(PROVIDED_ENV);
     if config.is_object() && args.iter().any(|a| a == "cdylib") {
-        command
-            .env("HORIZON_GROUP_PACKAGE", &package)
-            .env(
-                "HORIZON_GUEST_REGISTRATIONS",
-                config["registrations"].as_str().ok_or("no registrations")?,
-            )
-            .env(
-                "HORIZON_POINT_NAMES",
-                config["points"].as_str().ok_or("no points")?,
-            )
-            .env(
-                PROVIDED_ENV,
-                config["provided"].as_str().ok_or("no provided crates")?,
-            );
+        command.env("HORIZON_GROUP_PACKAGE", &package).env(
+            PROVIDED_ENV,
+            config["provided"].as_str().ok_or("no provided crates")?,
+        );
         // Cargo's default disambiguator includes the staging package path. A mod's stable
         // identity must instead agree when its author and its dependents build separately.
         strip_metadata(&mut args);
@@ -849,10 +860,6 @@ pub fn rustc(mut args: Vec<String>) -> Result<(), String> {
         // The group rejects symbol overrides: export this unit without making its own
         // vtables and statics preemptible through self-imported GOT entries.
         args.push("-Zdefault-visibility=protected".into());
-        args.push(format!(
-            "--cfg=horizon_guest_registration=\"{}\"",
-            sha512_of(format!("{}{}", config["registrations"], config["points"]).as_bytes())
-        ));
     }
     let status = command.args(args).status().map_err(|e| e.to_string())?;
     if status.success() {
@@ -1113,7 +1120,7 @@ mod tests {
         );
     }
 
-    /// An `[[inject]]` priority edit changes only the registrations the wrapper hands rustc.
+    /// A version edit changes only the metadata the wrapper hands rustc.
     #[test]
     fn a_changed_wrapper_config_rebuilds_the_member() {
         let dir = tempfile::tempdir().unwrap();
@@ -1127,8 +1134,6 @@ mod tests {
             krate: "m".into(),
             lib: "lib.rs".into(),
             package: "mod-m".into(),
-            registrations: "listen(\"m:tick\", 0)".into(),
-            points: "[]".into(),
         };
         let built = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1 << 30);
         let track = |member: &Member| {
@@ -1139,7 +1144,7 @@ mod tests {
         set_time(&crate_root, built);
         track(&member);
         assert_eq!(modified(&crate_root), built);
-        member.registrations = "listen(\"m:tick\", 5)".into();
+        member.manifest["version"] = toml_edit::value("1.0.1");
         track(&member);
         assert!(modified(&crate_root) > built);
     }
@@ -1306,5 +1311,179 @@ ordinary = { path = "ordinary", default-features = false }
             Some("extra")
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Every member's stale package goes before compilation, but only once every participating
+    /// manifest has validated: a malformed member leaves all previous packages untouched.
+    #[test]
+    fn group_outputs_are_invalidated_only_after_every_manifest_validates() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let target = root.join("target/horizon-mod");
+        std::fs::create_dir_all(&target).unwrap();
+        for id in ["alpha", "beta", "unrelated"] {
+            std::fs::write(target.join(format!("{id}.hmod")), b"stale").unwrap();
+        }
+        let member = |id: &str, manifest: &str| Member {
+            root: root.join(id),
+            stage: target.join("group").join(id),
+            manifest: manifest.parse().unwrap(),
+            krate: id.to_owned(),
+            lib: "lib.rs".into(),
+            package: format!("mod-{id}"),
+        };
+        let good = |id: &str| {
+            member(
+                id,
+                &format!(
+                    "id = '{id}'\nname = 'M'\nversion = '1.0.0'\napi = '0.2'\ncapabilities = ['registries']\n"
+                ),
+            )
+        };
+
+        // A malformed second member refuses the whole invalidation.
+        let members = vec![
+            good("alpha"),
+            member(
+                "beta",
+                "id = 'Beta-Bad'\nname = 'M'\nversion = '1.0.0'\napi = '0.2'\ncapabilities = ['registries']\n",
+            ),
+        ];
+        assert!(invalidate_member_outputs(root, &target, &members).is_err());
+        assert!(target.join("alpha.hmod").is_file());
+        assert!(target.join("beta.hmod").is_file());
+
+        // With every manifest valid, each member's stale package is unlinked.
+        let members = vec![good("alpha"), good("beta")];
+        invalidate_member_outputs(root, &target, &members).unwrap();
+        assert!(!target.join("alpha.hmod").exists());
+        assert!(!target.join("beta.hmod").exists());
+        assert!(target.join("unrelated.hmod").is_file());
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn group_stage_seeds_game_pins_resolves_for_wasm_and_locks_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path();
+        let mod_root = game.join("mod");
+        let stage = game.join("stage");
+        let write = |path: PathBuf, body: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        let checksum = "a".repeat(64);
+        let pin = |version: &str| {
+            format!(
+                "[[package]]\nname='shared'\nversion='{version}'\nsource='{}'\nchecksum='{checksum}'\n",
+                horizon_addresses::CARGO_CRATES_IO_SOURCE
+            )
+        };
+        write(
+            game.join("Cargo.toml"),
+            "[workspace]\nmembers=['crates/horizon-mod-api']\n",
+        );
+        write(
+            game.join("crates/horizon-mod-api/Cargo.toml"),
+            "[package]\nname='horizon-mod-api'\nversion='0.1.0'\n",
+        );
+        write(game.join("crates/horizon-mod-api/src/lib.rs"), "");
+        write(
+            game.join("Cargo.lock"),
+            &format!("version=4\n{}", pin("0.1.1")),
+        );
+        write(
+            mod_root.join("Cargo.toml"),
+            "[package]\nname='my-mod'\nversion='0.1.0'\n[dependencies]\nhorizon-mod-api={path='../crates/horizon-mod-api'}\n",
+        );
+        write(mod_root.join("src/lib.rs"), "");
+        let mod_lock = mod_root.join("Cargo.lock");
+        let mod_lock_body = format!("version=4\n{}", pin("0.1.2"));
+        write(mod_lock.clone(), &mod_lock_body);
+
+        write(
+            stage.join(".cargo/config.toml"),
+            "[source.crates-io]\nreplace-with='local'\n[source.local]\ndirectory='vendor'\n",
+        );
+        for (dir, version) in [("vendor/old", "0.1.1"), ("vendor/new", "0.1.2")] {
+            write(
+                stage.join(format!("{dir}/Cargo.toml")),
+                &format!("[package]\nname='shared'\nversion='{version}'\n"),
+            );
+            write(stage.join(format!("{dir}/src/lib.rs")), "");
+            write(
+                stage.join(format!("{dir}/.cargo-checksum.json")),
+                &format!(r#"{{"package":"{checksum}","files":{{}}}}"#),
+            );
+        }
+        write(
+            stage.join("Cargo.toml"),
+            "[workspace]\nmembers=['member']\nresolver='3'\n",
+        );
+        let write_member = |req: &str| {
+            write(
+                stage.join("member/Cargo.toml"),
+                &format!(
+                    "[package]\nname='my-mod'\nversion='0.1.0'\n[dependencies]\nshared='{req}'\n[features]\nopt=[]\n"
+                ),
+            );
+            write(stage.join("member/src/lib.rs"), "");
+        };
+        let cargo_cmd = || {
+            let mut cargo = Command::new(env!("CARGO"));
+            cargo
+                .env("CARGO_NET_OFFLINE", "true")
+                .env("CARGO_HOME", game.join("cargo-home"))
+                .env("CARGO_ENCODED_RUSTFLAGS", "");
+            cargo
+        };
+
+        write_member("0.1");
+        let mut build_cmd = Command::new(env!("CARGO"));
+        prepare_group_build(
+            &mod_root,
+            &stage,
+            &mod_lock,
+            &[("my-mod", "my_mod")],
+            &["my-mod/opt".into()],
+            cargo_cmd(),
+            &mut build_cmd,
+        )
+        .unwrap();
+        let staged_lock = std::fs::read_to_string(stage.join("Cargo.lock")).unwrap();
+        assert!(
+            staged_lock.contains("name = \"shared\"\nversion = \"0.1.1\""),
+            "{staged_lock}"
+        );
+        assert!(
+            !staged_lock.contains("version = \"0.1.2\""),
+            "{staged_lock}"
+        );
+        assert_eq!(std::fs::read_to_string(&mod_lock).unwrap(), mod_lock_body);
+        let args: Vec<_> = build_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.contains(&"--workspace".to_owned()), "{args:?}");
+        assert!(args.contains(&"--locked".to_owned()), "{args:?}");
+        assert!(args.contains(&"--features".to_owned()), "{args:?}");
+        assert!(args.contains(&"my-mod/opt".to_owned()), "{args:?}");
+
+        write_member("=0.1.2");
+        let mut build_cmd = Command::new(env!("CARGO"));
+        let error = prepare_group_build(
+            &mod_root,
+            &stage,
+            &mod_lock,
+            &[("my-mod", "my_mod")],
+            &[],
+            cargo_cmd(),
+            &mut build_cmd,
+        )
+        .err()
+        .expect("conflicting pin must be refused");
+        for word in ["my_mod", "shared", "=0.1.2", "0.1.1"] {
+            assert!(error.contains(word), "{error}");
+        }
     }
 }

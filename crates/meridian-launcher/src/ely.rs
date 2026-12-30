@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Ludovic Marie and the Horizon contributors.
 // SPDX-License-Identifier: MIT
 //! Ely.by's Yggdrasil exchange, adapted from Starling's starling-account/src/ely.rs.
-use crate::account::{Body, now, send, str_field};
+use crate::account::{Body, SignInError, now, send, str_field};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -37,7 +37,7 @@ impl Session {
     }
 }
 
-fn post(endpoint: &str, body: Value) -> Result<(u16, Value), String> {
+fn post(endpoint: &str, body: Value) -> Result<(u16, Value), SignInError> {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(20))
         .timeout_connect(Duration::from_secs(10))
@@ -47,7 +47,7 @@ fn post(endpoint: &str, body: Value) -> Result<(u16, Value), String> {
     send(agent.post(endpoint), Some(Body::Json(body)), "Ely.by")
 }
 
-fn exchange(endpoint: &str, body: Value) -> Result<Value, String> {
+fn exchange(endpoint: &str, body: Value) -> Result<Value, SignInError> {
     let (status, value) = post(endpoint, body)?;
     match status {
         200 => Ok(value),
@@ -60,7 +60,7 @@ fn exchange(endpoint: &str, body: Value) -> Result<Value, String> {
     }
 }
 
-fn decode(value: &Value, client: &str) -> Result<Session, String> {
+fn decode(value: &Value, client: &str) -> Result<Session, SignInError> {
     let profile = &value["selectedProfile"];
     let uuid = str_field(profile, "id")
         .unwrap_or_default()
@@ -92,11 +92,11 @@ fn decode(value: &Value, client: &str) -> Result<Session, String> {
     })
 }
 
-pub(crate) fn restore(session: Session) -> Result<Session, String> {
+pub(crate) fn restore(session: Session) -> Result<Session, SignInError> {
     restore_with(AUTH, session)
 }
 
-fn restore_with(base: &str, mut session: Session) -> Result<Session, String> {
+fn restore_with(base: &str, mut session: Session) -> Result<Session, SignInError> {
     let body = json!({"accessToken": session.token, "clientToken": session.client});
     let (status, _) = post(&format!("{base}/auth/validate"), body.clone())?;
     match status {
@@ -113,7 +113,7 @@ fn restore_with(base: &str, mut session: Session) -> Result<Session, String> {
 }
 
 // Passwords and OTPs are used only for this request, never stored or included in errors.
-pub(crate) fn authenticate(username: &str, password: &str, otp: &str) -> Result<Session, String> {
+pub(crate) fn authenticate(username: &str, password: &str, otp: &str) -> Result<Session, SignInError> {
     authenticate_with(AUTH, username, password, otp)
 }
 
@@ -122,7 +122,7 @@ fn authenticate_with(
     username: &str,
     password: &str,
     otp: &str,
-) -> Result<Session, String> {
+) -> Result<Session, SignInError> {
     let username = username.trim();
     if username.is_empty() || password.is_empty() {
         return Err("Enter your Ely.by username or email and password.".into());
@@ -252,8 +252,8 @@ mod tests {
         let error = authenticate("Player", "test-password", "abc123")
             .err()
             .unwrap();
-        assert!(error.contains("six-digit"));
-        assert!(!error.contains("test-password"));
+        assert!(error.message.contains("six-digit"));
+        assert!(!error.message.contains("test-password"));
         let body = json!({ "clientToken":"wrong", "accessToken":"private", "selectedProfile":
             {"name":"Player", "id":"0123456789abcdef0123456789abcdef"} });
         assert!(decode(&body, "expected").is_err());

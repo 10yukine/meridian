@@ -143,19 +143,20 @@ pub(crate) fn download_game_files(
     cancel: &AtomicBool,
     on_bytes: ProgressFn,
     log: &dyn Fn(String),
+    gate: Option<Arc<crate::download_gate::DownloadGate>>,
 ) -> Result<(), String> {
     if plan.game.is_empty() {
         return Ok(());
     }
     let downloader = downloads::shared()?;
-    downloads::run(downloader.batch(
+    downloads::run(downloads::gated_setup(gate, downloader.batch(
         &plan.game,
         GAME_DOWNLOAD_JOBS,
         cancel,
         true,
         Some(on_bytes),
         None,
-    ))?;
+    )))?;
     log(format!(
         "Downloaded {} of {} Minecraft files",
         plan.game.len(),
@@ -187,9 +188,11 @@ impl Assets {
         pacer: Arc<Pacer>,
         cancel: &AtomicBool,
         abort: &AtomicBool,
+        gate: Option<Arc<crate::download_gate::DownloadGate>>,
+        on_bytes: Option<ProgressFn>,
     ) -> Result<HashSet<PathBuf>, String> {
         let downloader = downloads::shared()?;
-        downloads::run(downloader.batch_paced(&self.downloads, pacer, cancel, abort, None))?;
+        downloads::run(downloads::gated_setup(gate, downloader.batch_paced(&self.downloads, pacer, cancel, abort, on_bytes)))?;
         for (src, dst) in &self.aliases {
             if src == dst {
                 continue;
@@ -355,7 +358,7 @@ mod tests {
             direct_verified: vec![dst.clone()],
         };
         let cancel = AtomicBool::new(false);
-        let verified = assets.download_paced(Arc::new(Pacer::new(1, 1)), &cancel, &cancel).unwrap();
+        let verified = assets.download_paced(Arc::new(Pacer::new(1, 1)), &cancel, &cancel, None, None).unwrap();
         assert_eq!(fs::read(&dst).unwrap(), b"good");
         assert!(verified.contains(&dst));
         fs::remove_dir_all(dir).unwrap();

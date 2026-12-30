@@ -43,16 +43,16 @@ pub fn preset_for(ram: RamClass) -> Preset {
     }
 }
 
-/// Whether this is a first run: none of the settings files exists. One of them missing while
-/// another exists means a player (or an older start) already saved, so nothing is applied.
-pub fn is_fresh(options: bool, graphics: bool, extras: bool) -> bool {
-    !(options || graphics || extras)
+/// Whether this is a first run: the game has saved neither its options nor its graphics. Either
+/// one means a player (or an older start) already saved, so nothing is applied.
+pub fn is_fresh(options_saved: bool, graphics_saved: bool) -> bool {
+    !(options_saved || graphics_saved)
 }
 
 /// Sets the fresh-install phone defaults: the class's preset, then Dynamic Resolution toward
 /// 60 fps above a floor of 75% on High and 50% on Low and Mid (measured on a Galaxy A14: its
 /// GPU is pixel-bound, 30 fps at 75% and 45 at 50%), distances capped at 8 and 6 (6 and 5 on
-/// Low), a 60 fps limit, auto-jump and the inventory sort button. Everything else stays as the
+/// Low), a 60 fps limit and auto-jump. Everything else stays as the
 /// preset set it.
 pub fn apply(ram: RamClass, s: &mut Settings) {
     apply_preset_with_phone_caps(preset_for(ram), s);
@@ -237,27 +237,29 @@ pub fn pick_preset(profile: DeviceProfile<'_>) -> Option<Preset> {
 
 pub fn apply_preset_with_phone_caps(preset: Preset, s: &mut Settings) {
     apply_preset(preset, s);
-    if preset == Preset::Potato {
-        s.max_fps = 60;
-        s.auto_jump = true;
-        s.extras.sort = true;
-    } else {
-        let max_render = if preset == Preset::FullPerformance { 6 } else { 8 };
-        let max_sim = if preset == Preset::FullPerformance { 5 } else { 6 };
-        s.render_distance = s.render_distance.min(max_render);
-        s.simulation_distance = s.simulation_distance.min(max_sim);
-        s.max_fps = 60;
-        s.auto_jump = true;
-        s.extras.sort = true;
-        s.horizon.dynamic_resolution = true;
-        s.horizon.target_fps = 60;
-        let max_scale = if matches!(preset, Preset::FullPerformance | Preset::Performance) {
-            50
-        } else {
-            75
-        };
-        s.horizon.resolution_scale = s.horizon.resolution_scale.min(max_scale);
+    cap_preset(preset, s);
+    s.max_fps = 60;
+    s.auto_jump = true;
+}
+
+/// Holds a preset's distances and resolution to what phones can draw, also for one the player
+/// picks: the tables are made for computers. Settings no preset names stay the player's.
+pub fn cap_preset(preset: Preset, s: &mut Settings) {
+    if matches!(preset, Preset::Potato | Preset::Custom) {
+        return;
     }
+    let max_render = if preset == Preset::FullPerformance { 6 } else { 8 };
+    let max_sim = if preset == Preset::FullPerformance { 5 } else { 6 };
+    s.render_distance = s.render_distance.min(max_render);
+    s.simulation_distance = s.simulation_distance.min(max_sim);
+    s.horizon.dynamic_resolution = true;
+    s.horizon.target_fps = 60;
+    let max_scale = if matches!(preset, Preset::FullPerformance | Preset::Performance) {
+        50
+    } else {
+        75
+    };
+    s.horizon.resolution_scale = s.horizon.resolution_scale.min(max_scale);
 }
 
 pub fn apply_for_this_device(s: &mut Settings) {
@@ -378,15 +380,10 @@ mod tests {
     }
 
     #[test]
-    fn fresh_only_when_all_three_files_are_missing() {
-        assert!(is_fresh(false, false, false));
-        for (o, g, e) in [
-            (true, false, false),
-            (false, true, false),
-            (false, false, true),
-            (true, true, true),
-        ] {
-            assert!(!is_fresh(o, g, e));
+    fn fresh_only_until_the_game_saved_its_settings() {
+        assert!(is_fresh(false, false));
+        for (options, graphics) in [(true, false), (false, true), (true, true)] {
+            assert!(!is_fresh(options, graphics));
         }
     }
 
@@ -408,7 +405,6 @@ mod tests {
             assert_eq!((s.render_distance, s.simulation_distance), (render, sim), "{ram:?}");
             assert_eq!(s.max_fps, 60);
             assert!(s.auto_jump);
-            assert!(s.extras.sort);
             assert!(!s.extras.dynamic_lights);
         }
     }
@@ -585,6 +581,25 @@ mod tests {
         assert!(s2.simulation_distance <= 5);
         assert!(s2.horizon.resolution_scale <= 50);
         assert!(s2.horizon.dynamic_resolution);
+    }
+
+    #[test]
+    fn a_preset_picked_by_hand_is_capped_and_leaves_other_settings() {
+        for preset in Preset::ALL {
+            let mut s = Settings::default();
+            (s.max_fps, s.auto_jump) = (90, false);
+            apply_preset(preset, &mut s);
+            let before = (s.render_distance, s.simulation_distance, s.horizon.resolution_scale);
+            cap_preset(preset, &mut s);
+            assert_eq!((s.max_fps, s.auto_jump), (90, false), "{preset:?}");
+            if preset == Preset::Custom {
+                assert_eq!((s.render_distance, s.simulation_distance, s.horizon.resolution_scale), before);
+                continue;
+            }
+            assert_eq!(s.horizon.preset, preset);
+            assert!(s.render_distance <= 8 && s.simulation_distance <= 6, "{preset:?}");
+            assert!(s.horizon.resolution_scale <= 75 && s.horizon.dynamic_resolution, "{preset:?}");
+        }
     }
 
     #[test]

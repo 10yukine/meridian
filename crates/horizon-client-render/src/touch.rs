@@ -12,6 +12,7 @@
 //! lifts, so moving, looking and pressing never take each other's fingers.
 pub mod aim;
 mod dpad_slide;
+mod custom;
 mod draw;
 mod editor;
 pub mod gyro;
@@ -25,6 +26,7 @@ pub use aim::{
     attack_indicator, camera_delta, hotbar_slot, item_places_entity_on_tap, item_uses_on_tap,
     projectile_crosshair, screen_direction,
 };
+pub use custom::CustomButton;
 pub use layout::{Control, Mode, Placement, Settings};
 pub use menu::{MenuButton, MenuEvent, MenuFinger, on_scrollbar, take_scroll_steps};
 
@@ -58,6 +60,7 @@ const SWAP_HANDS: &str = "action:key.swapOffhand";
 /// [`layout::KEYS`] does ("keyboard:B").
 pub const KEYBOARD: &str = "keyboard:";
 /// Meridian: the "Pick" key button's action: pick block, which is the middle mouse button's.
+/// Without a crosshair the button arms [`TouchControls::take_pick`] instead.
 const PICK_BLOCK: &str = "action:key.pickItem";
 /// Meridian: the action of a finger that holds sneak ([`Role::Hold`]): down on landing, up on
 /// lifting, never the pad's sneak toggle. The game acts on it in `touch_actions`.
@@ -138,6 +141,10 @@ pub struct TouchControls {
     /// How far the block under a world hold is broken (0..1), drawn in the
     /// touch marker.
     pub break_progress: f32,
+    /// The inventory is open: see [`Self::inventory_update`].
+    pub inventory_mode: bool,
+    /// Shift is held in the inventory (the sneak button shows held).
+    pub inventory_shift: bool,
     /// A long hold on the world uses the held item instead of mining. Read when
     /// a finger lands, so a change mid-hold (the last apple eaten) can't turn
     /// eating into mining.
@@ -163,6 +170,8 @@ pub struct TouchControls {
     /// Meridian: the control each finger landed on, for [`Self::draw`]: a control shows pressed
     /// for its own finger, not for one that slides over it.
     landed: BTreeMap<u64, Control>,
+    /// The key or action each custom button finger holds.
+    custom_fingers: BTreeMap<u64, String>,
     /// Presses that must reach the game even if released before the next poll.
     pending: PadState,
     /// Key or action presses for the game's key bindings: (token, down).
@@ -172,6 +181,10 @@ pub struct TouchControls {
     tap_aim: Option<[f32; 2]>,
     /// A short world tap waiting for the game, with the finger's `held_use`.
     pending_tap: Option<bool>,
+    /// Meridian: the Pick button waits for a tap on the world (no crosshair says what to pick).
+    pick_armed: bool,
+    /// That tap landed: [`Self::take_pick`].
+    pending_pick: bool,
     last_marker: Option<([f32; 2], Instant)>,
     last_sneak_tap: Option<Instant>,
     sprint_latched: bool,
@@ -300,16 +313,21 @@ impl TouchControls {
 
     /// Whether `point` is on a visible shortcut button.
     pub fn auxiliary_at(&self, point: [f32; 2]) -> bool {
-        Control::ALL.into_iter().any(|c| {
-            Self::auxiliary_control(c)
-                && self.visible(c)
-                && layout::contains(self.placement(c).rect(self.aspect()), point)
-        })
+        self.custom_at(point).is_some()
+            || Control::ALL.into_iter().any(|c| {
+                Self::auxiliary_control(c)
+                    && self.visible(c)
+                    && layout::contains(self.placement(c).rect(self.aspect()), point)
+            })
     }
 
     /// Meridian: where key button `i` of the current scheme is on this surface, scaled and kept on
     /// screen as the built-in controls are.
     pub(super) fn key_place(&self, i: usize) -> Option<Placement> {
+        // Pick is a creative player's, as Bedrock's is; the editor shows it always.
+        if !self.creative && !self.editing() && self.settings.mode_keys().get(i)?.key == "Pick" {
+            return None;
+        }
         self.settings.key_placement(i).map(|p| self.fit(p))
     }
 
@@ -364,7 +382,8 @@ impl TouchControls {
             }
             if c == Control::Move && self.dynamic_joystick() {
                 let area = self.dynamic_area();
-                return area[2] > 0.0
+                return !self.inventory_mode
+                    && area[2] > 0.0
                     && area[3] > 0.0
                     && !self.moving()
                     && layout::contains(area, point);
@@ -381,7 +400,7 @@ impl TouchControls {
 
     /// Whether this finger belongs to the touch controls.
     pub fn owns_pointer(&self, id: u64) -> bool {
-        self.fingers.contains_key(&id)
+        self.fingers.contains_key(&id) || self.custom_fingers.contains_key(&id)
     }
 
     /// Hands a finger to something else (a menu) until it lifts.
@@ -614,6 +633,9 @@ impl TouchControls {
     /// lands (`started`), moves, or lifts (`ended`). Returns how far the
     /// camera should turn, in surface fractions (see [`camera_delta`]).
     pub fn update(&mut self, id: u64, point: [f32; 2], started: bool, ended: bool) -> [f32; 2] {
+        if self.custom_update(id, point, started, ended) {
+            return [0.0; 2];
+        }
         if ended {
             self.lift(id);
             return [0.0; 2];
@@ -623,8 +645,9 @@ impl TouchControls {
             return [0.0; 2];
         }
         let aspect = self.aspect();
-        let button_look = self.settings.attack_button_look;
+        let button_look = self.settings.attack_button_look && !self.inventory_mode;
         let hold_delay = self.hold_delay();
+        let pick_armed = self.pick_armed;
         if let Some((Role::Move(anchor), _)) = self.fingers.get(&id).copied() {
             self.dpad_slide(anchor, point);
         }
@@ -642,7 +665,7 @@ impl TouchControls {
                 committed,
                 ..
             } => {
-                if !*dragged && since.elapsed() >= hold_delay {
+                if !*dragged && !pick_armed && since.elapsed() >= hold_delay {
                     *committed = true;
                 }
                 let was_dragged = *dragged;
@@ -705,15 +728,21 @@ impl TouchControls {
             since,
             dragged,
             held_use,
-            ..
+            committed,
         }) = self.drop_finger(id)
         else {
             return;
         };
-        if self.world_gestures() && !dragged && since.elapsed() < self.hold_delay() {
+        let picks = self.pick_armed && !committed;
+        if self.world_gestures() && !dragged && (picks || since.elapsed() < self.hold_delay()) {
             self.tap_aim = Some(self.aim_at(start));
             self.last_marker = Some((start, Instant::now()));
-            self.pending_tap = Some(held_use);
+            if picks {
+                self.pick_armed = false;
+                self.pending_pick = true;
+            } else {
+                self.pending_tap = Some(held_use);
+            }
         }
     }
 
@@ -722,7 +751,12 @@ impl TouchControls {
         // it on one tap and lets it go on the next, its finger holding nothing.
         if let Some((key, toggle)) = self.key_at(point) {
             self.clicked = true;
-            if toggle {
+            // Pick waits for the block or mob to tap, as Bedrock's button does; a second press
+            // calls it off. With a crosshair it picks what that is on.
+            if key == "Pick" && (self.pick_armed || !self.crosshair()) {
+                self.pick_armed = !self.pick_armed;
+                self.fingers.insert(id, (Role::Ignore, point));
+            } else if toggle && key != "Pick" {
                 let down = !self.latched_keys.contains(&key);
                 self.latched_keys.retain(|k| *k != key);
                 if down {
@@ -916,6 +950,8 @@ impl TouchControls {
         for (role, _) in self.fingers.values() {
             self.key_events.extend(release_event(role));
         }
+        self.inventory_shift = false;
+        self.clear_custom();
         self.fingers.clear();
         self.button_drag.clear();
         self.landed.clear();
@@ -928,6 +964,8 @@ impl TouchControls {
         self.aim = None;
         self.tap_aim = None;
         self.pending_tap = None;
+        self.pick_armed = false;
+        self.pending_pick = false;
         self.last_marker = None;
         self.holding_use = false;
         self.holding = false;
@@ -942,6 +980,12 @@ impl TouchControls {
     /// at [`Self::aim`].
     pub fn take_tap(&mut self) -> Option<bool> {
         self.pending_tap.take()
+    }
+
+    /// Meridian: whether an armed Pick button's tap landed since the last call: the game picks the
+    /// block or mob at [`Self::aim`].
+    pub fn take_pick(&mut self) -> bool {
+        std::mem::take(&mut self.pending_pick)
     }
 
     /// Key or action presses for the game's key bindings since the last call.
@@ -972,6 +1016,7 @@ impl TouchControls {
         }
         let mut hold = None;
         let hold_delay = self.hold_delay();
+        let pick_armed = self.pick_armed;
         for (role, point) in self.fingers.values_mut() {
             if let Role::Look {
                 since,
@@ -981,7 +1026,8 @@ impl TouchControls {
                 ..
             } = role
             {
-                if !*dragged && since.elapsed() >= hold_delay {
+                // An armed pick only aims: resting on a block doesn't mine it.
+                if !*dragged && !pick_armed && since.elapsed() >= hold_delay {
                     *committed = true;
                 }
                 if !*dragged || *committed {

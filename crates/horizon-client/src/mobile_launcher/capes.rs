@@ -6,12 +6,12 @@ use super::widgets::{
 };
 use super::{ButtonId, MobileLauncher};
 use crate::launcher_backend::{
-    CapeArt, CapeState,
+    Account, CapeArt, CapeState,
     i18n::{tr, trf},
 };
 use crate::ui_theme::{self, Face, Ui, color};
 
-fn draw_cape_art(p: &mut Ui, art: &CapeArt, x: f32, y: f32, scale: f32) {
+pub(super) fn draw_cape_art(p: &mut Ui, art: &CapeArt, x: f32, y: f32, scale: f32) {
     for (index, rgba) in art.rgba.chunks_exact(4).enumerate() {
         if rgba[3] == 0 {
             continue;
@@ -41,6 +41,18 @@ impl MobileLauncher {
         strip_h: f32,
         state: &CapeState,
     ) {
+        self.draw_cape_strip(ui, hits, (x, y, w, header_h, strip_h), state, false, None);
+    }
+
+    pub(super) fn draw_cape_strip(
+        &self,
+        ui: &mut Canvas<'_, '_>,
+        hits: &mut Vec<HitRect>,
+        (x, y, w, header_h, strip_h): (f32, f32, f32, f32, f32),
+        state: &CapeState,
+        portrait: bool,
+        retained_offset: Option<f32>,
+    ) {
         let (selected, all) = match state {
             CapeState::Ready(capes) => (
                 capes
@@ -52,44 +64,49 @@ impl MobileLauncher {
             CapeState::Failed(_) => (tr("Unavailable"), tr("All").to_owned()),
             _ => (tr("Loading…"), tr("All").to_owned()),
         };
-        let all_w = (ui.ro().measure(Face::Medium, ui_theme::sizes().ui, &all) + 18.0)
-            .clamp(54.0, w * 0.55);
+        let all_w = if self.desktop {
+            ui.ro().measure(Face::SemiBold, 14.0, &all) + 28.0
+        } else {
+            ui.ro().measure(Face::Medium, ui_theme::sizes().ui, &all) + if portrait { 28.0 } else { 18.0 }
+        };
+        let all_w = all_w.clamp(54.0, w * 0.55);
         if let Some(p) = ui.paint() {
-            let size = ui_theme::small();
+            let size = if portrait || self.desktop { 14.0 } else { ui_theme::small() };
+            let face = if portrait { Face::SemiBold } else { Face::Medium };
             p.rounded(x, y - 3.0, w, 1.0, 0.0, palette::border_subtle());
             p.text_line(
-                Face::Medium,
-                size,
-                header_h,
-                x,
-                y,
-                palette::muted(),
-                tr("Cape"),
+                face, size, header_h, x, y,
+                if portrait { palette::text() } else { palette::muted() }, tr("Cape"),
             );
-            let room = w - all_w - p.measure(Face::Medium, size, tr("Cape")) - 14.0;
+            let name_w = p.measure(face, size, tr("Cape"));
+            let room = w - all_w - name_w - 14.0;
             let label = truncate_to_fit(p, Face::SemiBold, size, selected, room);
             let sw = p.measure(Face::SemiBold, size, &label);
             p.text_line(
                 Face::SemiBold,
                 size,
                 header_h,
-                x + w - all_w - 8.0 - sw,
+                if portrait { x + name_w + 9.0 } else { x + w - all_w - 8.0 - sw },
                 y,
                 palette::accent_star(),
                 &label,
             );
         }
-        draw_button(
-            ui,
-            hits,
-            ButtonId::OpenCapes,
-            x + w - all_w,
-            y,
-            all_w,
-            header_h,
-            Tone::Banner,
-            &all,
-        );
+        if portrait {
+            let right = x + w;
+            if matches!(state, CapeState::Failed(_) | CapeState::Idle) {
+                draw_button(ui, hits, ButtonId::RetryCapes, right - all_w, y, all_w, header_h, Tone::Ghost, tr("Retry"));
+            } else if let CapeState::Ready(capes) = state
+                && let Some(owner @ Account::Microsoft { .. }) = self.backend.account()
+            {
+                *self.inline_capes.borrow_mut() = Some((owner, self.backend.active_account(),
+                    capes.iter().map(|cape| cape.id.clone()).collect()));
+            }
+
+        } else {
+            let tone = if self.desktop { Tone::Secondary } else { Tone::Banner };
+            draw_button(ui, hits, ButtonId::OpenCapes, x + w - all_w, y, all_w, header_h, tone, &all);
+        }
 
         let CapeState::Ready(capes) = state else {
             return;
@@ -97,13 +114,17 @@ impl MobileLauncher {
         if strip_h <= 0.0 || capes.is_empty() {
             return;
         }
-        let top = y + header_h + 5.0;
-        let gap = 6.0;
-        let tile_w = (w * 0.25).clamp(36.0, 50.0);
+        let desktop_tiles = self.desktop && !portrait;
+        let top = y + header_h + if desktop_tiles { 8.0 } else { 5.0 };
+        let gap = if portrait || desktop_tiles { 8.0 } else { 6.0 };
+        let tile_w = if desktop_tiles { 46.0 } else if portrait { 54.0 } else { (w * 0.25).clamp(44.0, 50.0) };
+        let tile_h = if desktop_tiles { strip_h - 6.0 } else { strip_h };
         let step = tile_w + gap;
         let max = ((capes.len() + 1) as f32 * step - gap - w).max(0.0);
-        let scroll = self.cape_scroll.get().clamp(0.0, max);
-        self.cape_scroll.set(scroll);
+        let scroll = retained_offset.unwrap_or_else(|| self.cape_scroll.get()).clamp(0.0, max);
+        if retained_offset.is_none() {
+            self.cape_scroll.set(scroll);
+        }
         self.cape_strip_bounds
             .set(Some(((x, top, w, strip_h), max)));
         let selected = capes.iter().position(|cape| cape.active);
@@ -116,32 +137,42 @@ impl MobileLauncher {
                 continue;
             }
             let cape_index = index.checked_sub(1);
-            let id = ButtonId::UseCape(cape_index);
+            let id = if portrait { ButtonId::UseInlineCape(cape_index) } else { ButtonId::UseCape(cape_index) };
             let hit_index = hits.len();
-            draw_button(
-                ui,
-                hits,
-                id,
-                tile_x,
-                top,
-                tile_w,
-                strip_h,
-                if cape_index == selected {
-                    Tone::Banner
-                } else {
-                    Tone::Secondary
-                },
-                "",
-            );
+            if desktop_tiles {
+                let hit = HitRect { id, x: tile_x, y: top, w: tile_w, h: tile_h };
+                hits.push(hit);
+                if let Some(p) = ui.paint() {
+                    let chosen = cape_index == selected;
+                    let fill = if chosen { palette::accent_fill() } else if hit.contains(p.cursor) {
+                        palette::surface_hover()
+                    } else { palette::raised() };
+                    p.rounded(tile_x, top, tile_w, tile_h, 7.0, fill);
+                    if chosen { p.border(tile_x, top, tile_w, tile_h, 7.0, palette::accent()); }
+                }
+            } else if portrait {
+                hits.push(HitRect { id, x: tile_x, y: top, w: tile_w, h: strip_h });
+                if let Some(p) = ui.paint() {
+                    let chosen = cape_index == selected;
+                    p.rounded(tile_x, top, tile_w, strip_h, 9.0, if chosen { palette::accent_fill() } else { palette::surface_hover() });
+                    if chosen { p.border(tile_x, top, tile_w, strip_h, 9.0, palette::accent()); }
+                }
+            } else {
+                draw_button(ui, hits, id, tile_x, top, tile_w, strip_h, if cape_index == selected { Tone::Banner } else { Tone::Secondary }, "");
+            }
             hits[hit_index].x = left;
             hits[hit_index].w = right - left;
+            // A sliver at a scroll edge is a swipe affordance, not a tiny equip target.
+            if (!self.desktop && right - left < 43.99) || (desktop_tiles && right - left < 24.0) {
+                hits.pop();
+            }
             if let Some(p) = ui.paint() {
                 let cx = tile_x + tile_w * 0.5;
-                let cy = top + strip_h * 0.5;
+                let cy = top + tile_h * 0.5;
                 if let Some(cape) = cape_index.map(|i| &capes[i]) {
                     if let Some(art) = self.backend.cape_art(&cape.id) {
                         let scale = ((tile_w - 14.0) / art.width as f32)
-                            .min((strip_h - 12.0) / art.height as f32);
+                            .min((tile_h - 12.0) / art.height as f32);
                         draw_cape_art(
                             p,
                             &art,
@@ -157,7 +188,7 @@ impl MobileLauncher {
                         p.text_line(
                             Face::Medium,
                             size,
-                            strip_h,
+                            tile_h,
                             cx - text_w * 0.5,
                             top,
                             palette::muted(),
@@ -173,7 +204,71 @@ impl MobileLauncher {
             let g = |at: f32| (at * p.density).round() / p.batch.scale;
             p.batch
                 .clip_since(start, g(x), g(top), g(x + w), g(top + strip_h));
+            if desktop_tiles && max > 0.0 {
+                let track_y = top + strip_h - 2.0;
+                let thumb = (w * w / (w + max)).max(24.0).min(w);
+                p.rounded(x, track_y, w, 2.0, 1.0, palette::border_subtle());
+                p.rounded(x + scroll / max * (w - thumb), track_y, thumb, 2.0, 1.0, palette::muted());
+            }
         }
+    }
+
+    pub(super) fn draw_wardrobe_cape_grid(
+        &self, ui: &mut Canvas<'_, '_>, hits: &mut Vec<HitRect>,
+        (x, y, w, h): (f32, f32, f32, f32), capes: &[crate::launcher_backend::Cape],
+    ) {
+        const GAP: f32 = 8.0;
+        const CARD: f32 = 70.0;
+        const STEP: f32 = CARD + GAP;
+        if h < 44.0 { return; }
+        let cols = if w >= 340.0 { 4 } else { 3 };
+        let width = (w - (cols - 1) as f32 * GAP) / cols as f32;
+        let rows = (capes.len() + 1).div_ceil(cols);
+        let max = (rows as f32 * STEP - GAP - h).max(0.0);
+        let scroll = self.cape_grid_scroll.get().clamp(0.0, max);
+        self.cape_grid_scroll.set(scroll);
+        self.cape_grid_bounds.set(Some(((x, y, w, h), max)));
+        self.cape_strip_bounds.set(None);
+        let active = capes.iter().position(|c| c.active);
+        let first = ui.paint().map(|p| p.batch.vertices.len());
+        for i in 0..=capes.len() {
+            let index = i.checked_sub(1);
+            let tx = x + (i % cols) as f32 * (width + GAP);
+            let ty = y + (i / cols) as f32 * STEP - scroll;
+            let (hit_top, hit_bottom) = (ty.max(y), (ty + CARD).min(y + h));
+            if hit_bottom <= hit_top { continue; }
+            if hit_bottom - hit_top >= 44.0 {
+                hits.push(HitRect { id: ButtonId::UseInlineCape(index), x: tx, y: hit_top,
+                    w: width, h: hit_bottom - hit_top });
+            }
+            if let Some(p) = ui.paint() {
+                let picked = index == active;
+                let cx = tx + 0.5 * width;
+                p.rounded(tx, ty, width, CARD, 10.0,
+                    if picked { palette::accent_fill() } else { palette::surface_hover() });
+                let entry = index.map(|i| &capes[i]);
+                if let Some(entry) = entry {
+                    if let Some(art) = self.backend.cape_art(&entry.id) {
+                        let scale = 35.0 / art.height as f32;
+                        draw_cape_art(p, &art, cx - art.width as f32 * scale * 0.5, ty + 6.0, scale);
+                    } else {
+                        p.rounded(cx - 7.0, ty + 10.0, 14.0, 26.0, 2.0, palette::value());
+                    }
+                } else {
+                    draw_icon_ban(p, cx, ty + 24.0, 20.0, palette::value());
+                }
+                if picked {
+                    let px = tx + width - 14.0;
+                    p.rounded(px - 7.0, ty + 6.0, 14.0, 14.0, 7.0, color::hex(0x1ed760, 255));
+                    draw_icon_check(p, px, ty + 13.0, 8.0, palette::bg_outer());
+                }
+                let text = truncate_to_fit(p, Face::SemiBold, 11.5,
+                    entry.map_or(tr("None"), |c| c.name.as_str()), width - 8.0);
+                let tw = p.measure(Face::SemiBold, 11.5, &text);
+                p.text_line(Face::SemiBold, 11.5, 24.0, cx - tw * 0.5, ty + 44.0, palette::text(), &text);
+            }
+        }
+        super::widgets::clip_list_paint(ui, first, x, y, w, h);
     }
 
     pub(super) fn draw_cape_picker(

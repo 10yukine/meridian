@@ -58,14 +58,10 @@ impl Game<'_> {
         });
         // A canceled `BonemealEvent` that succeeded uses none of the meal.
         let consumed = used && ask.crop != Some(true);
-        // ItemStack.causeUseVibration at the player, after the meal is used
-        // up (shrunk even in creative): an emptied stack has no use effects.
-        if used
-            && held.count > u32::from(consumed)
-            && let Some(p) = self.player.as_ref().map(|p| p.position)
-        {
-            let ctx = self.player_context(None);
-            self.post_game_event("minecraft:item_interact_finish", [p.x, p.y, p.z], ctx);
+        // BoneMealItem.useOn checks use effects after shrinking, even in
+        // creative: an emptied stack exposes no components.
+        if used && held.count > u32::from(consumed) {
+            self.use_vibration(&held, "minecraft:item_interact_finish");
         }
         self.process_level_events()?;
         if used {
@@ -84,7 +80,7 @@ impl Game<'_> {
     /// `block.growing_plant.crop`, the level hears a `block_change`, and the
     /// shears wear by one. True when it cropped (SUCCESS).
     pub(super) fn shears_crop(&mut self, pos: [i32; 3], stack: &ItemStack) -> Result<bool> {
-        if &*stack.item != "minecraft:shears" {
+        if !self.stack_shears(stack, super::item_abilities::ability::SHEARS_TRIM) {
             return Ok(false);
         }
         let state = self.world.block(pos[0], pos[1], pos[2]);

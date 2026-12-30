@@ -3,6 +3,7 @@
 //! The option screens live in `options_ui`.
 use crate::keybinds::KeyBinds;
 use crate::options_file::{OptionsFile, V};
+use horizon_optifine::better_grass::Mode as BetterGrassMode;
 use horizon_protocol::packets::configuration::ClientInformation;
 use std::{fs, path::Path};
 
@@ -18,13 +19,23 @@ pub fn set_source_volumes(volumes: [f32; 11]) {
 pub fn sound_source(event: &str) -> usize {
     let e = event.trim_start_matches("minecraft:");
     let index = |name: &str| SOUND_SOURCES.iter().position(|n| *n == name).unwrap_or(0);
-    const HOSTILE: [&str; 34] = [
+    const HOSTILE: [&str; 42] = [
         "zombie",
+        // ShulkerBullet.getSoundSource: HOSTILE (ShulkerBullet.java:63).
+        "shulker_bullet",
         "skeleton",
+        // Shulker and Hoglin override getSoundSource; Zoglin and Creaking
+        // extend Monster. All four are HOSTILE in pinned vanilla 26.3.
+        "shulker",
+        "hoglin",
+        "zoglin",
+        "creaking",
         "creeper",
         "spider",
         "cave_spider",
         "enderman",
+        // EnderDragon.getSoundSource: HOSTILE, so muting hostile silences it.
+        "ender_dragon",
         "witch",
         "slime",
         "magma_cube",
@@ -43,6 +54,9 @@ pub fn sound_source(event: &str) -> usize {
         "elder_guardian",
         "silverfish",
         "zombified_piglin",
+        // AbstractPiglin extends Monster.
+        "piglin",
+        "piglin_brute",
         "wither_skeleton",
         "bogged",
         "breeze",
@@ -55,19 +69,52 @@ pub fn sound_source(event: &str) -> usize {
         // Monster's common hurt/death (e.g. Giant) and other shared sounds.
         "hostile",
     ];
-    if e == "block.potent_sulfur.noxious_gas" {
-        // PotentSulfurBlock.animateTick, its only caller, plays it as AMBIENT.
+    // PotentSulfurBlock.animateTick and FireworkParticles.Starter.tick use AMBIENT.
+    if matches!(
+        e,
+        "block.potent_sulfur.noxious_gas"
+            | "entity.firework_rocket.blast"
+            | "entity.firework_rocket.blast_far"
+            | "entity.firework_rocket.large_blast"
+            | "entity.firework_rocket.large_blast_far"
+            | "entity.firework_rocket.twinkle"
+            | "entity.firework_rocket.twinkle_far"
+    ) {
         index("ambient")
+    } else if e == "item.bottle.fill_dragonbreath" {
+        // BottleItem.use: SoundSource.NEUTRAL, even though the id starts with `item.`.
+        index("neutral")
+    } else if e == "item.bottle.empty" {
+        // PotionItem / CauldronInteractions / DispenseItemBehavior: SoundSource.BLOCKS.
+        index("block")
+    } else if e == "item.llama_carpet.unequip" {
+        // Equippable.shearingSound, played by Mob.playSound on the llama's NEUTRAL.
+        index("neutral")
     } else if e.starts_with("music_disc.") {
         index("record")
     } else if e.starts_with("item.goat_horn.") {
         // InstrumentItem.play: SoundSource.RECORDS.
         index("record")
+    } else if matches!(
+        e,
+        "item.honeycomb.wax_on" | "item.bone_meal.use" | "item.book.put" | "item.book.page_turn"
+    ) {
+        // Vanilla plays these on SoundSource.BLOCKS at every call site:
+        // HoneycombItem.java:83,88,104, CopperGolem.java:233,
+        // DispenseItemBehavior.java:357, LevelEventHandler.java:285 and LecternBlock.java:137.
+        // The page turn is LevelEventHandler's 1043, a lectern's page; the book
+        // screen's own button names the UI source (`PageButton.playDownSound`).
+        index("block")
     } else if e.starts_with("music.") {
         index("music")
     } else if e.starts_with("weather.") || e.starts_with("entity.lightning_bolt") {
         index("weather")
-    } else if e.starts_with("block.") {
+    } else if e.starts_with("block.note_block.") {
+        // NoteBlock.triggerEvent plays every instrument on RECORDS.
+        index("record")
+    } else if e.starts_with("block.") || e == "entity.generic.explode" {
+        // Block interactions (fence gates, redstone, etc.) and ServerExplosion's GENERIC_EXPLODE
+        // play on SoundSource.BLOCKS.
         index("block")
     } else if e.starts_with("ambient.") {
         index("ambient")
@@ -134,6 +181,7 @@ pub struct Settings {
     pub particles: u8,
     pub entity_distance: f32,
     pub entity_shadows: bool,
+    pub better_grass: BetterGrassMode,
     pub biome_blend: i32,
     /// "fast", "fancy", "fabulous" or "custom".
     pub graphics_preset: String,
@@ -203,6 +251,8 @@ pub struct Settings {
     pub startup_api: crate::graphics::GraphicsApi,
     /// `Monitor.videoModes` of the window's monitor, for the Video page (set by the game).
     pub video_modes: Vec<crate::window::VideoMode>,
+    /// A remote session holds fullbright off without changing the local preference.
+    pub fullbright_held: bool,
     /// Controller settings (`horizon-controller.txt`, Horizon's own).
     pub controller: crate::gamepad::PadSettings,
     /// Horizon's optional extras (`horizon-extras.txt`), all off by default.
@@ -228,6 +278,9 @@ pub struct Settings {
     pub bedrock_hud_chat_layout: bool,
     /// True on a fresh install before GPU capabilities are checked on first resume.
     pub fresh_install: bool,
+    /// Whether the currently loaded resource packs override or filter leaf assets (set by the
+    /// game on pack load/reload, not saved). `None` falls back to `!horizon.vanilla_models(...)`.
+    pub packs_override_leaves: Option<bool>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -253,6 +306,7 @@ impl Default for Settings {
             particles: 0,
             entity_distance: 1.0,
             entity_shadows: true,
+            better_grass: BetterGrassMode::Auto,
             biome_blend: 2,
             graphics_preset: "fancy".into(),
             mipmap_levels: 4,
@@ -307,6 +361,7 @@ impl Default for Settings {
             horizon: Default::default(),
             startup_api: Default::default(),
             video_modes: Vec::new(),
+            fullbright_held: false,
             controller: Default::default(),
             extras: Default::default(),
             mods: Default::default(),
@@ -318,12 +373,23 @@ impl Default for Settings {
             bedrock_hud_paper_doll: false,
             bedrock_hud_chat_layout: true,
             fresh_install: false,
+            packs_override_leaves: None,
         }
     }
 }
 fn put_f(f: &mut OptionsFile, key: &str, v: f32) {
     if v != f.double(key) as f32 {
         f.set(key, V::Double(f64::from(v)));
+    }
+}
+/// A `Scaled` option's `f32` typed value, snapped to its step in `f64` before
+/// writing: writing the raw `f32` conversion lets the validator's truncation
+/// drop a step whenever the `f32` sits just below the exact decimal
+/// (`0.35f32 * 20` is `6.9999…`, saved back as `0.30`).
+fn put_scaled(f: &mut OptionsFile, key: &str, v: f32, k: f64) {
+    let snapped = (f64::from(v) * k).round() / k;
+    if snapped != f.double(key) {
+        f.set(key, V::Double(snapped));
     }
 }
 fn put_i(f: &mut OptionsFile, key: &str, v: i32) {
@@ -347,6 +413,44 @@ fn put_s(f: &mut OptionsFile, key: &str, v: &str) {
     }
 }
 impl Settings {
+    /// `PackSelectionModel.commit`: the High Contrast option is that pack
+    /// (vanilla has no separate switch), so this keeps the two from
+    /// disagreeing when the pack list is changed elsewhere.
+    pub fn set_resource_packs(&mut self, ids: Vec<String>) {
+        self.high_contrast = ids.iter().any(|id| id == "high_contrast");
+        self.resource_packs = ids;
+    }
+
+    /// `Options.highContrast`: the built-in pack follows the option, in either
+    /// direction. Returns whether the selection changed.
+    pub fn sync_high_contrast_pack(&mut self) -> bool {
+        let on = self.resource_packs.iter().any(|id| id == "high_contrast");
+        if on == self.high_contrast {
+            return false;
+        }
+        self.resource_packs.retain(|id| id != "high_contrast");
+        if self.high_contrast {
+            self.resource_packs.push("high_contrast".into());
+        }
+        // The built-in pack is compatible: it never belongs on the
+        // incompatible list, in either direction of the switch.
+        let mut incompatible = self.file.list("incompatibleResourcePacks");
+        incompatible.retain(|id| id != "high_contrast");
+        self.file
+            .set("incompatibleResourcePacks", V::List(incompatible));
+        true
+    }
+
+    /// `Options.directionalAudio`: saved in the options file by the Sound page.
+    pub fn directional_audio(&self) -> bool {
+        self.file.bool("directionalAudio")
+    }
+
+    /// The saved preference; the active pack determines whether `Auto` enables Better Grass.
+    pub fn better_grass_mode(&self) -> BetterGrassMode {
+        self.better_grass
+    }
+
     /// The index in `video_modes` of the preferred fullscreen mode, -1 (the desktop's own mode)
     /// when none is set or the monitor lacks it: `Monitor.indexOfMode`.
     pub fn video_mode_index(&self) -> i32 {
@@ -367,13 +471,20 @@ impl Settings {
         crate::gamepad::store::loaded();
     }
     pub fn load(path: &Path) -> Self {
-        // A phone's first run: none of the settings files exists yet, so it gets the phone
-        // defaults (`phone_defaults`); a saved choice is never replaced.
+        // A phone's first run: the game has saved no settings yet, so it gets the phone defaults
+        // (`phone_defaults`); a saved choice is never replaced. The launcher writes these files
+        // too (the language, its Game switches), but only the game writes these two lines.
         let first_run = path.parent().is_some_and(|dir| {
+            let holds = |file: &Path, key: &str| {
+                fs::read(file).is_ok_and(|bytes| {
+                    String::from_utf8_lossy(&bytes)
+                        .lines()
+                        .any(|line| line.starts_with(key))
+                })
+            };
             crate::phone_defaults::is_fresh(
-                path.exists(),
-                dir.join(crate::graphics::FILE).exists(),
-                dir.join(crate::extras::FILE).exists(),
+                holds(path, "renderDistance:"),
+                holds(&dir.join(crate::graphics::FILE), "preset:"),
             )
         });
         #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -436,6 +547,7 @@ impl Settings {
                 ..Self::default()
             },
         };
+        settings.better_grass = settings.extras.better_grass;
         #[cfg(any(target_os = "android", target_os = "ios"))]
         if first_phone_run {
             crate::phone_defaults::apply_for_this_device(&mut settings);
@@ -443,6 +555,8 @@ impl Settings {
         // Horizon's own key bindings live in horizon-extras.txt, not in options.txt.
         let emote = settings.extras.emote_key.clone();
         settings.keys.set("key.emote", &emote);
+        let fullbright = settings.extras.fullbright_key.clone();
+        settings.keys.set("key.fullbright", &fullbright);
         // The loaded set is the active one: `keybind` text components show its keys.
         settings.keys.sync_action_bindings();
         // `Options.load`: `sharePresence` decides what the friends service posts.
@@ -527,6 +641,7 @@ impl Settings {
             particles: f.int("particles") as u8,
             entity_distance: f.double("entityDistanceScaling") as f32,
             entity_shadows: f.bool("entityShadows"),
+            better_grass: BetterGrassMode::Auto,
             biome_blend: f.int("biomeBlendRadius"),
             graphics_preset: f.name("graphicsPreset"),
             mipmap_levels: f.int("mipmapLevels"),
@@ -567,6 +682,7 @@ impl Settings {
                 _ => crate::graphics::GraphicsApi::Auto,
             },
             video_modes: Vec::new(),
+            fullbright_held: false,
             controller: Default::default(),
             extras: Default::default(),
             mods: Default::default(),
@@ -577,6 +693,7 @@ impl Settings {
             bedrock_hud_coordinates: true,
             bedrock_hud_paper_doll: false,
             bedrock_hud_chat_layout: true,
+            packs_override_leaves: None,
             auto_jump: f.bool("autoJump"),
             language: f.string("lang"),
             force_unicode: f.bool("forceUnicodeFont"),
@@ -645,7 +762,7 @@ impl Settings {
         put_name(&mut f, "renderClouds", &self.clouds);
         put_i(&mut f, "cloudRange", self.cloud_range);
         put_i(&mut f, "particles", i32::from(self.particles));
-        put_f(&mut f, "entityDistanceScaling", self.entity_distance);
+        put_scaled(&mut f, "entityDistanceScaling", self.entity_distance, 4.0);
         put_b(&mut f, "entityShadows", self.entity_shadows);
         put_i(&mut f, "biomeBlendRadius", self.biome_blend);
         put_name(&mut f, "graphicsPreset", &self.graphics_preset);
@@ -660,7 +777,7 @@ impl Settings {
         );
         put_i(&mut f, "mipmapLevels", self.mipmap_levels);
         put_i(&mut f, "weatherRadius", self.weather_radius);
-        put_f(&mut f, "chunkSectionFadeInTime", self.chunk_fade);
+        put_scaled(&mut f, "chunkSectionFadeInTime", self.chunk_fade, 20.0);
         put_b(&mut f, "vignette", self.vignette);
         put_b(&mut f, "showAutosaveIndicator", self.autosave_indicator);
         put_b(&mut f, "cutoutLeaves", self.cutout_leaves);
@@ -720,10 +837,11 @@ impl Settings {
         put_b(&mut f, "reducedDebugInfo", self.reduced_debug_info);
         put_b(&mut f, "highContrast", self.high_contrast);
         put_b(&mut f, "showSubtitles", self.show_subtitles);
-        put_f(
+        put_scaled(
             &mut f,
             "notificationDisplayTime",
             self.notification_display_time,
+            10.0,
         );
         put_name(
             &mut f,
@@ -754,13 +872,34 @@ impl Settings {
             horizon,
             controller: self.controller.clone(),
             extras: self.extras.clone(),
+            better_grass: self.better_grass,
             mods: self.mods.clone(),
             video_modes: self.video_modes.clone(),
+            startup_api: self.startup_api,
+            fullbright_held: self.fullbright_held,
+            shader_packs: self.shader_packs.clone(),
+            shader_options: self.shader_options.clone(),
+            running_pack: self.running_pack.clone(),
+            packs_override_leaves: self.packs_override_leaves,
             ..parsed
         };
         // Horizon's own bindings aren't in options.txt.
         next.keys.set("key.emote", self.keys.get("key.emote"));
+        next.keys
+            .set("key.fullbright", self.keys.get("key.fullbright"));
+        next.keys.sync_action_bindings();
         Ok(next)
+    }
+    /// `KeyMapping.setKey` on the live options: a `keybind` text component shows the key
+    /// from now on (`key_display::display_name`).
+    pub fn bind_key(&mut self, name: &str, key: &str) {
+        self.keys.set(name, key);
+        self.keys.sync_action_bindings();
+    }
+    /// The key bindings screen's Reset All: every mapping back to its default.
+    pub fn reset_bindings(&mut self) {
+        self.keys.reset_all();
+        self.keys.sync_action_bindings();
     }
     /// The `options.txt` text (Options.save).
     pub fn serialize(&self) -> String {
@@ -768,16 +907,23 @@ impl Settings {
     }
     pub fn save(&self, path: &Path) {
         self.describe_for_crashes();
-        if let Err(e) = fs::write(path, self.serialize()) {
-            log::warn!("Horizon: options.txt is not saved: {e}");
-        }
         if let Some(dir) = path.parent() {
             self.horizon.save(dir);
             // Written by its store below, with the other stores' own files.
             crate::gamepad::store::keep(&self.controller);
             let mut extras = self.extras.clone();
+            extras.better_grass = self.better_grass;
             extras.emote_key = self.keys.get("key.emote").to_owned();
-            extras.save(dir);
+            extras.fullbright_key = self.keys.get("key.fullbright").to_owned();
+            if let Err(e) = extras.save(dir) {
+                log::warn!("Horizon: {} is not saved: {e}", crate::extras::FILE);
+                return;
+            }
+        }
+        if let Err(e) = fs::write(path, self.serialize()) {
+            log::warn!("Horizon: options.txt is not saved: {e}");
+        }
+        if let Some(dir) = path.parent() {
             horizon_hooks::settings::engine::save_own(dir, &[crate::extras::FILE]);
             self.mods.save(&crate::logging::shared_dir(dir));
         }
@@ -862,6 +1008,7 @@ pub enum Opt {
     Particles,
     EntityDistance,
     EntityShadows,
+    BetterGrass,
     BiomeBlend,
     Preset,
     Mipmaps,
@@ -917,6 +1064,7 @@ pub enum Opt {
     MonochromeLogo,
     PanoramaSpeed,
     HideSplashTexts,
+    AllowModScreenReplacement,
     NarratorHotkey,
     RotateWithMinecarts,
     HighContrastBlockOutlines,
@@ -925,10 +1073,20 @@ pub enum Opt {
     /// Horizon's controller settings (`horizon-controller.txt`).
     PadEnabled,
     PadVibration,
+    /// How hard the handles (and the pad's own rumble actuators) buzz
+    /// (`PadSettings::vibration_strength`).
+    PadVibrationStrength,
+    /// How hard an Xbox pad's impulse triggers buzz (`PadSettings::impulse_strength`).
+    PadImpulseStrength,
     PadPlayInBackground,
     PadAdaptiveTriggers,
     PadLightbar,
     PadLookSensitivity,
+    /// The right stick as a compass: its angle turns the view at once and its
+    /// tilt pitches it (`flickstick`).
+    PadFlickStick,
+    /// How far a flick turns (`PadSettings::flick_stick_sensitivity`).
+    PadFlickStickSensitivity,
     PadPointerSpeed,
     PadScrollSpeed,
     PadRepeatDelay,
@@ -955,6 +1113,9 @@ pub enum Opt {
     Page(usize, usize),
     /// 3D skin layers: the player's outer layer as extruded slabs.
     SkinLayers3d,
+    /// Fix reversed hotbar scrolling with Shift held on macOS (MC-266429):
+    /// the value lives in `extras`, shown on Controls on macOS only.
+    MacosShiftHotbarScrollFix,
     MainHand,
     AllowServerListing,
     RealmsNotifications,
@@ -987,6 +1148,25 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn better_grass_keeps_explicit_off_distinct_from_pack_default() {
+        let mut s = Settings::default();
+        assert_eq!(s.better_grass_mode(), BetterGrassMode::Auto);
+        for mode in [
+            BetterGrassMode::Off,
+            BetterGrassMode::Fast,
+            BetterGrassMode::Fancy,
+            BetterGrassMode::Auto,
+        ] {
+            s.better_grass = mode;
+            s.extras.better_grass = mode;
+            let extras = crate::extras::Extras::parse(&s.extras.serialize());
+            assert_eq!(extras.better_grass, mode);
+        }
+        assert!(!s.serialize().contains("horizonBetterGrass"));
+    }
+
     #[test]
     fn the_narrator_reads_its_status_and_the_voice_under_master() {
         let s = Settings::parse("narrator:2\nsoundCategory_master:0.5\nsoundCategory_voice:0.5\n");
@@ -1000,12 +1180,92 @@ mod tests {
             horizon_narrator::Status::Off
         );
     }
+
+    /// `BottleItem.use` and `PotionItem` name their sounds `item.*` but play
+    /// them on NEUTRAL and BLOCKS. The name-family rule alone puts both on
+    /// PLAYER, so muting `soundCategory_player` would silence sounds vanilla
+    /// keeps audible.
+    #[test]
+    fn bottle_sounds_keep_their_vanilla_category() {
+        assert_eq!(
+            super::sound_source("minecraft:item.bottle.fill_dragonbreath"),
+            6
+        );
+        assert_eq!(super::sound_source("item.bottle.fill_dragonbreath"), 6);
+        assert_eq!(super::sound_source("minecraft:item.bottle.empty"), 4);
+        assert_eq!(super::sound_source("item.bottle.empty"), 4);
+        // Another `item.*` sound still follows the family rule.
+        assert_eq!(super::sound_source("minecraft:item.trident.throw"), 7);
+    }
+
+    /// `Equippable.shearingSound` for a llama carpet is played by `Mob.playSound`
+    /// on the llama's NEUTRAL source, not on PLAYER like most `item.*` ids.
+    #[test]
+    fn llama_carpet_unequip_keeps_neutral_category() {
+        assert_eq!(
+            super::sound_source("minecraft:item.llama_carpet.unequip"),
+            6
+        );
+        assert_eq!(super::sound_source("item.llama_carpet.unequip"), 6);
+        assert_eq!(super::sound_source("minecraft:item.trident.throw"), 7);
+    }
+
+    /// These item id events play on SoundSource.BLOCKS in pinned vanilla 26.3.
+    #[test]
+    fn item_sounds_played_on_blocks_keep_their_category() {
+        for event in [
+            "item.honeycomb.wax_on",
+            "item.bone_meal.use",
+            "item.book.put",
+            "item.book.page_turn",
+        ] {
+            assert_eq!(sound_source(event), 4, "{event}");
+        }
+        // An ordinary item event still follows the family rule.
+        assert_eq!(sound_source("item.flintandsteel.use"), 7);
+    }
+
+    #[test]
+    fn firework_particle_sounds_use_ambient() {
+        for suffix in [
+            "blast",
+            "blast_far",
+            "large_blast",
+            "large_blast_far",
+            "twinkle",
+            "twinkle_far",
+        ] {
+            let event = format!("minecraft:entity.firework_rocket.{suffix}");
+            assert_eq!(SOUND_SOURCES[sound_source(&event)], "ambient", "{event}");
+        }
+        for event in [
+            "entity.firework_rocket.launch",
+            "entity.firework_rocket.shoot",
+        ] {
+            assert_eq!(SOUND_SOURCES[sound_source(event)], "neutral", "{event}");
+        }
+    }
+
     /// `Monster.getSoundSource`: the verified families and inherited common sounds.
     #[test]
     fn hostile_families_keep_their_sound_category() {
         for (event, source) in [
             ("entity.zombie.hurt", 5),
+            ("block.note_block.harp", 2),
+            ("block.note_block.imitate.creeper", 2),
+            ("block.note_block.trumpet_exposed", 2),
+            ("entity.shulker_bullet.hit", 5),
+            ("entity.shulker_bullet.hurt", 5),
+            ("entity.shulker.ambient", 5),
+            ("entity.hoglin.ambient", 5),
+            ("entity.zoglin.ambient", 5),
+            ("entity.creaking.ambient", 5),
+            ("entity.piglin.ambient", 5),
+            ("entity.piglin_brute.ambient", 5),
             ("entity.cow.hurt", 6),
+            ("entity.ender_dragon.flap", 5),
+            ("entity.ender_dragon.growl", 5),
+            ("entity.ender_dragon.hurt", 5),
             ("block.stone.break", 4),
             ("entity.player.hurt", 7),
             ("entity.arrow.hit", 7),
@@ -1077,6 +1337,71 @@ mod tests {
             !Settings::load(&dir.join("options.txt"))
                 .extras
                 .three_d_skin_layers
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_launchers_lines_alone_leave_a_first_run_and_a_saved_file_ends_it() {
+        let dir = scratch("first-run");
+        let options = dir.join("options.txt");
+        fs::write(&options, "version:4892\nlang:fr_fr\n").unwrap();
+        fs::write(dir.join(crate::graphics::FILE), "lodDistance:0\n").unwrap();
+        fs::write(dir.join(crate::extras::FILE), "dynamicLights:true\n").unwrap();
+        let mut fresh = Settings::load(&options);
+        assert!(fresh.fresh_install);
+        crate::phone_defaults::apply(crate::phone_defaults::RamClass::Low, &mut fresh);
+        assert_eq!(fresh.language, "fr_fr");
+        fs::write(&options, "renderDistance:16\n").unwrap();
+        let saved = Settings::load(&options);
+        assert!(!saved.fresh_install);
+        assert_eq!(saved.render_distance, 16);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quoted_better_grass_moves_from_options_txt_to_extras() {
+        let dir = scratch("better-grass-migration");
+        let options = dir.join("options.txt");
+        fs::write(&options, "horizonBetterGrass:\"fast\"\nfov:0.5\n").unwrap();
+
+        let loaded = Settings::load(&options);
+        assert_eq!(loaded.better_grass_mode(), BetterGrassMode::Fast);
+        assert_eq!(
+            loaded.with_option("fov", "90").unwrap().better_grass_mode(),
+            BetterGrassMode::Fast
+        );
+
+        loaded.save(&options);
+        assert!(
+            !fs::read_to_string(&options)
+                .unwrap()
+                .contains("horizonBetterGrass")
+        );
+        assert_eq!(
+            crate::extras::Extras::parse(
+                &fs::read_to_string(dir.join(crate::extras::FILE)).unwrap()
+            )
+            .better_grass,
+            BetterGrassMode::Fast
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_extras_save_keeps_legacy_better_grass_option() {
+        let dir = scratch("better-grass-save-failure");
+        let options = dir.join("options.txt");
+        fs::write(&options, "horizonBetterGrass:\"off\"\n").unwrap();
+        fs::create_dir(dir.join(crate::extras::FILE)).unwrap();
+
+        let loaded = Settings::load(&options);
+        loaded.save(&options);
+
+        assert!(
+            fs::read_to_string(&options)
+                .unwrap()
+                .contains("horizonBetterGrass:\"off\"")
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1233,6 +1558,92 @@ mod tests {
         }
     }
 
+    /// The High Contrast option is the pack: the Resource Packs screen's commit
+    /// keeps the two in step in both directions, so Accessibility never reads
+    /// on while the pack's textures are not loaded (or the other way round).
+    #[test]
+    fn the_high_contrast_option_follows_the_pack_list() {
+        let mut s = Settings {
+            high_contrast: true,
+            resource_packs: vec!["vanilla".into(), "high_contrast".into()],
+            ..Settings::default()
+        };
+        s.set_resource_packs(vec!["vanilla".into()]);
+        assert!(!s.high_contrast);
+        assert_eq!(s.resource_packs, ["vanilla"]);
+        s.set_resource_packs(vec!["vanilla".into(), "high_contrast".into()]);
+        assert!(s.high_contrast);
+        let saved = Settings::parse(&s.serialize());
+        assert!(saved.high_contrast);
+
+        // The option drives the pack, as the Accessibility switch does.
+        let mut s = Settings {
+            high_contrast: true,
+            ..Settings::default()
+        };
+        assert!(s.sync_high_contrast_pack());
+        assert_eq!(s.resource_packs, ["high_contrast"]);
+        s.high_contrast = false;
+        assert!(s.sync_high_contrast_pack());
+        assert!(s.resource_packs.is_empty());
+        assert!(!s.sync_high_contrast_pack());
+    }
+
+    #[test]
+    fn with_option_keeps_runtime_only_state() {
+        let s = Settings {
+            startup_api: crate::graphics::GraphicsApi::Vulkan,
+            fullbright_held: true,
+            running_pack: Some("shiny".into()),
+            packs_override_leaves: Some(true),
+            ..Settings::default()
+        };
+        let next = s.with_option("chatColors", "false").unwrap();
+        assert!(!next.chat_colors);
+        assert_eq!(next.startup_api, crate::graphics::GraphicsApi::Vulkan);
+        assert!(next.fullbright_held);
+        assert_eq!(next.running_pack.as_deref(), Some("shiny"));
+        assert_eq!(next.packs_override_leaves, Some(true));
+    }
+
+    /// A scaled slider's step survives a save: the typed `f32` (`step / k`) must
+    /// be snapped before writing, or the validator's truncation drops a step
+    /// whenever the `f32` sits just below the exact decimal (`0.35f32 * 20` is
+    /// `6.9999…` and used to save back as `0.30`).
+    #[test]
+    fn scaled_slider_steps_survive_a_save() {
+        for step in 0..=40 {
+            let s = Settings {
+                chunk_fade: step as f32 / 20.0,
+                ..Settings::default()
+            };
+            let back = Settings::parse(&s.serialize());
+            assert_eq!(back.chunk_fade, s.chunk_fade, "chunk fade step {step}");
+        }
+        for step in 5..=100 {
+            let s = Settings {
+                notification_display_time: step as f32 / 10.0,
+                ..Settings::default()
+            };
+            let back = Settings::parse(&s.serialize());
+            assert_eq!(
+                back.notification_display_time, s.notification_display_time,
+                "notification step {step}"
+            );
+        }
+        for step in 2..=20 {
+            let s = Settings {
+                entity_distance: step as f32 / 4.0,
+                ..Settings::default()
+            };
+            let back = Settings::parse(&s.serialize());
+            assert_eq!(
+                back.entity_distance, s.entity_distance,
+                "entity step {step}"
+            );
+        }
+    }
+
     #[test]
     fn round_trips_vanilla_options_txt() {
         let text = "version:4000\nfov:0.5\nrenderDistance:16\nmaxFps:260\nrenderClouds:\"fast\"\nkey_key.jump:key.keyboard.j\nsoundCategory_music:0.25\nresourcePacks:[\"vanilla\",\"file/x.zip\"]\nlang:fr_fr\nsomeFutureOption:42\n";
@@ -1371,5 +1782,39 @@ mod tests {
         assert_eq!(loaded.horizon.api, GraphicsApi::Vulkan);
         assert_eq!(loaded.startup_api, GraphicsApi::Vulkan);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blocks_category_covers_explosions_fence_gates_and_redstone() {
+        let blocks = super::SOUND_SOURCES
+            .iter()
+            .position(|&name| name == "block")
+            .unwrap();
+        for event in [
+            "entity.generic.explode",
+            "minecraft:entity.generic.explode",
+            "block.fence_gate.open",
+            "minecraft:block.fence_gate.close",
+            "block.cherry_wood_fence_gate.open",
+            "block.lever.click",
+            "block.stone_button.click_on",
+            "block.comparator.click",
+            "block.piston.extend",
+            "block.redstone_torch.burnout",
+        ] {
+            assert_eq!(sound_source(event), blocks, "{event}");
+        }
+        // Explicit Blocks source keeps custom event IDs on the Blocks slider.
+        let mut audio = crate::audio::Audio::silent(
+            &horizon_assets::resource_source::ResourceSource::directory(
+                Path::new("/nonexistent/sp39-audio").to_path_buf(),
+            ),
+        );
+        audio.capture = Some(Vec::new());
+        audio.play_on(blocks, "gates:custom.open", Some([1.0; 3]), 1.0, 1.0);
+        assert_eq!(
+            audio.capture.as_ref().unwrap().first().map(|s| s.source),
+            Some(blocks)
+        );
     }
 }

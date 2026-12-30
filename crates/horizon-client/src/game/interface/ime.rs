@@ -2,7 +2,7 @@
 //! field through the same sinks the keyboard and `horizon-ctl type` use.
 //! The window only asks the OS for an input method while such a field has
 //! focus, so movement keys keep arriving as plain key events.
-use super::{Game, Screen, books::BookScreen};
+use super::{Game, Screen, books::BookScreen, editor_overlay::EditorOverlay};
 use horizon_client::{
     hud::HudBatch,
     preedit::{self, PreeditEvent},
@@ -31,8 +31,9 @@ impl Game<'_> {
             // `title_edit` types into it).
             return title.has_caret_field() || title.focused_field().is_some();
         }
-        if self.sign_edit.is_some() || matches!(self.book, Some(BookScreen::Edit { .. })) {
-            return true;
+        if let Some(editor) = self.active_editor_overlay() {
+            return editor == EditorOverlay::Sign
+                || matches!(self.book, Some(BookScreen::Edit { .. }));
         }
         match self.screen {
             Screen::Chat | Screen::CommandBlock | Screen::Social => true,
@@ -85,13 +86,16 @@ impl Game<'_> {
         let event = PreeditEvent::from_winit(text, cursor);
         // ScreenEvent.Preedit.Pre, then the screen's handler (the focused
         // field takes it), then Preedit.Post when no field did.
-        let shown = event.clone().unwrap_or_default();
-        if self.dispatch_preedit_pre_hook(&shown) {
+        let empty = PreeditEvent::default();
+        let shown = event.as_ref().unwrap_or(&empty);
+        if self.dispatch_preedit_pre_hook(shown) {
             return;
         }
-        preedit::set_preedit(event.filter(|_| taken));
-        if !taken {
-            self.dispatch_preedit_post_hook(&shown);
+        if taken {
+            preedit::set_preedit(event);
+        } else {
+            preedit::set_preedit(None);
+            self.dispatch_preedit_post_hook(shown);
         }
     }
 
@@ -139,6 +143,7 @@ impl Game<'_> {
             #[cfg(any(target_os = "android", target_os = "ios"))]
             {
                 self.caret_row = None;
+                self.touch_tap = None;
             }
             return;
         };
@@ -150,6 +155,7 @@ impl Game<'_> {
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
             self.caret_row = Some([f64::from(y), f64::from(y + height)]);
+            self.keyboard_after_tap(f64::from(scale));
         }
         let area = [x, y, width, height];
         if self.ime_area == Some(area) {
@@ -163,6 +169,30 @@ impl Game<'_> {
                 winit::dpi::PhysicalSize::new(width as u32, height as u32),
             );
             self.ime_area = Some(area);
+        }
+    }
+
+    /// Meridian: what the last tap means for the phone's keyboard, judged with the caret this
+    /// frame drew (the tap may have moved the focus): on the focused field (`tap_on_field`) the
+    /// keyboard opens; anywhere else it goes away. Chat and command blocks keep it: a tap there
+    /// picks a suggestion or a link, and Back closes the screen.
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    fn keyboard_after_tap(&mut self, scale: f64) {
+        let (Some((y, screen)), Some([top, bottom])) = (self.touch_tap.take(), self.caret_row)
+        else {
+            return;
+        };
+        let page = matches!(self.book, Some(BookScreen::Edit { signing: false, .. }));
+        if screen == self.key_screen() && tap_on_field(y, [top, bottom], page.then_some(scale)) {
+            self.show_keyboard();
+        } else if self.ime_allowed
+            && !matches!(self.screen, Screen::Chat | Screen::CommandBlock)
+            && let Some(window) = &self.window
+        {
+            window.set_ime_allowed(false);
+            self.ime_allowed = false;
+            self.ime_area = None;
+            preedit::reset();
         }
     }
 
@@ -199,10 +229,8 @@ impl Game<'_> {
         }
         if self.title_input_active() {
             self.title_edit(Some(text), false);
-        } else if self.book.is_some() {
-            self.book_input(None, Some(text));
-        } else if self.sign_edit.is_some() {
-            self.sign_input(None, Some(text));
+        } else if let Some(editor) = self.active_editor_overlay() {
+            self.editor_input(editor, None, Some(text));
         } else {
             match self.screen {
                 Screen::Chat => self.chat_type(text),
@@ -223,5 +251,30 @@ impl Game<'_> {
                 _ => {}
             }
         }
+    }
+}
+
+/// Whether a tap at height `y` is on the focused field: within a line's height of its caret line
+/// `top..bottom`, or anywhere on a book's page (`book`: the GUI scale), which is one field however
+/// little is written on it.
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+fn tap_on_field(y: f64, [top, bottom]: [f64; 2], book: Option<f64>) -> bool {
+    let slack = bottom - top;
+    book.is_some_and(|scale| (32.0 * scale..158.0 * scale).contains(&y))
+        || (top - slack..=bottom + slack).contains(&y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tap_in_the_middle_of_an_empty_book_page_is_on_the_field() {
+        // The caret of an empty page sits on its first line (GUI y 31 to 41, scale 2).
+        let first_line = [62.0, 82.0];
+        assert!(tap_on_field(190.0, first_line, Some(2.0)));
+        assert!(!tap_on_field(190.0, first_line, None));
+        assert!(tap_on_field(95.0, first_line, None));
+        assert!(!tap_on_field(330.0, first_line, Some(2.0)));
     }
 }

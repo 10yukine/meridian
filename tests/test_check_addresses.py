@@ -8,6 +8,7 @@ import unittest
 from unittest import mock
 
 from tools import check_addresses, merge_base
+from tests.environment import patched_environment
 
 
 def strings(source):
@@ -74,7 +75,7 @@ class CheckTests(unittest.TestCase):
     def test_home_vanilla_not_addresses_and_allowed_pass(self):
         found = [("crates/horizon-addresses/src/lib.rs", "cosmetics.playhorizon.dev"),
                  ("crates/horizon-client-render/src/skins.rs", "textures.minecraft.net"),
-                 ("crates/horizon-client-render/src/bluemap_detect.rs", "ddns.net"),
+                 ("crates/horizon-friends/src/portmap.rs", "ddns.net"),
                  ("crates/horizon-telemetry/src/lib.rs", "telemetry.playhorizon.dev")]
         self.assertEqual(self.run_check(found), ([], []))
 
@@ -128,9 +129,8 @@ class UpstreamRestorationTests(unittest.TestCase):
         self.git("merge", "-q", "--no-edit", "upstream")
         for patch in (mock.patch.object(check_addresses, "ROOT", self.root),
                       mock.patch.object(merge_base, "ROOT", self.root),
-                      mock.patch.dict(os.environ, {"HORIZON_UPSTREAM_URL": str(remote)})):
-            patch.start()
-            self.addCleanup(patch.stop)
+                      patched_environment({"HORIZON_UPSTREAM_URL": str(remote)})):
+            self.enterContext(patch)
 
     def git(self, *args):
         return subprocess.run(["git", *args], cwd=self.root, check=True,

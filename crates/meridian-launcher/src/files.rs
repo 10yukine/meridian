@@ -11,6 +11,9 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 pub const MAX_UNPACKED_BYTES: u64 = 512 * 1024 * 1024;
 /// Maximum size for imported pack ZIPs (512 MiB).
 pub const MAX_PACK_BYTES: u64 = 512 * 1024 * 1024;
+/// The limit for a world the player picks in the launcher: an exported world can be gigabytes and
+/// must import again. A world another app sends keeps [`MAX_PACK_BYTES`].
+pub const MAX_WORLD_BYTES: u64 = 8 << 30;
 /// Maximum size for an imported touch layout JSON file (2 MiB).
 pub const MAX_TOUCH_LAYOUT_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -35,6 +38,40 @@ pub fn read_staged_name(name_path: &Path, fallback: &str) -> String {
         .map(|s| s.trim().chars().take(MAX_DISPLAY_NAME).collect::<String>())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| fallback.to_owned())
+}
+
+/// Takes the file opened with or shared to Meridian (the activity's `pending-open.bin` and its
+/// `.name`) over to names only the launcher uses, so a later share keeps its own file and gets its
+/// own question. Returns (file, name file), or None when nothing waits.
+pub fn take_shared_file(root: &Path) -> Option<Result<(PathBuf, PathBuf), String>> {
+    let shared = root.join("pending-open.bin");
+    if !shared.is_file() {
+        return None;
+    }
+    let (file, name) = (root.join("opening.bin"), root.join("opening.name"));
+    let _ = fs::remove_file(&name);
+    if let Err(e) = fs::rename(&shared, &file) {
+        let _ = fs::remove_file(&shared);
+        return Some(Err(format!("Could not read the shared file: {e}")));
+    }
+    let _ = fs::rename(root.join("pending-open.bin.name"), &name);
+    Some(Ok((file, name)))
+}
+
+/// Removes what [`take_shared_file`] took: cancelled, refused, or left by a closed launcher.
+/// A share still waiting is not touched.
+pub fn drop_opened_file(root: &Path) {
+    let _ = fs::remove_file(root.join("opening.bin"));
+    let _ = fs::remove_file(root.join("opening.name"));
+}
+
+/// A world folder's name without what an earlier export's file name added around it.
+fn export_name(folder: &str) -> &str {
+    let name = folder.trim_start_matches("meridian-world-");
+    match name.rsplit_once('-') {
+        Some((head, secs)) if secs.len() == 10 && secs.bytes().all(|b| b.is_ascii_digit()) => head,
+        _ => name,
+    }
 }
 
 fn slugify(name: &str, fallback: &str) -> String {
@@ -214,17 +251,31 @@ pub(crate) fn copy_zip_atomically(zip_path: &Path, dest: &Path) -> Result<(), St
     })
 }
 
-/// Validates and extracts a world ZIP (`<= 512 MiB` unpacked) into `<profile_home>/saves/<folder>/`.
+/// A world import unpacks into `.import-<16 hex digits>` in the profile's folder.
+const IMPORT_STAGING: &str = ".import-";
+
+/// Whether `name` is exactly what [`import_world`] calls its staging folder.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn is_import_staging(name: &str) -> bool {
+    name.strip_prefix(IMPORT_STAGING).is_some_and(|hex| {
+        hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// Validates and extracts a world ZIP (`<= max_bytes`, packed and unpacked) into
+/// `<profile_home>/saves/<folder>/`.
 pub fn import_world(
     zip_path: &Path,
     profile_home: &Path,
     display_name: &str,
+    max_bytes: u64,
 ) -> Result<String, String> {
+    let mib = max_bytes >> 20;
     // The activity copies one byte past its limit, so a bigger file reads as too big here
     // rather than as a cut-off, invalid ZIP.
     let size = fs::metadata(zip_path).map_err(|e| format!("Could not read world ZIP: {e}"))?;
-    if size.len() > MAX_PACK_BYTES {
-        return Err("World ZIP is larger than 512 MiB.".into());
+    if size.len() > max_bytes {
+        return Err(format!("World ZIP is larger than {mib} MiB."));
     }
     let file = File::open(zip_path).map_err(|e| format!("Could not open world ZIP: {e}"))?;
     let mut archive =
@@ -246,8 +297,8 @@ pub fn import_world(
             total_unpacked = total_unpacked
                 .checked_add(entry.size())
                 .ok_or_else(|| "World ZIP is too large to unpack.".to_owned())?;
-            if total_unpacked > MAX_UNPACKED_BYTES {
-                return Err("World ZIP unpacks to more than 512 MiB.".into());
+            if total_unpacked > max_bytes {
+                return Err(format!("World ZIP unpacks to more than {mib} MiB."));
             }
             if parts.len() == 1 && parts[0] == "level.dat" {
                 root_level_dat = true;
@@ -280,9 +331,11 @@ pub fn import_world(
     };
     let saves_dir = profile_home.join("saves");
     fs::create_dir_all(&saves_dir).map_err(|e| format!("Could not create saves folder: {e}"))?;
-    // Staging folders an interrupted import left behind (imports run one at a time).
-    for stale in fs::read_dir(&saves_dir).into_iter().flatten().flatten() {
-        if stale.file_name().to_string_lossy().starts_with(".import-") {
+    // Staging folders an interrupted import left behind (imports run one at a time). They stay
+    // outside `saves`: the game would list a half-unpacked world there, and a played one must not
+    // be deleted. So older `saves/.import-*` folders are left alone.
+    for stale in fs::read_dir(profile_home).into_iter().flatten().flatten() {
+        if stale.file_name().to_string_lossy().starts_with(IMPORT_STAGING) {
             let _ = fs::remove_dir_all(stale.path());
         }
     }
@@ -295,7 +348,7 @@ pub fn import_world(
 
     let mut nonce = [0u8; 8];
     let _ = getrandom::fill(&mut nonce);
-    let staging = saves_dir.join(format!(".import-{:016x}", u64::from_ne_bytes(nonce)));
+    let staging = profile_home.join(format!("{IMPORT_STAGING}{:016x}", u64::from_ne_bytes(nonce)));
     fs::create_dir_all(&staging).map_err(|e| format!("Could not stage world import: {e}"))?;
 
     let extract_res = (|| -> Result<(), String> {
@@ -333,15 +386,15 @@ pub fn import_world(
                     fs::create_dir_all(parent)
                         .map_err(|e| format!("Could not create folder: {e}"))?;
                 }
-                let remaining = MAX_UNPACKED_BYTES.saturating_sub(written_bytes);
+                let remaining = max_bytes.saturating_sub(written_bytes);
                 let mut dst = File::create(&out_path)
                     .map_err(|e| format!("Could not write world file: {e}"))?;
                 let mut limited = (&mut entry).take(remaining + 1);
                 let copied = io::copy(&mut limited, &mut dst)
                     .map_err(|e| format!("Could not unpack world file: {e}"))?;
                 written_bytes = written_bytes.saturating_add(copied);
-                if written_bytes > MAX_UNPACKED_BYTES {
-                    return Err("World ZIP unpacks to more than 512 MiB.".into());
+                if written_bytes > max_bytes {
+                    return Err(format!("World ZIP unpacks to more than {mib} MiB."));
                 }
             }
         }
@@ -588,7 +641,8 @@ fn prune_world_exports(dir: &Path, keep: usize) {
 }
 
 /// Zips `<profile_home>/saves/<world_folder>` atomically to
-/// `<root>/exports/meridian-world-<slug>-<unix_secs>.zip`.
+/// `<root>/exports/meridian-world-<slug>-<unix_secs>.zip`. A name that is no world but one of
+/// `backups/<name>.zip` is copied there as it is.
 pub fn export_world(
     root: &Path,
     profile_home: &Path,
@@ -604,17 +658,25 @@ pub fn export_world(
     }
     let saves_dir = profile_home.join("saves");
     let world_dir = saves_dir.join(world_folder);
-    let canon_saves = saves_dir
-        .canonicalize()
-        .map_err(|e| format!("Could not access saves folder: {e}"))?;
-    let canon_world = world_dir
-        .canonicalize()
-        .map_err(|e| format!("Could not access world folder: {e}"))?;
-    if canon_world.parent() != Some(canon_saves.as_path())
-        || !canon_world.join("level.dat").is_file()
-    {
-        return Err("Selected folder is not a valid Minecraft world.".into());
-    }
+    let backup = profile_home.join("backups").join(format!("{world_folder}.zip"));
+    let is_backup = !world_dir.join("level.dat").is_file()
+        && fs::symlink_metadata(&backup).is_ok_and(|meta| meta.is_file());
+    let canon_world = if is_backup {
+        None
+    } else {
+        let canon_saves = saves_dir
+            .canonicalize()
+            .map_err(|e| format!("Could not access saves folder: {e}"))?;
+        let canon_world = world_dir
+            .canonicalize()
+            .map_err(|e| format!("Could not access world folder: {e}"))?;
+        if canon_world.parent() != Some(canon_saves.as_path())
+            || !canon_world.join("level.dat").is_file()
+        {
+            return Err("Selected folder is not a valid Minecraft world.".into());
+        }
+        Some(canon_world)
+    };
 
     let exports_dir = root.join("exports");
     fs::create_dir_all(&exports_dir)
@@ -624,15 +686,18 @@ pub fn export_world(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let slug = slugify(world_folder, "world");
+    let slug = slugify(export_name(world_folder), "world");
     let dest = exports_dir.join(format!("meridian-world-{slug}-{secs}.zip"));
     let part = exports_dir.join(format!("meridian-world-{slug}-{secs}.zip.part"));
 
     let write_res = (|| -> io::Result<()> {
+        let Some(canon_world) = &canon_world else {
+            return fs::copy(&backup, &part).map(drop);
+        };
         let file = File::create(&part)?;
         let mut writer = ZipWriter::new(file);
         let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-        zip_dir_recursive(&mut writer, &canon_world, &slug, options)?;
+        zip_dir_recursive(&mut writer, canon_world, &slug, options)?;
         writer.finish()?;
         Ok(())
     })();
@@ -1152,14 +1217,13 @@ pub fn classify_staged_file(
     )
 }
 
-/// Lists valid world folder names under `<profile_home>/saves/`, newest modified first.
+/// Lists what Export World offers: valid world folder names under `<profile_home>/saves/`,
+/// newest modified first, then the names of the ZIPs in `backups/` (an upgrade's among them),
+/// latest name first.
 pub fn list_worlds(profile_home: &Path) -> Vec<String> {
     let saves = profile_home.join("saves");
-    let Ok(entries) = fs::read_dir(&saves) else {
-        return Vec::new();
-    };
     let mut worlds: Vec<(SystemTime, String)> = Vec::new();
-    for entry in entries.flatten() {
+    for entry in fs::read_dir(&saves).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') {
             continue;
@@ -1175,7 +1239,19 @@ pub fn list_worlds(profile_home: &Path) -> Vec<String> {
         }
     }
     worlds.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    worlds.into_iter().map(|(_, name)| name).collect()
+    let mut names: Vec<String> = worlds.into_iter().map(|(_, name)| name).collect();
+    let mut backups: Vec<String> = fs::read_dir(profile_home.join("backups"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|ty| ty.is_file()))
+        .filter_map(|entry| Some(entry.file_name().to_str()?.strip_suffix(".zip")?.to_owned()))
+        .filter(|name| !name.starts_with('.') && !names.contains(name))
+        .collect();
+    // A backup's name starts with when it was made.
+    backups.sort_by(|a, b| b.cmp(a));
+    names.append(&mut backups);
+    names
 }
 
 #[cfg(test)]
@@ -1203,19 +1279,41 @@ mod tests {
     }
 
     #[test]
+    fn world_backups_are_listed_after_the_worlds_and_export_as_they_are() {
+        let root = scratch();
+        let profile = root.join("profiles/p");
+        let backups = profile.join("backups");
+        fs::create_dir_all(&backups).unwrap();
+        let name = "2026-12-27_10-00-00_World";
+        fs::write(backups.join(format!("{name}.zip")), b"the backup").unwrap();
+        fs::write(backups.join("notes.txt"), b"not a backup").unwrap();
+        // Without a saves folder too.
+        assert_eq!(list_worlds(&profile), [name]);
+        let exported = export_world(&root, &profile, name).unwrap();
+        assert_eq!(fs::read(exported).unwrap(), b"the backup");
+
+        fs::create_dir_all(profile.join("saves/World")).unwrap();
+        fs::write(profile.join("saves/World/level.dat"), b"x").unwrap();
+        assert_eq!(list_worlds(&profile), ["World", name]);
+        assert!(export_world(&root, &profile, "notes").is_err());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn rejects_zip_slip_and_missing_level_dat() {
         let root = scratch();
         let bad_zip = root.join("slip.zip");
         make_zip(&bad_zip, &[("../evil.txt", b"no"), ("level.dat", b"x")]);
-        assert!(import_world(&bad_zip, &root, "Evil").is_err());
+        assert!(import_world(&bad_zip, &root, "Evil", MAX_PACK_BYTES).is_err());
 
         let backslash_zip = root.join("bs.zip");
         make_zip(&backslash_zip, &[("a\\level.dat", b"x")]);
-        assert!(import_world(&backslash_zip, &root, "Bs").is_err());
+        assert!(import_world(&backslash_zip, &root, "Bs", MAX_PACK_BYTES).is_err());
 
         let no_level = root.join("empty.zip");
         make_zip(&no_level, &[("readme.txt", b"hello")]);
-        assert!(import_world(&no_level, &root, "Empty").is_err());
+        assert!(import_world(&no_level, &root, "Empty", MAX_PACK_BYTES).is_err());
 
         fs::remove_dir_all(root).unwrap();
     }
@@ -1249,11 +1347,18 @@ mod tests {
         assert_eq!(left, ["meridian-world-a-3.zip", "other.txt"]);
 
         let profile = root.join("profile");
-        fs::create_dir_all(profile.join("saves/.import-0123/region")).unwrap();
+        fs::create_dir_all(profile.join(".import-0123/region")).unwrap();
+        // Left in `saves` by an older build: the player may have played it since.
+        fs::create_dir_all(profile.join("saves/.import-4567")).unwrap();
+        fs::write(profile.join("saves/.import-4567/level.dat"), b"played").unwrap();
         let zip = root.join("w.zip");
         make_zip(&zip, &[("level.dat", b"x")]);
-        import_world(&zip, &profile, "W.zip").unwrap();
-        assert!(!profile.join("saves/.import-0123").exists());
+        import_world(&zip, &profile, "W.zip", MAX_PACK_BYTES).unwrap();
+        assert!(!profile.join(".import-0123").exists());
+        assert!(profile.join("saves/.import-4567/level.dat").is_file());
+        // The limit is the caller's: the packed file and what it unpacks to.
+        let small = import_world(&zip, &profile, "W.zip", 1).unwrap_err();
+        assert!(small.contains("larger than"), "{small}");
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1268,6 +1373,9 @@ mod tests {
 
         assert_eq!(list_worlds(&profile), vec!["My World".to_string()]);
         assert!(export_world(&root, &profile, "../outside").is_err());
+        // A world that came from an export doesn't get the prefix and the time twice.
+        assert_eq!(export_name("meridian-world-my-world-1700000000"), "my-world");
+        assert_eq!(export_name("My World-2"), "My World-2");
 
         let exported = export_world(&root, &profile, "My World").unwrap();
         assert!(exported.is_file());
@@ -1280,7 +1388,7 @@ mod tests {
         );
 
         let profile2 = root.join("profile2");
-        let imported = import_world(&exported, &profile2, "Imported World.zip").unwrap();
+        let imported = import_world(&exported, &profile2, "Imported World.zip", MAX_PACK_BYTES).unwrap();
         assert_eq!(imported, "imported-world");
         assert_eq!(
             fs::read(profile2.join("saves/imported-world/level.dat")).unwrap(),
@@ -1292,6 +1400,26 @@ mod tests {
         );
         assert_eq!(list_worlds(&profile2), vec!["imported-world".to_string()]);
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_later_share_waits_for_its_own_question() {
+        let root = scratch();
+        assert!(take_shared_file(&root).is_none());
+        fs::write(root.join("pending-open.bin"), b"first").unwrap();
+        // The activity writes the name beside the file it stages.
+        fs::write(root.join("pending-open.bin.name"), b"first.zip").unwrap();
+        let (file, name) = take_shared_file(&root).unwrap().unwrap();
+        fs::write(root.join("pending-open.bin"), b"second").unwrap();
+        fs::write(root.join("pending-open.bin.name"), b"second.zip").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"first");
+        assert_eq!(read_staged_name(&name, "x"), "first.zip");
+        drop_opened_file(&root);
+        assert!(!file.exists() && !name.exists());
+        let (file, name) = take_shared_file(&root).unwrap().unwrap();
+        assert_eq!(fs::read(file).unwrap(), b"second");
+        assert_eq!(read_staged_name(&name, "x"), "second.zip");
         fs::remove_dir_all(root).unwrap();
     }
 

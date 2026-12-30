@@ -1,6 +1,13 @@
 //! The hand-off between the launcher and the game (`docs/launcher-spec.md`, "Hand-off"): each
 //! switch is a fresh process, which `launch.json` in the app's folder tells what to play.
-use crate::{GameSession, VANILLA, valid_offline_name};
+mod named_vanilla;
+#[cfg(test)]
+pub(crate) use named_vanilla::Scratch as NamedVanillaTestRoot;
+#[cfg(not(target_os = "android"))]
+pub(crate) use named_vanilla::ANDROID_BUILTINS as SHIPPED_MODS;
+pub use named_vanilla::{check_named_vanilla_launch, renew_named_vanilla_mods, stored_named_vanilla};
+
+use crate::{GameSession, VANILLA, engines, valid_offline_name};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -53,7 +60,23 @@ pub(crate) fn builtin_mod_ids(root: &Path) -> std::collections::BTreeSet<String>
 /// `horizon-mods/` folder when missing or updated, and switches newly seen built-in mods on
 /// unless the player already turned them off (`mod.<id>:false`).
 pub fn seed_builtin_mods(root: &Path, profile_home: &Path) {
-    let sources = horizon_mod_package::find(&root.join(BUILTIN_MODS_DIR));
+    seed_builtin_packages(root, profile_home, false);
+}
+
+/// A named Vanilla owner never receives non-shipped candidates from the common seed directory.
+pub fn seed_named_vanilla_mods(root: &Path, profile_home: &Path) {
+    seed_builtin_packages(root, profile_home, true);
+}
+
+fn seed_builtin_packages(root: &Path, profile_home: &Path, shipped_only: bool) {
+    if shipped_only && !fs::symlink_metadata(root.join(BUILTIN_MODS_DIR)).is_ok_and(|meta| meta.is_dir()) {
+        return;
+    }
+    let sources: Vec<_> = horizon_mod_package::find(&root.join(BUILTIN_MODS_DIR)).into_iter()
+        .filter(|path| !shipped_only || (path.file_name().and_then(|n| n.to_str())
+            .is_some_and(|name| named_vanilla::ANDROID_BUILTINS.contains(&name))
+            && fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())))
+        .collect();
     if sources.is_empty() {
         return;
     }
@@ -79,9 +102,15 @@ pub fn seed_builtin_mods(root: &Path, profile_home: &Path) {
             continue;
         }
         if is_hidden_builtin_mod(&manifest.id) {
-            if !list.enabled.contains(&manifest.id) || list.disabled.contains(&manifest.id) {
-                list.enabled.insert(manifest.id.clone());
-                list.disabled.remove(&manifest.id);
+            // Bedrock's display is for touch screens: a PC keeps Java's.
+            let (on, off) = if cfg!(windows) {
+                (&mut list.disabled, &mut list.enabled)
+            } else {
+                (&mut list.enabled, &mut list.disabled)
+            };
+            if !on.contains(&manifest.id) || off.contains(&manifest.id) {
+                on.insert(manifest.id.clone());
+                off.remove(&manifest.id);
                 list_changed = true;
             }
         } else if !list.enabled.contains(&manifest.id) && !list.disabled.contains(&manifest.id) {
@@ -104,11 +133,24 @@ pub fn seed_builtin_mods(root: &Path, profile_home: &Path) {
 pub struct Launch {
     /// The profile's id: its folder ([`crate::profile_dir`]) is the game folder.
     pub profile: String,
+    /// Named Vanilla must boot the shipped Android library, not a profile's custom build.
+    #[serde(default, skip_serializing_if = "not_vanilla_only")]
+    pub vanilla_only: bool,
+    /// The Minecraft version the profile plays. Android's Java reads it to load that engine.
+    #[serde(default = "engines::main_game", skip_serializing_if = "is_main")]
+    pub game: String,
     /// The offline account's name; an online account's comes with its session.
     pub name: Option<String>,
     /// An online account: its session waits in [`session_file`].
     pub session: bool,
+    /// An online account playing without a connection: its profile's UUID, so its worlds know
+    /// it. Only with `name` and without a session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
 }
+
+fn not_vanilla_only(value: &bool) -> bool { !value }
+fn is_main(game: &str) -> bool { engines::is_main(game) }
 
 /// What the game process needs from the launcher: its folder and environment.
 pub struct GameEnv {
@@ -120,17 +162,30 @@ pub struct GameEnv {
 /// The hand-off for `launch`: set these on the game's process (Android sets them on itself, a PC
 /// on the `Command` it spawns).
 pub fn game_env(root: &Path, launch: &Launch) -> GameEnv {
+    game_env_with_args(root, launch, &game_args(root))
+}
+
+/// Reuse the same arguments a guarded Android entry just validated, without a second file read.
+pub fn game_env_with_args(root: &Path, launch: &Launch, args: &[String]) -> GameEnv {
     let mut vars: Vec<(&'static str, std::ffi::OsString)> = vec![
         ("HORIZON_HOME", root.into()),
-        ("HORIZON_RESOURCES", resources_dir(root).into()),
+        ("HORIZON_RESOURCES", engines::resources_dir(root, &launch.game).into()),
     ];
     if launch.session {
         vars.push(("HORIZON_SESSION_FILE", session_file(root).into()));
     }
     if let Some(name) = &launch.name {
         vars.push(("HORIZON_PLAYER_NAME", name.into()));
-        // The skin this offline name chose on the launcher's Skins page.
-        if let Some((skin, slim)) = offline_skin(root, name) {
+        let skin = match &launch.uuid {
+            // The account's own kept skin, never the one an offline account of this name chose.
+            Some(uuid) => {
+                vars.push(("HORIZON_PLAYER_UUID", uuid.into()));
+                account_skin(root, uuid)
+            }
+            // The skin this offline name chose on the launcher's Skins page.
+            None => offline_skin(root, name),
+        };
+        if let Some((skin, slim)) = skin {
             vars.push(("HORIZON_OFFLINE_SKIN", skin.into()));
             vars.push((
                 "HORIZON_OFFLINE_SKIN_MODEL",
@@ -139,7 +194,6 @@ pub fn game_env(root: &Path, launch: &Launch) -> GameEnv {
         }
     }
     // The game's arguments from Settings.
-    let args = game_args(root);
     if !args.is_empty() {
         vars.push(("HORIZON_EXTRA_ARGS", args.join("
 ").into()));
@@ -163,17 +217,39 @@ pub fn session_file(root: &Path) -> PathBuf {
     root.join(SESSION)
 }
 
-/// The prepared resources, which every profile's game shares.
+/// The main engine's prepared resources, which the launcher itself reads.
 pub fn resources_dir(root: &Path) -> PathBuf {
-    horizon_prepare::resources_dir(root, horizon_core::VANILLA_VERSION, None)
+    engines::resources_dir(root, engines::MAIN)
 }
 
 /// Removes what only preparing used and the next preparation rebuilds without a download: the
 /// data generator's output (its reports sit beside the resources), leftover per-exporter scratch
 /// folders/worker logs, and, for every Minecraft version, the preparer's copies of the jars and
 /// libraries (imported again from the download cache). Worlds, accounts, settings and the
-/// prepared resources stay.
-pub fn drop_prepare_scratch(root: &Path) {
+/// prepared resources stay. Every engine's under `home`.
+pub fn drop_prepare_scratch(home: &Path) {
+    drop_scratch(home);
+    let mut freed = vec![home.join(".local/java25"), home.join(LAUNCHER_CACHE)];
+    for engine in &engines::ENGINES {
+        let root = engines::root(home, engine.game);
+        freed.push(root.join(".local/launcher-downloads"));
+        // Another engine's scratch only once it is ready: until then it may be preparing.
+        if engine.game != engines::MAIN && engines::ready(home, engine.game) {
+            drop_scratch(&root);
+        }
+    }
+    // What a [`free_install_cache`] cut short (the app closed) left to delete.
+    for dir in freed {
+        let dir = dir.with_extension(FREEING);
+        if let Err(e) = fs::remove_dir_all(&dir)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            eprintln!("Meridian: {} not removed: {e}", dir.display());
+        }
+    }
+}
+
+fn drop_scratch(root: &Path) {
     let local = root.join(".local");
     let mut scratch = vec![
         local.join("datagen"),
@@ -192,8 +268,6 @@ pub fn drop_prepare_scratch(root: &Path) {
         local.join("horizon-client-structures"),
         local.join("mob-data"),
     ];
-    // What a [`free_install_cache`] cut short (the app closed) left to delete.
-    scratch.extend(install_cache(root).map(|dir| dir.with_extension(FREEING)));
     if let Ok(versions) = fs::read_dir(local.join("minecraft")) {
         for version in versions.flatten() {
             scratch.extend(["jars", "libraries"].map(|dir| version.path().join(dir)));
@@ -220,12 +294,21 @@ pub fn drop_prepare_scratch(root: &Path) {
 
 const FREEING: &str = "freeing";
 
-/// What only installing the game uses and playing never reads: Mojang's downloads (every
-/// version's) and the Java that prepares them. Installing or repairing the game downloads them
-/// again; the prepared resources, worlds, profiles and settings are elsewhere.
-fn install_cache(root: &Path) -> [PathBuf; 2] {
-    let local = root.join(".local");
-    [local.join("launcher-downloads"), local.join("java25")]
+/// The folder under the launcher's root for [`horizon_core::disk_cache`].
+pub const LAUNCHER_CACHE: &str = "launcher-cache";
+
+/// What only installing the game uses and playing never reads: each engine's downloads from
+/// Mojang and the Java that prepares them; and the launcher's kept pictures and lists. Each is
+/// downloaded again when needed; the prepared resources, worlds, profiles and settings are
+/// elsewhere. An engine's
+/// downloads stay until its music and languages are in: they need the version's index.
+fn install_cache(home: &Path) -> Vec<PathBuf> {
+    engines::ENGINES
+        .iter()
+        .filter(|engine| engines::later_done(home, engine.game))
+        .map(|engine| engines::root(home, engine.game).join(".local/launcher-downloads"))
+        .chain([home.join(".local/java25"), home.join(LAUNCHER_CACHE)])
+        .collect()
 }
 
 /// The bytes [`free_install_cache`] would free. Walks thousands of files: call off the UI thread.
@@ -301,11 +384,29 @@ pub fn take(root: &Path) -> Option<Launch> {
         .filter(|launch| {
             (launch.profile == VANILLA || crate::real::profiles::safe_id(&launch.profile))
                 && launch.name.as_deref().is_none_or(valid_offline_name)
+                && launch.uuid.as_deref().is_none_or(|uuid| {
+                    !launch.session
+                        && launch.name.is_some()
+                        && crate::real::canonical_profile_uuid(uuid).as_deref() == Some(uuid)
+                })
         });
     if !launch.as_ref().is_some_and(|launch| launch.session) {
         let _ = remove(&session_file(root));
     }
     launch
+}
+
+/// The skin a Microsoft account wears on the Skins page (`skins/microsoft-<uuid>/`), and whether
+/// its arms are slim. None for an account that keeps none there (Ely.by).
+fn account_skin(root: &Path, uuid: &str) -> Option<(PathBuf, bool)> {
+    let dir = root.join("skins").join(format!("microsoft-{uuid}"));
+    let meta = fs::read(dir.join("slots.json")).ok()?;
+    let meta: serde_json::Value = serde_json::from_slice(&meta).ok()?;
+    let worn = meta["worn"].as_u64().filter(|slot| *slot < 6)?;
+    let slim = meta["slots"][worn as usize].as_bool()?;
+    let skin = dir.join(format!("slot-{worn}.png"));
+    crate::decode_picked_skin(fs::read(&skin).ok()?).ok()?;
+    Some((skin, slim))
 }
 
 /// The skins offline accounts chose on Skins: `<name>.classic.png` or `<name>.slim.png`.
@@ -400,6 +501,20 @@ pub(crate) fn save_game_args(root: &Path, text: &str) -> Result<(), String> {
 }
 
 const RUNNING: &str = "launch-running";
+const REFUSED: &str = "launch-refused.txt";
+
+/// The game didn't start, for a reason the player should read: the next launcher shows it.
+pub fn refuse(root: &Path, reason: &str) -> io::Result<()> {
+    fs::write(root.join(REFUSED), reason)
+}
+
+/// Why the last game didn't start, if it was refused; asking forgets it.
+pub fn take_refusal(root: &Path) -> Option<String> {
+    let path = root.join(REFUSED);
+    let reason = fs::read_to_string(&path).ok()?;
+    fs::remove_file(&path).ok()?;
+    Some(reason)
+}
 
 /// This install of the app: the folder Android unpacked its library to, new with every install
 /// or update (empty off Android).
@@ -490,9 +605,12 @@ mod tests {
                 .map(|(_, v)| v.clone())
         };
         let offline = Launch {
+            vanilla_only: false,
+            game: engines::main_game(),
             profile: "my-pack".into(),
             name: Some("Steve".into()),
             session: false,
+            uuid: None,
         };
         let env = game_env(&root, &offline);
         assert_eq!(env.dir, root.join("profiles").join("my-pack"));
@@ -518,9 +636,12 @@ mod tests {
         );
 
         let online = Launch {
+            vanilla_only: false,
+            game: engines::main_game(),
             profile: VANILLA.into(),
             name: None,
             session: true,
+            uuid: None,
         };
         let env = game_env(&root, &online);
         assert_eq!(env.dir, root);
@@ -530,21 +651,90 @@ mod tests {
     }
 
     #[test]
+    fn an_account_without_a_connection_keeps_its_uuid_and_its_worn_skin() {
+        const UUID: &str = "069a79f4-44e9-4726-a5be-fca90e38aaf5";
+        let root = scratch();
+        let get = |env: &GameEnv, key: &str| {
+            env.vars
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.clone())
+        };
+        let launch = |uuid: &str, name: Option<&str>, session: bool| Launch {
+            vanilla_only: false,
+            game: engines::main_game(),
+            profile: VANILLA.into(),
+            name: name.map(str::to_owned),
+            session,
+            uuid: Some(uuid.into()),
+        };
+        let account = launch(UUID, Some("Alex"), false);
+        // The skin an offline account of the same name chose is not this account's.
+        let other = root.join(SKINS).join("Alex.slim.png");
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        fs::write(&other, b"png").unwrap();
+        let env = game_env(&root, &account);
+        assert_eq!(get(&env, "HORIZON_PLAYER_UUID"), Some(UUID.into()));
+        assert_eq!(get(&env, "HORIZON_PLAYER_NAME"), Some("Alex".into()));
+        assert_eq!(get(&env, "HORIZON_SESSION_FILE"), None);
+        assert_eq!(get(&env, "HORIZON_OFFLINE_SKIN"), None);
+
+        let dir = root.join("skins").join(format!("microsoft-{UUID}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("slots.json"), r#"{"slots":[null,false],"worn":1}"#).unwrap();
+        let mut png = Vec::new();
+        let mut encoder = png::Encoder::new(&mut png, 64, 64);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&[255; 64 * 64 * 4])
+            .unwrap();
+        fs::write(dir.join("slot-1.png"), png).unwrap();
+        let env = game_env(&root, &account);
+        assert_eq!(
+            get(&env, "HORIZON_OFFLINE_SKIN"),
+            Some(dir.join("slot-1.png").into_os_string())
+        );
+        assert_eq!(get(&env, "HORIZON_OFFLINE_SKIN_MODEL"), Some("classic".into()));
+
+        write(&root, &account, None).unwrap();
+        assert_eq!(take(&root), Some(account));
+        for bad in [
+            launch("../saves", Some("Alex"), false),
+            launch("069a79f444e94726a5befca90e38aaf5", Some("Alex"), false),
+            launch(UUID, None, false),
+            launch(UUID, Some("Alex"), true),
+        ] {
+            write(&root, &bad, None).unwrap();
+            assert_eq!(take(&root), None, "{bad:?}");
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn a_launch_is_taken_once_and_a_bad_one_never() {
         let root = scratch();
         let offline = Launch {
+            vanilla_only: false,
+            game: engines::main_game(),
             profile: VANILLA.into(),
             name: Some("Steve".into()),
             session: false,
+            uuid: None,
         };
         write(&root, &offline, None).unwrap();
         assert_eq!(take(&root), Some(offline));
         assert_eq!(take(&root), None);
 
         let online = Launch {
+            vanilla_only: false,
+            game: engines::main_game(),
             profile: "my-pack".into(),
             name: None,
             session: true,
+            uuid: None,
         };
         write(&root, &online, Some(&GameSession(r#"{"name":"Alex"}"#.into()))).unwrap();
         assert_eq!(take(&root), Some(online));
@@ -553,9 +743,12 @@ mod tests {
 
         for profile in ["../saves", "Bad Name", ""] {
             let bad = Launch {
+                vanilla_only: false,
+                game: engines::main_game(),
                 profile: profile.into(),
                 name: None,
                 session: true,
+                uuid: None,
             };
             write(&root, &bad, Some(&GameSession("{}".into()))).unwrap();
             assert_eq!(take(&root), None, "{profile}");
@@ -659,6 +852,7 @@ mod tests {
             ".local/launcher-downloads/assets/objects/ab/abcd",
             ".local/launcher-downloads/versions/26.3/26.3.jar",
             ".local/java25/lib/modules",
+            "launcher-cache/0123456789abcdef",
         ];
         let kept = [
             ".local/horizon-client/26.3/horizon-resources.json",
@@ -671,7 +865,24 @@ mod tests {
         ];
         cache.iter().for_each(|path| file(path, 1000));
         kept.iter().for_each(|path| file(path, 7));
-        assert_eq!(install_cache_size(&root), 3000);
+        // Until the music and languages are in, the downloads stay: only Java and the kept
+        // pictures and lists can go.
+        assert_eq!(install_cache_size(&root), 2000);
+        file(&format!(".local/horizon-client/{}/later-assets.done", engines::MAIN), 0);
+        assert_eq!(install_cache_size(&root), 4000);
+        // Each engine's downloads are judged by its own marker.
+        let other = engines::other().game;
+        let theirs = engines::root(&root, other).join(".local/launcher-downloads/index");
+        fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+        fs::write(&theirs, [0; 500]).unwrap();
+        assert_eq!(install_cache_size(&root), 4000);
+        free_install_cache(&root).unwrap();
+        assert!(theirs.is_file());
+        cache.iter().for_each(|path| file(path, 1000));
+        let marker = engines::resources_dir(&root, other).join("later-assets.done");
+        fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        fs::write(marker, []).unwrap();
+        assert_eq!(install_cache_size(&root), 4500);
 
         free_install_cache(&root).unwrap();
         assert_eq!(install_cache_size(&root), 0);
@@ -763,5 +974,34 @@ mod tests {
         seed_builtin_mods(&root, &profile);
         assert_eq!(fs::read(&target).unwrap(), updated);
         let _ = fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(test)]
+mod game_tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_launch_is_told_once() {
+        let root = NamedVanillaTestRoot::new();
+        assert_eq!(take_refusal(root.path()), None);
+        refuse(root.path(), "No.").unwrap();
+        assert_eq!(take_refusal(root.path()).as_deref(), Some("No."));
+        assert_eq!(take_refusal(root.path()), None);
+    }
+
+    #[test]
+    fn a_launch_without_a_game_is_the_main_one_and_only_another_is_written() {
+        let old: Launch =
+            serde_json::from_str(r#"{"profile":"vanilla","name":null,"session":false}"#).unwrap();
+        assert_eq!(old.game, engines::MAIN);
+        assert!(!serde_json::to_string(&old).unwrap().contains("game"));
+        let other = engines::other().game;
+        let launch = Launch { game: other.into(), ..old };
+        assert!(serde_json::to_string(&launch).unwrap().contains("\"game\""));
+        let root = Path::new("home");
+        let resources = game_env_with_args(root, &launch, &[])
+            .vars.into_iter().find(|(key, _)| *key == "HORIZON_RESOURCES").unwrap().1;
+        assert_eq!(PathBuf::from(resources), engines::resources_dir(root, other));
     }
 }

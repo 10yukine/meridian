@@ -33,6 +33,23 @@ Release builds follow Minecraft's EULA: they download the game, and make offline
 
 When `CARGO_TARGET_DIR` is set, both builds use that target directory for native builds and default APK output.
 
+Release packaging removes debug sections from a staged copy of the NDK C++ runtime. It verifies that the runtime's program headers, mapped data, and dynamic symbols are unchanged. To test the staged library and its stored 16 KiB-aligned ZIP entry without compiling or signing an APK:
+
+```powershell
+pwsh -File packaging/android/tests/Test-CxxRuntime.ps1
+```
+
+## Two Minecraft versions in one APK
+
+This branch builds the launcher and the 26.3 engine. The 26.4.1 engine is the `meridian-android` library of the [`minecraft-26.4.1`](https://github.com/10yukine/meridian/tree/minecraft-26.4.1) branch. Build it in a checkout of that branch, then pass it to the script here:
+
+```powershell
+cargo ndk -t arm64-v8a -P 26 build -p meridian-android --profile release
+pwsh -File packaging/android/Build-Apk.ps1 -EngineLibraryPath <that checkout>/target/aarch64-linux-android/release/libmeridian.so
+```
+
+Without `-EngineLibraryPath`, the APK plays 26.3 only.
+
 ## Prepare game files on the PC
 
 Prepare from your own installation of the Minecraft version pinned by `research-lock.json` and the matching server JAR. Point `$minecraft` at your Java Edition installation and `$serverJar` at the pinned server JAR on this PC.

@@ -128,6 +128,8 @@ pub fn import_json(json: &str) -> Result<ImportResult, String> {
     }
 
     let mode = settings.mode.index();
+    // Only the buttons the file has.
+    settings.keys[mode].clear();
     let mut explicit_attack_or_use = false;
     for ctrl in &flat {
         let Some(place) = control_placement(ctrl) else {
