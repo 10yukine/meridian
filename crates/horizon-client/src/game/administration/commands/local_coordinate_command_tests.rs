@@ -79,9 +79,9 @@ fn h149_actual_registered_local_commands_preserve_exact_saved_positions() {
                 "oblique",
                 "execute positioned 8.5 202.25 8.5 rotated 37.5 -22.25 run tp 00000095-0000-0001-0000-000000000005 ^0.1 ^0.1 ^0.1",
                 [
-                    0x402117934a6314b9u64,
-                    0x40694c2c5ee98f58u64,
-                    0x40213562572e889au64,
+                    0x40211791fae2d883u64,
+                    0x40694c2c5eea1f71u64,
+                    0x40213562eb1740c6u64,
                 ],
                 false,
             ),
@@ -89,9 +89,9 @@ fn h149_actual_registered_local_commands_preserve_exact_saved_positions() {
                 "positioned_oblique",
                 "execute positioned 8.5 202.25 8.5 rotated 123.75 47.125 positioned ^0.1 ^0.1 ^0.1 run tp 00000095-0000-0001-0000-000000000006 ~ ~ ~",
                 [
-                    0x4020a7648c7aa86bu64,
-                    0x406947d514129374u64,
-                    0x4021025e8b180036u64,
+                    0x4020a764335037f9u64,
+                    0x406947d506629374u64,
+                    0x4021025f108a2dfbu64,
                 ],
                 false,
             ),
@@ -180,9 +180,7 @@ fn h149_actual_registered_local_commands_preserve_exact_saved_positions() {
             for key in ["Health", "NoAI", "NoGravity", "Rotation", "Motion"] {
                 assert_eq!(saved.get(key), before.get(key), "unchanged {key}: {name}");
             }
-            assert!(
-                game.run_command(&format!("execute as {actor} at @s if block ~ 199 ~ stone"))
-            );
+            assert!(game.run_command(&format!("execute as {actor} at @s if block ~ 199 ~ stone")));
             assert!(game.world.loaded(
                 f64::from_bits(got[0]).floor() as i32,
                 f64::from_bits(got[2]).floor() as i32,

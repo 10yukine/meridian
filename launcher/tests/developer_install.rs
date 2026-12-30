@@ -57,7 +57,7 @@ fn instance_status_and_runtime_keep_developer_provenance() {
         }
         for command in [
             backend::client_command(tag),
-            backend::server_command(tag, home.path()),
+            backend::server_command(tag, home.path()).unwrap(),
         ] {
             assert!(command
                 .get_envs()
@@ -66,5 +66,4 @@ fn instance_status_and_runtime_keep_developer_provenance() {
         }
     }
     assert!(developer_install::instance_status("v2026.11.10", true).is_none());
-    assert!(!backend::select_after_update(Some(developer), &[]));
 }

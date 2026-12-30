@@ -18,12 +18,16 @@ horizon-game = { path = "../horizon-game", default-features = false, features = 
 horizon-client = { path = "../horizon-client", default-features = false }
 horizon-client-render = { path = "../horizon-client-render" }
 horizon-guest-stack = { path = "../horizon-guest-stack" }
+horizon-inventory = { path = "../../extras/mods/inventory" }
 horizon-mod-wasm = { path = "../horizon-mod-wasm" }
 horizon-protocol = { path = "../horizon-protocol", default-features = false }
 jni = "0.21"
 libc = "0.2"
 winit = { version = "0.30.13", features = ["android-native-activity"] }
 zip = { version = "9.1.3", default-features = false, features = ["deflate"] }
+
+[features]
+offline-qa = ["horizon-client/offline-qa"]
 
 [lints]
 workspace = true

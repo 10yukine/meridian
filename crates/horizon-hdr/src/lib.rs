@@ -3,6 +3,7 @@
 //! without it a compositor may clip or tone-map everything above 1.0 (80 nits)
 //! of an scRGB swapchain.
 
+pub mod vulkan_interop;
 #[cfg(target_os = "linux")]
 pub mod wayland;
 
@@ -47,6 +48,26 @@ pub fn open_vulkan_device(
     Some(unsafe { adapter.create_device_from_hal(open, desc) })
 }
 
+/// The most draws one indirect multi-draw may hold on this Vulkan adapter and still be one
+/// command: `maxDrawIndirectCount` with the `multiDrawIndirect` feature, 0 without it. Past that,
+/// or without it, wgpu-hal issues one `vkCmdDrawIndexedIndirect` per draw
+/// (`third_party/wgpu-hal/src/vulkan/command.rs`), and wgpu reports neither. `None` off Vulkan.
+#[cfg(not(target_os = "macos"))]
+pub fn vulkan_multi_draw_limit(adapter: &wgpu::Adapter) -> Option<u32> {
+    use wgpu::hal::api::Vulkan;
+    // Safety: only read from here; dropped before wgpu takes the adapter back.
+    let hal = unsafe { adapter.as_hal::<Vulkan>() }?;
+    let instance = hal.shared_instance().raw_instance();
+    let device = hal.raw_physical_device();
+    // Safety: the adapter's own physical device on its own instance.
+    if unsafe { instance.get_physical_device_features(device) }.multi_draw_indirect == 0 {
+        return Some(0);
+    }
+    // Safety: as above.
+    let limits = unsafe { instance.get_physical_device_properties(device) }.limits;
+    Some(limits.max_draw_indirect_count)
+}
+
 /// wgpu's opt-in to its `EXPERIMENTAL_*` features, which the crates that forbid unsafe code
 /// can't give: hardware ray queries (`gfx/rt/query.rs`) and hardware mesh shaders
 /// (`gfx/mesh_shader.rs`), asked for only when the player turns them on.
@@ -54,6 +75,45 @@ pub fn experimental_features() -> wgpu::ExperimentalFeatures {
     // Safety: wgpu warns that its experimental features may have bugs that reach undefined
     // behaviour through safe calls. Horizon accepts that only on explicit request.
     unsafe { wgpu::ExperimentalFeatures::enabled() }
+}
+
+/// While this is held, Metal compiles shaders on every core. On its own it keeps to a few compilers
+/// at a time (two on a 20-thread iMac Pro) and leaves the rest to the app. That suits a game in
+/// play, but a first start waits for a few hundred shaders before the window shows anything. Hold it
+/// only while there is nothing to draw, and one at a time: a GPU has a single switch for this, and the
+/// first guard to go turns it off. Does nothing before macOS 13.3 or on another system.
+#[must_use = "Metal goes back to a few compilers when this is dropped"]
+pub struct CompileOnAllCores(Option<wgpu::Device>);
+impl CompileOnAllCores {
+    pub fn new(device: &wgpu::Device) -> Self {
+        Self(maximize_compilation(device, true).then(|| device.clone()))
+    }
+}
+impl Drop for CompileOnAllCores {
+    fn drop(&mut self) {
+        if let Some(device) = &self.0 {
+            maximize_compilation(device, false);
+        }
+    }
+}
+
+/// Sets `MTLDevice.shouldMaximizeConcurrentCompilation`, and says whether there is one to set.
+#[cfg(target_os = "macos")]
+fn maximize_compilation(device: &wgpu::Device, on: bool) -> bool {
+    use objc2_metal::MTLDevice as _;
+    if !objc2::available!(macos = 13.3) {
+        return false;
+    }
+    // Safety: wgpu keeps the device alive while this guard lives, and only the switch is set.
+    let Some(hal) = (unsafe { device.as_hal::<wgpu::hal::api::Metal>() }) else {
+        return false;
+    };
+    hal.raw_device().setShouldMaximizeConcurrentCompilation(on);
+    true
+}
+#[cfg(not(target_os = "macos"))]
+fn maximize_compilation(_: &wgpu::Device, _: bool) -> bool {
+    false
 }
 
 /// Tells the compositor, through `VK_EXT_hdr_metadata`, that the swapchain's
@@ -105,6 +165,26 @@ fn metadata(peak: f32, black: f32) -> ash::vk::HdrMetadataEXT<'static> {
         // Unknown (CTA-861.3): the game can't know a frame's average ahead of it, and
         // sky or snow can average above paper white; a display may dim against a low one.
         .max_frame_average_light_level(0.0)
+}
+
+/// Creates an empty driver-managed [`wgpu::PipelineCache`] when `device` supports
+/// `PIPELINE_CACHE`. Safe because `data: None` passes no untrusted serialized cache bytes.
+pub fn empty_pipeline_cache(
+    device: &wgpu::Device,
+    label: Option<&str>,
+) -> Option<wgpu::PipelineCache> {
+    if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
+        return None;
+    }
+    // Safety: `data: None` with `fallback: true` allocates a fresh driver-managed cache
+    // without loading any untrusted bytes.
+    Some(unsafe {
+        device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+            label,
+            data: None,
+            fallback: true,
+        })
+    })
 }
 
 #[cfg(all(test, not(target_os = "macos")))]

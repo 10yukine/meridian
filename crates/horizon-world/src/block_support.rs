@@ -72,8 +72,8 @@ use {
 /// Cached branch of BlockState.isFaceSturdy. Dynamic support-shape selection
 /// stays explicit as None, even when a context-free approximation looks obvious.
 pub struct CachedBlockSupportRegistry<'r> {
-    shapes: CachedCollisionRegistry<'r>,
-    states: Vec<Option<[u8; 3]>>,
+    pub(crate) shapes: CachedCollisionRegistry<'r>,
+    pub(crate) states: Vec<Option<[u8; 3]>>,
 }
 impl<'r> CachedBlockSupportRegistry<'r> {
     pub fn from_nbt(tag: &Tag, registry: &'r BlockRegistry) -> io::Result<Self> {
@@ -96,24 +96,7 @@ impl<'r> CachedBlockSupportRegistry<'r> {
             let flags = if let Some(flags) = cache.get(&identity) {
                 *flags
             } else {
-                let mut flags = [0; 3];
-                for direction in Direction::ALL {
-                    // Not kept on the shape: only these flags are.
-                    let face = shape
-                        .face_shape_transient(direction)
-                        .map_err(|e| invalid(e.to_string()))?;
-                    for (i, support) in [SupportType::Full, SupportType::Center, SupportType::Rigid]
-                        .into_iter()
-                        .enumerate()
-                    {
-                        if support
-                            .supported_by(&face)
-                            .map_err(|e| invalid(e.to_string()))?
-                        {
-                            flags[i] |= 1 << direction as u8;
-                        }
-                    }
-                }
+                let flags = sturdy_faces(shape).map_err(|e| invalid(e.to_string()))?;
                 cache.insert(identity, flags);
                 flags
             };
@@ -151,12 +134,32 @@ impl<'r> CachedBlockSupportRegistry<'r> {
     }
 }
 
+/// The faces of a support shape that give full, centre and rigid support, one bit a [`Direction`]
+/// each: what `BlockStateBase.Cache` keeps for `isFaceSturdy`.
+pub fn sturdy_faces(shape: &VoxelShape) -> Result<[u8; 3], ShapeError> {
+    let mut flags = [0; 3];
+    for direction in Direction::ALL {
+        // Not kept on the shape: only these flags are.
+        let face = shape.face_shape_transient(direction)?;
+        for (flags, support) in
+            flags
+                .iter_mut()
+                .zip([SupportType::Full, SupportType::Center, SupportType::Rigid])
+        {
+            if support.supported_by(&face)? {
+                *flags |= 1 << direction as u8;
+            }
+        }
+    }
+    Ok(flags)
+}
+
 use crate::dynamic_support::{DynamicSupport, DynamicSupportError, DynamicSupportWorld};
 /// Unified cached/dynamic support dispatch. Block-entity queries remain owned by
 /// the world, including the moving-piston entity's collision calculation.
 pub struct BlockSupportRegistry<'r> {
-    cached: CachedBlockSupportRegistry<'r>,
-    dynamic: HashMap<BlockStateId, DynamicSupport>,
+    pub(crate) cached: CachedBlockSupportRegistry<'r>,
+    pub(crate) dynamic: HashMap<BlockStateId, DynamicSupport>,
 }
 #[derive(Debug)]
 pub enum SupportQueryError<E> {
@@ -179,13 +182,17 @@ impl<'r> BlockSupportRegistry<'r> {
         Self::from_table(BlockTable::check(tag, registry, "support")?)
     }
     pub fn from_table(table: BlockTable<'_, 'r>) -> io::Result<Self> {
-        let registry = table.registry();
-        let cached = CachedBlockSupportRegistry::from_table(table)?;
+        Self::from_cached(CachedBlockSupportRegistry::from_table(table)?)
+    }
+    /// The cached faces, with the states they leave out (`cached_shape`
+    /// `None`) answered by their dynamic support.
+    pub(crate) fn from_cached(cached: CachedBlockSupportRegistry<'r>) -> io::Result<Self> {
+        let registry = cached.registry();
         let mut dynamic = HashMap::new();
         for id in 0..registry.len() {
             let id = BlockStateId(id as u32);
             if cached.cached_shape(id)?.is_none()
-                && let Some(behavior) = DynamicSupport::from_state(registry.state(id).unwrap())?
+                && let Some(behavior) = DynamicSupport::of(registry, id)?
             {
                 dynamic.insert(id, behavior);
             }

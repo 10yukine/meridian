@@ -17,6 +17,7 @@ use horizon_client_render::{
     android_runtime::{self, active_input},
     touch,
 };
+use winit::event::MouseButton;
 
 impl Game<'_> {
     /// The touch controls are drawn only while a finger is the device in charge: a controller
@@ -130,8 +131,6 @@ impl Game<'_> {
             .held()
             .is_some_and(|stack| touch::projectile_crosshair(&stack.item));
         self.pad.touch.hold_uses_item = self.touch_item_held_use();
-        // A break is instant in creative, so a hold waits longer there.
-        self.pad.touch.creative = self.instabuild();
     }
 
     /// Lets go of a latched sneak (the pad's toggle or the keyboard's), as Bedrock does when
@@ -189,7 +188,9 @@ impl Game<'_> {
         if !actions.is_empty() {
             self.touch_actions(actions);
         }
-        // What the controls show: Bedrock's swim, fly and dismount buttons, a held sneak.
+        // What the controls show: Bedrock's swim, fly and dismount buttons, a held sneak, and in
+        // creative its pick button (a break is instant there, so a hold waits longer too).
+        self.pad.touch.creative = self.instabuild();
         // Creative flight starting: a crouch latched on the ground would sink the player.
         if self.player.as_ref().is_some_and(|p| p.flying) && !self.pad.touch.vertical_movement {
             self.touch_stand_up();
@@ -218,6 +219,18 @@ impl Game<'_> {
         } else {
             self.pad.touch_use_since = None;
         }
+        if self.pad.touch.take_pick()
+            && self.screen == Screen::Playing
+            && !self.screen_over_playing()
+            && !self.spectator()
+        {
+            // Now, while the finger still aims, not on a server's next tick.
+            if self.remote.is_some() {
+                self.remote_pick();
+            } else {
+                self.mouse_mapping_click(MouseButton::Middle);
+            }
+        }
         if let Some(held_use) = self.pad.touch.take_tap() {
             if self.entity_targeted() && self.using.is_none() && self.screen == Screen::Playing {
                 // The attack lands now, never as a held button: a mob gone by the next tick
@@ -230,11 +243,14 @@ impl Game<'_> {
             } else if !held_use {
                 // A block placed, or the hand used; an item with a use waits for a hold.
                 state.triggers[0] = 1.0;
-            } else if self.remote.is_some() {
-                // That item's tap punches the air: the arm swings, at nothing.
-                self.remote_swing_packet();
             } else {
-                self.swing_arm();
+                // That item's tap punches the air: the arm swings, at nothing.
+                let animation = self.attack_animation();
+                if self.remote.is_some() {
+                    self.remote_swing_packet(animation);
+                } else {
+                    self.swing_hand(self.hand, animation);
+                }
             }
         }
         // A shield in either hand goes up while the player crouches, as on Bedrock, and its

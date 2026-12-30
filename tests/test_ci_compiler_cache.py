@@ -32,7 +32,7 @@ class CompilerCacheTests(unittest.TestCase):
                 (str(bin_dir / "clippy-driver"),
                  ["/toolchain/rustc", "--crate-name", "workspace", "--cfg", 'feature="with spaces"'], False),
                 (str(bin_dir / "clippy-driver"),
-                 ["/toolchain/rustc", "--crate-name", "mod_points_extra", "-C", "incremental=state"], False),
+                 ["/toolchain/rustc", "--crate-name", "mod_points", "-C", "incremental=state"], False),
                 ("/toolchain/rustc", ["--crate-name", "dependency", "--emit=metadata"], True),
                 ("/toolchain/rustc", ["-vV"], True),
             ]:
@@ -45,31 +45,60 @@ class CompilerCacheTests(unittest.TestCase):
                     self.assertEqual(argv, expected)
                     self.assertEqual(incremental, None if cached else "1")
 
-    def test_generated_points_use_cacheable_rustc_and_still_deny_warnings(self):
+    def test_no_sccache_bypass_and_tokenless_gha_backend_fall_back(self):
         with tempfile.TemporaryDirectory() as directory:
-            cache = Path(directory) / "sccache"
+            root = Path(directory)
+            cache = root / "sccache"
             cache.write_text(f"#!{sys.executable}\n"
-                             "import json, os, sys\n"
-                             "print(json.dumps([sys.argv[1:], os.getenv('CARGO_INCREMENTAL')]))\n"
-                             "sys.exit(7)\n")
+                             "import os, sys\n"
+                             "with open(os.environ['CALLS'], 'a') as f: f.write('cache\\n')\n"
+                             "os.execv(sys.argv[1], sys.argv[1:])\n")
+            keys = ["SCCACHE_GHA_ENABLED", "SCCACHE_GHA_VERSION", "SCCACHE_GHA_CACHE_URL",
+                    "SCCACHE_GHA_RUNTIME_TOKEN", "ACTIONS_CACHE_URL", "ACTIONS_RESULTS_URL",
+                    "ACTIONS_RUNTIME_TOKEN"]
+            compiler = root / "rustc"
+            compiler.write_text(f"#!{sys.executable}\n"
+                                "import json, os\n"
+                                "with open(os.environ['CALLS'], 'a') as f: f.write('compiler\\n')\n"
+                                "print(json.dumps({k: os.getenv(k) for k in " + repr(keys) + "}))\n")
             cache.chmod(0o755)
-            env = dict(os.environ, PATH=directory + os.pathsep + os.environ["PATH"],
-                       CARGO_INCREMENTAL="1")
-            for incremental in [["-C", "incremental=state with spaces"],
-                                ["-Cincremental=state with spaces"], []]:
-                with self.subTest(incremental=incremental):
-                    result = subprocess.run(
-                        [WRAPPER, "/toolchain/clippy-driver", "/toolchain/rustc",
-                         "--crate-name", "mod_points", *incremental,
-                         "-C", "debuginfo=1", "--cfg", 'feature="wasm-host"'],
-                        env=env, text=True, capture_output=True, timeout=5,
-                    )
-                    self.assertEqual(result.returncode, 7, result.stderr)
-                    argv, incremental_env = json.loads(result.stdout)
-                    self.assertEqual(argv, ["/toolchain/rustc", "--crate-name", "mod_points",
-                                            "-C", "debuginfo=1", "--cfg", 'feature="wasm-host"',
-                                            "-D", "warnings"])
-                    self.assertIsNone(incremental_env)
+            compiler.chmod(0o755)
+            calls = root / "calls"
+
+            def run(**extra):
+                calls.unlink(missing_ok=True)
+                env = dict(os.environ, PATH=directory + os.pathsep + os.environ["PATH"],
+                           CALLS=str(calls))
+                # Isolate each case from any GHA/sccache vars the test runner inherited.
+                for key in keys + ["HORIZON_NO_SCCACHE"]:
+                    env.pop(key, None)
+                env.update(extra)
+                result = subprocess.run([WRAPPER, compiler], env=env, capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return json.loads(result.stdout), calls.read_text().splitlines()
+
+            for name, extra, expected_calls, gha_version in [
+                ("no_sccache", {"HORIZON_NO_SCCACHE": "1", "SCCACHE_GHA_VERSION": "horizon-sccache-v1"},
+                 ["compiler"], "horizon-sccache-v1"),
+                ("gha_version_without_url_or_token", {"SCCACHE_GHA_VERSION": "horizon-sccache-v1"},
+                 ["cache", "compiler"], None),
+                ("gha_url_without_token",
+                 {"SCCACHE_GHA_ENABLED": "on", "SCCACHE_GHA_CACHE_URL": "https://cache.invalid"},
+                 ["cache", "compiler"], None),
+                ("gha_token_without_url",
+                 {"SCCACHE_GHA_VERSION": "horizon-sccache-v1", "ACTIONS_RUNTIME_TOKEN": "token"},
+                 ["cache", "compiler"], None),
+                ("gha_url_and_token",
+                 {"SCCACHE_GHA_VERSION": "horizon-sccache-v1",
+                  "SCCACHE_GHA_CACHE_URL": "https://cache.invalid", "SCCACHE_GHA_RUNTIME_TOKEN": "token"},
+                 ["cache", "compiler"], "horizon-sccache-v1"),
+            ]:
+                with self.subTest(name=name):
+                    seen, actual_calls = run(**extra)
+                    self.assertEqual(actual_calls, expected_calls)
+                    self.assertEqual(seen["SCCACHE_GHA_VERSION"], gha_version)
+                    if name != "gha_url_and_token":
+                        self.assertIsNone(seen["SCCACHE_GHA_ENABLED"])
 
     def test_cache_errors_retry_then_fall_back_but_compiler_errors_do_not(self):
         with tempfile.TemporaryDirectory() as directory:

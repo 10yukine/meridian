@@ -2,8 +2,6 @@
 #[allow(dead_code)]
 #[path = "fixture/src/block_state_notice.rs"]
 mod fixture;
-#[path = "support/no_hooks.rs"]
-mod no_hooks;
 #[path = "support/block_state_notice.rs"]
 mod support;
 #[path = "../src/test_stack.rs"]
@@ -18,8 +16,7 @@ fn compiled_guest_reads_predicted_like_native() {
             std::env::var("HORIZON_WASM_FIXTURE").expect("build tests/fixture from this tree");
         let std = std::env::var("HORIZON_WASM_STD").expect("build this tree's shared wasm std");
         let path = std::path::Path::new(&path);
-        let mut manifest = Package::read(path).unwrap().manifest;
-        manifest.inject.clear();
+        let manifest = Package::read(path).unwrap().manifest;
         let info = |id: &str| {
             mod_api::PackageInfo::new(
                 id.into(),
@@ -54,10 +51,7 @@ fn compiled_guest_reads_predicted_like_native() {
                     block: &|id| {
                         matches!(
                             id,
-                            "minecraft:stone"
-                                | "minecraft:air"
-                                | "minecraft:water_cauldron"
-                                | "wasm_fixture:part_state"
+                            "minecraft:stone" | "minecraft:air" | "minecraft:water_cauldron"
                         )
                     },
                     item: &|id| matches!(id, "minecraft:paper" | "minecraft:snowball"),

@@ -217,12 +217,15 @@ pub struct Settings {
     pub gyro: bool,
     /// Meridian: how far the view turns for the phone's turn (0.1-3).
     pub gyro_sensitivity: f32,
+    /// Buttons the player added (at most 32).
+    pub custom_buttons: Vec<super::CustomButton>,
 }
 
 /// Meridian: the keys the editor can add as buttons: the letters and F keys no built-in control
 /// already gives (W, A, S, D, E, T, F3 and F5 have theirs). F1 is left out: it hides the HUD, and
 /// the touch controls with it, so its own button couldn't bring them back. Pick isn't a key: it
-/// sends the pick block action ([`super::PICK_BLOCK`]), which is bound to the middle mouse button.
+/// sends the pick block action ([`super::PICK_BLOCK`]), which is bound to the middle mouse button,
+/// or picks what the next tap lands on where there is no crosshair.
 pub const KEYS: [&str; 30] = [
     "B", "C", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "U", "V", "X", "Y",
     "Z", "F2", "F4", "F6", "F7", "F8", "F9", "F10", "F11", "F12", "Pick",
@@ -239,6 +242,12 @@ pub struct KeyButton {
 }
 
 impl KeyButton {
+    /// Bedrock's pick block button, which shows in creative.
+    pub fn pick(mode: Mode) -> Self {
+        let place = if mode == Mode::Dpad { NEW_PICK_DPAD } else { NEW_PICK };
+        Self { key: "Pick".into(), place, toggle: false }
+    }
+
     /// The key's name in [`KEYS`], for a button that holds one.
     pub fn name(&self) -> Option<&'static str> {
         KEYS.iter().copied().find(|k| *k == self.key)
@@ -248,6 +257,10 @@ impl KeyButton {
 /// Meridian: where a new key button lands (the middle) and where the close button starts (the
 /// top right corner, clear of the top row).
 pub const NEW_KEY: Placement = Placement::new(0.5, 0.5, 0.12);
+/// Where Bedrock has its pick block button: beside the joystick, over the hotbar's end.
+pub const NEW_PICK: Placement = Placement::new(0.266, 0.8, 0.14);
+/// The same, clear of the D-pad's right arrow on a tablet too.
+pub const NEW_PICK_DPAD: Placement = Placement::new(0.35, 0.8, 0.14);
 pub const CLOSE: Placement = Placement::new(0.955, 0.08, 0.11);
 
 /// Meridian's factory top-row placement: snug to the top edge (`TOP_ROW_Y`), sized close to
@@ -267,8 +280,8 @@ const fn new_top(x: f32) -> Placement {
 /// Meridian's factory layout. 2: Bedrock's (its two-column action cluster, its D-pad, the top
 /// row as its icons, the inventory on the hotbar). 3: F3 shows in the top row, centred again.
 /// 4: Swap hands joins the top row, centred around 0.50. 5: Top row matches Bedrock's crisp
-/// 18px top edge row (higher, slightly smaller, higher opacity).
-pub const LAYOUT_VERSION: u32 = 5;
+/// 18px top edge row (higher, slightly smaller, higher opacity). 6: the pick block button.
+pub const LAYOUT_VERSION: u32 = 6;
 
 /// The top row's factory x before F3 showed in it (layout version 2), and in version 3.
 const TOP_ROW: [(Control, f32, f32); 5] = [
@@ -361,12 +374,13 @@ impl Default for Settings {
             circle_size: 48.0,
             inventory_on_hotbar: true,
             layout_version: LAYOUT_VERSION,
-            keys: Default::default(),
+            keys: Mode::ALL.map(|mode| vec![KeyButton::pick(mode)]),
             close: [CLOSE; 3],
             vibration: true,
             button_vibration: false,
             gyro: false,
             gyro_sensitivity: 1.0,
+            custom_buttons: Vec::new(),
         }
     }
 }
@@ -392,6 +406,14 @@ impl Settings {
         // and the inventory on the hotbar. The player's other choices stay.
         // ponytail: a layout the player arranged before version 2 is replaced too; keep moved
         // controls if players ask for it.
+        // Version 6: the pick block button joins every scheme that hasn't one.
+        if settings.layout_version < 6 {
+            for (mode, keys) in Mode::ALL.into_iter().zip(&mut settings.keys) {
+                if !keys.iter().any(|k| k.key == "Pick") {
+                    keys.push(KeyButton::pick(mode));
+                }
+            }
+        }
         // Version 3: F3 shows (a player who hid it hides it again), and the factory top row
         // moves to stay centred. Moved buttons and the player's other choices stay.
         if settings.layout_version == 2 {
@@ -449,6 +471,9 @@ impl Settings {
             }
             settings.layout_version = 5;
         }
+        if settings.layout_version == 5 {
+            settings.layout_version = 6;
+        }
         if settings.layout_version < LAYOUT_VERSION {
             let factory = Self::default();
             settings.layouts = factory.layouts;
@@ -503,6 +528,12 @@ impl Settings {
             for k in keys.iter_mut() {
                 k.place.sanitize();
             }
+        }
+        self.custom_buttons.truncate(32);
+        self.custom_buttons
+            .retain(|b| super::CustomButton::valid_token(&b.key));
+        for p in self.custom_buttons.iter_mut().flat_map(|b| &mut b.layouts) {
+            p.sanitize();
         }
         for p in &mut self.close {
             p.sanitize();
@@ -666,9 +697,28 @@ mod tests {
         assert_eq!(read.mode, Mode::Dpad);
         assert!(read.left_handed);
         assert_eq!(read.layouts, Settings::default().layouts);
-        // A file from before key buttons and the close button: none, and the close button's corner.
-        assert!(read.keys.iter().all(Vec::is_empty));
+        // A file from before key buttons and the close button: Pick alone, and the close button's corner.
+        assert_eq!(read.keys, Settings::default().keys);
         assert_eq!(read.close, [CLOSE; 3]);
+    }
+
+    #[test]
+    fn a_version_5_layout_gets_the_pick_button_once_and_a_removed_one_stays_away() {
+        let mut old = Settings { layout_version: 5, ..Settings::default() };
+        let moved = Placement::new(0.4, 0.4, 0.2);
+        old.keys = [vec![], vec![KeyButton { place: moved, ..KeyButton::pick(Mode::Tap) }], vec![]];
+        old.layouts[0][Control::Jump as usize] = moved;
+        let file = temp_file("version5");
+        old.save(&file).unwrap();
+        let mut read = Settings::load(&file);
+        assert_eq!(read.keys[0], [KeyButton::pick(Mode::Crosshair)]);
+        assert_eq!((read.keys[1].len(), read.keys[1][0].place), (1, moved));
+        assert_eq!(read.keys[2], [KeyButton::pick(Mode::Dpad)]);
+        assert_eq!(read.layouts, old.layouts);
+        read.keys[0].clear();
+        read.save(&file).unwrap();
+        assert!(Settings::load(&file).keys[0].is_empty());
+        std::fs::remove_file(&file).unwrap();
     }
 
     #[test]

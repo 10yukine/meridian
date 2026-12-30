@@ -202,6 +202,33 @@ impl Store {
         Ok(())
     }
 
+    /// Metadata-only edit. Leave the selected PNG, the equipped index, other slots
+    /// and other accounts untouched. Only the worn slot stages a local Play choice.
+    pub(super) fn set_model(&self, root: &Path, entry: &Remembered, slot: usize, slim: bool,
+        stage_worn: impl FnOnce(&SkinSlot) -> Result<(), String>) -> Result<(), String> {
+        let key = account_key(entry).ok_or_else(|| "No active account.".to_owned())?;
+        let dir = slot_dir(root, &key);
+        let mut slots = self.get(root, entry, || None);
+        let skin = slots.get_mut(slot).and_then(Option::as_mut)
+            .ok_or_else(|| "No saved skin in this slot.".to_owned())?;
+        let old = skin.slim;
+        if old == slim { return Ok(()); }
+        skin.slim = slim;
+        write_meta(&dir, &slots)?;
+        let skin = slots[slot].as_ref().expect("existing slot");
+        if skin.worn && let Err(reason) = stage_worn(skin) {
+            // Keep disk/cache in agreement when staging fails. Do not claim success.
+            slots[slot].as_mut().unwrap().slim = old;
+            if let Err(rollback) = write_meta(&dir, &slots) {
+                self.remove(&key);
+                return Err(format!("{reason}; model preference rollback failed: {rollback}"));
+            }
+            return Err(reason);
+        }
+        self.0.lock().unwrap().insert(key, slots);
+        Ok(())
+    }
+
     pub(super) fn remove(&self, key: &str) {
         self.0.lock().unwrap().remove(key);
     }
@@ -236,6 +263,37 @@ mod tests {
         assert!(!dir.join(META).exists());
         assert_eq!(fs::read(dir.join("slots.json.bad")).unwrap(), b"{ broken");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn model_edits_survive_restart_preserve_pngs_and_stage_only_the_worn_slot() {
+        let root = std::env::temp_dir().join(format!("meridian-skin-model-{}", std::process::id()));
+        let store = Store::default();
+        let owner = Remembered::Offline { name: "ModelTest".into() };
+        let a = sample_png([20, 40, 60, 255]);
+        let b = sample_png([80, 100, 120, 255]);
+        store.save(&root, &owner, 1, a.clone(), false, || None).unwrap();
+        store.save(&root, &owner, 3, b.clone(), false, || None).unwrap();
+        store.set_model(&root, &owner, 1, true, |_| panic!("not worn")).unwrap();
+        assert!(store.set_model(&root, &owner, 3, true, |_| Err("disk full".into())).is_err());
+        assert!(!Store::default().get(&root, &owner, || None)[3].as_ref().unwrap().slim);
+        let mut calls = 0;
+        store.set_model(&root, &owner, 3, true, |s| {
+            assert_eq!(s.png, b);
+            assert!(s.slim && s.worn);
+            calls += 1;
+            Ok(())
+        }).unwrap();
+        assert_eq!(calls, 1);
+        assert!(store.set_model(&root, &owner, 2, true, |_| panic!("empty")).is_err());
+        let slots = Store::default().get(&root, &owner, || None);
+        let one = slots[1].as_ref().unwrap();
+        let three = slots[3].as_ref().unwrap();
+        assert_eq!(one.png, a);
+        assert_eq!(three.png, b);
+        assert!(one.slim && !one.worn && three.slim && three.worn);
+        assert!(slots[2].is_none());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

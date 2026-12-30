@@ -1,7 +1,7 @@
 //! `LivingEntityRenderer.submit` for an invisible body its viewer still sees.
 use super::{
-    Atlas, Mob, MobData, Part, Species, base_transform, body_color, render_visible,
-    render_with_hidden,
+    Atlas, Mob, MobData, Part, Species, WornArmor, base_transform, render_visible,
+    render_with_hidden, translucent_body_color,
 };
 use crate::mesher::Vertex;
 
@@ -9,8 +9,8 @@ use crate::mesher::Vertex;
 /// team that sees friendly invisibles, so the body it cannot show as visible
 /// draws `forceTransparent`: `RenderTypes.entityTranslucentCull` at `baseColor`
 /// 654311423, `ARGB.multiply`ed with `getModelTint` (`body_color`), and its
-/// layers draw as they would for a visible body.
-#[allow(clippy::too_many_arguments)]
+/// layers draw as on any invisible body: the ones that check `state.isInvisible`
+/// stay hidden ([`super::layers`]).
 pub fn render_seen_invisible(
     m: &Mob,
     alpha: f32,
@@ -18,6 +18,7 @@ pub fn render_seen_invisible(
     atlas: Atlas,
     light: u32,
     data: &MobData,
+    worn: &WornArmor,
     extra: &[(&Part, [f32; 4], u32, u32, bool)],
     hidden: mod_api::HiddenParts,
     parts: Option<&mut Option<mod_api::PosedParts>>,
@@ -27,11 +28,11 @@ pub fn render_seen_invisible(
     // draws its mirrors in the normal render type, not a translucent body.
     if m.species() == Species::Illusioner {
         render_with_hidden(
-            m, alpha, camera, atlas, light, data, extra, hidden, parts, out,
+            m, alpha, camera, atlas, light, data, worn, extra, hidden, parts, out,
         );
         return;
     }
-    let tint = (body_color(m, alpha) & 0x00FF_FFFF) | 0x2600_0000;
+    let tint = translucent_body_color(m, alpha);
     render_visible(
         m,
         alpha,
@@ -39,6 +40,7 @@ pub fn render_seen_invisible(
         atlas,
         light,
         data,
+        worn,
         extra,
         Some(tint),
         hidden,

@@ -1,32 +1,143 @@
 //! Profile tabs, installed content and catalogue browsers.
 
 use super::widgets::{
-    Canvas, HitRect, Tone, draw_button, draw_icon_box, draw_icon_check, draw_icon_chevron_x,
-    draw_icon_trash_button, draw_input_box, draw_m3_switch, draw_plate, draw_segmented,
-    draw_tab_with_tools, format_size, palette, truncate_to_fit, wrap_lines,
+    Canvas, HitRect, Tone, draw_button, draw_icon_chevron_x, draw_plate, format_size, palette,
+    truncate_to_fit, wrap_lines,
+};
+#[cfg(not(target_os = "android"))]
+use super::widgets::{
+    draw_icon_box, draw_icon_check, draw_icon_trash_button, draw_input_box, draw_m3_switch,
+    draw_segmented, draw_tab_with_tools,
 };
 use super::{ButtonId, MobileLauncher, ProfileContent, Route};
-use crate::launcher_backend::{
-    ImportKind, ModInfo, ModSearch, Profile, ProfileMod, VANILLA, i18n::tr,
-};
+use crate::launcher_backend::{ImportKind, ModInfo, Profile, i18n::{tr, trf}};
+#[cfg(not(target_os = "android"))]
+use crate::launcher_backend::{ModSearch, ProfileMod, VANILLA};
 use crate::ui_theme::{self, Face, color};
+#[cfg(not(target_os = "android"))]
 use std::time::Instant;
 
+const MOD_SHEET_LINE: f32 = 20.0;
+
+pub(super) struct PhoneModDetailsBody {
+    pub(super) title: String,
+    meta: String,
+    lines: Vec<String>,
+    source: ModInfo,
+    width: f32,
+    /// The button under the text: its label, and whether it can still be pressed.
+    pub(super) add: Option<(String, bool)>,
+}
+
+impl PhoneModDetailsBody {
+    pub(super) fn new(ui: &Canvas<'_, '_>, info: &ModInfo, inner_width: f32, add: Option<(String, bool)>) -> Self {
+        let description = if info.description.trim().is_empty() {
+            tr("No description available.")
+        } else {
+            &info.description
+        };
+        let meta = match (info.version.trim(), info.size) {
+            ("", 0) => String::new(),
+            ("", size) => format_size(size),
+            (version, 0) => format!("v{version}"),
+            (version, size) => format!("v{version} · {}", format_size(size)),
+        };
+        Self {
+            title: info.name.clone(),
+            meta,
+            lines: wrap_lines(ui.ro(), Face::Regular, 14.0, description, inner_width.max(16.0)),
+            source: info.clone(),
+            width: inner_width,
+            add,
+        }
+    }
+
+    pub(super) fn matches(&self, info: &ModInfo, width: f32, add: &Option<(String, bool)>) -> bool {
+        self.width == width && self.source == *info && self.add == *add
+    }
+
+    fn description_top(&self) -> f32 {
+        if self.meta.is_empty() { 14.0 } else { 43.0 }
+    }
+
+    pub(super) fn height(&self) -> f32 {
+        self.description_top() + self.lines.len() as f32 * MOD_SHEET_LINE + 12.0
+    }
+
+    pub(super) fn draw(&self, ui: &mut Canvas<'_, '_>, frame: super::phone_settings_sheet::Frame, offset: f32) {
+        let r = frame.layout.body;
+        let top = r.y - offset;
+        let start = ui.paint().map(|p| p.batch.vertices.len());
+        if let Some(p) = ui.paint() {
+            if !self.meta.is_empty() && top + 32.0 > r.y {
+                let meta = truncate_to_fit(p, Face::Regular, 13.0, &self.meta, r.w - 8.0);
+                p.text_line(Face::Regular, 13.0, 20.0, r.x, top + 12.0, palette::value(), &meta);
+            }
+            let first = top + self.description_top();
+            for (index, line) in self.lines.iter().enumerate() {
+                let y = first + index as f32 * MOD_SHEET_LINE;
+                if y >= r.bottom() { break; }
+                if y + MOD_SHEET_LINE > r.y {
+                    p.text_line(Face::Regular, 14.0, MOD_SHEET_LINE, r.x, y, palette::text(), line);
+                }
+            }
+        }
+        super::widgets::clip_list_paint(ui, start, r.x, r.y, r.w, r.h);
+    }
+}
+
 impl MobileLauncher {
+    /// What a catalogue mod's details offer: adding it to the active profile, or that it's in there.
+    pub(super) fn details_add(&self, info: &ModInfo) -> Option<(String, bool)> {
+        let id = self.backend.selected_profile();
+        if self.profile_detail || self.backend.profile_kind(&id).is_vanilla() { return None; }
+        let profile = self.backend.profiles().into_iter().find(|p| p.id == id)?;
+        let added = self.backend.mods(&id).iter().any(|m| m.info.id == info.id);
+        let label = if added { "Added to {profile}" } else { "Add to {profile}" };
+        Some((super::trf(label, &[("profile", &profile.name)]), !added))
+    }
+
+    pub(super) fn add_details_mod(&mut self) {
+        let Some(info) = self.mod_details.clone()
+            .filter(|info| self.details_add(info).is_some_and(|(_, open)| open)) else { return };
+        let id = self.backend.selected_profile();
+        if let Err(why) = self.backend.add_mod(&id, &info.id) {
+            self.mod_details = None;
+            self.status_note = Some(why);
+        }
+    }
+
     /// Imports started in a profile tab target the profile shown on that tab.
     pub fn import_profile(&self, kind: ImportKind) -> String {
+        let selected = self.backend.selected_profile();
+        // An incoming file for the active named Vanilla owner never falls through
+        // to another profile. A legacy Mods tab is only a destination when explicit.
+        if kind == ImportKind::Mod && self.backend.profile_is_named_vanilla(&selected)
+            && !(self.route == Route::Mods && self.legacy_mods && !self.browsing)
+        {
+            return selected;
+        }
         if kind == ImportKind::Mod
             || self.route == Route::Mods
                 && matches!(
                     (self.profile_content, kind),
-                    (ProfileContent::Packs, ImportKind::ResourcePack)
+                    (
+                        ProfileContent::Imported,
+                        ImportKind::ResourcePack | ImportKind::ShaderPack
+                    ) | (ProfileContent::Packs, ImportKind::ResourcePack)
                         | (ProfileContent::Shaders, ImportKind::ShaderPack)
                 )
         {
             self.effective_mods_profile_id(&self.backend.profiles())
         } else {
-            self.backend.selected_profile()
+            selected
         }
+    }
+
+    #[doc(hidden)]
+    pub fn blocked_named_vanilla_import(&self, kind: ImportKind, profile: &str) -> bool {
+        matches!(kind, ImportKind::Mod | ImportKind::NativeBundle)
+            && self.backend.profile_is_named_vanilla(profile)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -67,6 +178,7 @@ impl MobileLauncher {
                 &title,
             );
             let meta = format!("v{} · {}", info.version, format_size(info.size));
+            let meta = truncate_to_fit(p, Face::Mono, ui_theme::small(), &meta, inner_w);
             p.text_line(
                 Face::Mono,
                 ui_theme::small(),
@@ -101,6 +213,42 @@ impl MobileLauncher {
         );
     }
 
+    /// The phone's Profiles page: the desktop sidebar's list at phone sizes. A row opens that
+    /// profile's Detail; the header's circles search and add profiles.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_profiles_page(
+        &self,
+        ui: &mut Canvas<'_, '_>,
+        hits: &mut Vec<HitRect>,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        profiles: &[Profile],
+    ) {
+        self.mod_lists.set(None);
+        self.mod_pages.set([1, 1]);
+        // The phone reference compresses the library in short landscape, not in portrait.
+        // Both row sizes still exceed the 44 dp touch minimum.
+        let view = ui.ro();
+        let compact = view.w > view.h && view.w >= 620.0;
+        let list = super::desktop::LibraryList {
+            phone: true,
+            x,
+            w,
+            top: y,
+            bottom: y + h,
+            compact,
+            filters: true,
+            row_h: if compact { 55.0 } else { 77.0 },
+        };
+        self.draw_library_list(ui, hits, profiles, list);
+    }
+}
+
+// The legacy profile-tab + catalogue renderer is not part of the Android binary.
+#[cfg(not(target_os = "android"))]
+impl MobileLauncher {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_mods_view(
         &self,
@@ -133,46 +281,53 @@ impl MobileLauncher {
         };
         let top_btn_h = if ultra_v { 26.0 } else { 30.0 };
 
+        let dialog = self.desktop && self.catalog_open;
         let new_lbl = tr("+ New Profile");
         let new_w = (ui.ro().measure(Face::Medium, ui_theme::sizes().ui, new_lbl) + 24.0)
             .max(124.0)
             .min(iw * 0.45);
         let selector_room = iw - (right_x - ix) - new_w - 10.0;
-        let selector_inline = selector_room >= 172.0;
-        let selector_w = if selector_inline {
-            selector_room.min(pane_w * 0.59)
+        let selector_inline = selector_room >= 252.0;
+        // Wrapped tabs can use the full row when a single pane would squash the labels.
+        let (selector_x, selector_w) = if selector_inline {
+            (right_x, selector_room.min(308.0))
+        } else if pane_w >= 252.0 {
+            (right_x, pane_w.min(300.0))
         } else {
-            pane_w.min(214.0)
+            (ix, iw.min(300.0))
         };
-        let selector_y = if selector_inline {
+        let (selector_x, selector_w) = if dialog {
+            (ix, iw.min(360.0))
+        } else {
+            (selector_x, selector_w)
+        };
+        let selector_y = if dialog || selector_inline {
             cy
         } else {
             cy + top_btn_h + 6.0
         };
-        draw_button(
-            ui,
-            hits,
-            ButtonId::OpenNewProfile,
-            ix + iw - new_w,
-            cy,
-            new_w,
-            top_btn_h,
-            Tone::Secondary,
-            new_lbl,
-        );
+        if !dialog {
+            draw_button(
+                ui,
+                hits,
+                self.new_profile_entry(),
+                ix + iw - new_w,
+                cy,
+                new_w,
+                top_btn_h,
+                Tone::Secondary,
+                new_lbl,
+            );
+        }
         if selector_y + top_btn_h <= y + avail_h {
             draw_segmented(
                 ui,
                 hits,
-                right_x,
+                selector_x,
                 selector_y,
                 selector_w,
                 top_btn_h,
                 &[
-                    (
-                        Some(ButtonId::SelectProfileContent(ProfileContent::Mods)),
-                        tr("Mods"),
-                    ),
                     (
                         Some(ButtonId::SelectProfileContent(ProfileContent::Packs)),
                         tr("Packs"),
@@ -181,189 +336,225 @@ impl MobileLauncher {
                         Some(ButtonId::SelectProfileContent(ProfileContent::Shaders)),
                         tr("Shaders"),
                     ),
+                    (
+                        Some(ButtonId::SelectProfileContent(ProfileContent::Mods)),
+                        tr("Mods"),
+                    ),
+                    (
+                        Some(ButtonId::SelectProfileContent(ProfileContent::Imported)),
+                        tr("Imported"),
+                    ),
                 ],
                 match self.profile_content {
-                    ProfileContent::Mods => 0,
-                    ProfileContent::Packs => 1,
-                    ProfileContent::Shaders => 2,
+                    ProfileContent::Packs => 0,
+                    ProfileContent::Shaders => 1,
+                    ProfileContent::Mods => 2,
+                    ProfileContent::Imported => 3,
                 },
+                self.desktop,
             );
         }
 
         let pid = self.effective_mods_profile_id(profiles);
-        // The tabs keep to one row that a sideways drag scrolls, so the mods below keep their
-        // room. Inline, it stops at the end of the left pane.
-        let view_w = if selector_inline {
-            pane_w
-        } else {
-            iw - new_w - 10.0
-        };
-        let tool_w = top_btn_h;
-        let done_w = 72.0;
-        let field_w = (view_w - done_w - 6.0).clamp(60.0, 200.0);
-        // Always show the profile's display name (not its folder id).
-        let tab_ws: Vec<f32> = profiles
-            .iter()
-            .map(|prof| {
-                // At the size the tab draws its name (a long one ends in an ellipsis).
-                (ui.ro()
-                    .measure(Face::Medium, ui_theme::sizes().ui, &prof.name)
-                    + 26.0)
-                    .clamp(72.0, 180.0)
-            })
-            .collect();
-        let widths: Vec<f32> = profiles
-            .iter()
-            .zip(&tab_ws)
-            .map(|(prof, &cw)| {
-                if self
+        if !dialog {
+            // The tabs keep to one row that a sideways drag scrolls, so the mods below keep their
+            // room. Inline, it stops at the end of the left pane.
+            let view_w = if selector_inline {
+                pane_w
+            } else {
+                iw - new_w - 10.0
+            };
+            let tool_w = top_btn_h;
+            let done_w = 72.0;
+            let field_w = (view_w - done_w - 6.0).clamp(60.0, 200.0);
+            // Always show the profile's display name (not its folder id).
+            let tab_ws: Vec<f32> = profiles
+                .iter()
+                .map(|prof| {
+                    // At the size the tab draws its name (a long one ends in an ellipsis).
+                    let label_w = (ui
+                        .ro()
+                        .measure(Face::Medium, ui_theme::sizes().ui, &prof.name)
+                        + 26.0)
+                        .clamp(72.0, 180.0);
+                    if prof.id == pid && prof.id != VANILLA {
+                        // Keep the icon, rename and delete targets together on the active tab.
+                        label_w.min((view_w - 3.0 * tool_w).max(48.0))
+                    } else {
+                        label_w
+                    }
+                })
+                .collect();
+            let widths: Vec<f32> = profiles
+                .iter()
+                .zip(&tab_ws)
+                .map(|(prof, &cw)| {
+                    if self
+                        .profile_rename
+                        .as_ref()
+                        .is_some_and(|(id, _)| *id == prof.id)
+                    {
+                        field_w + 6.0 + done_w
+                    } else if prof.id == pid && prof.id != VANILLA {
+                        cw + 3.0 * tool_w
+                    } else {
+                        cw
+                    }
+                })
+                .collect();
+            let max = (widths.iter().map(|w| w + 6.0).sum::<f32>() - 6.0 - view_w).max(0.0);
+            let mut scroll = self.tab_scroll.get();
+            // A tab newly shown, opened for its name, or after a strip width change scrolls into view once.
+            let shown = (
+                pid.clone(),
+                self.profile_rename.is_some(),
+                view_w.round() as u32,
+            );
+            if self.tab_revealed.take().as_ref() != Some(&shown)
+                && let Some(i) = profiles.iter().position(|p| p.id == pid)
+            {
+                let left: f32 = widths[..i].iter().map(|w| w + 6.0).sum();
+                scroll = scroll.min(left).max(left + widths[i] - view_w);
+            }
+            let scroll = scroll.clamp(0.0, max);
+            self.tab_scroll.set(scroll);
+            self.tab_revealed.set(Some(shown));
+            self.scroll_max.set(max.ceil() as usize);
+            let (first_hit, first_vertex) =
+                (hits.len(), ui.paint().map(|p| p.batch.vertices.len()));
+            let mut chip_x = ix - scroll;
+            for (i, prof) in profiles.iter().enumerate() {
+                let (at, want) = (chip_x, widths[i]);
+                chip_x += want + 6.0;
+                if at + want <= ix || at >= ix + view_w {
+                    continue;
+                }
+                let chip_x = at;
+                let renaming = self
                     .profile_rename
                     .as_ref()
-                    .is_some_and(|(id, _)| *id == prof.id)
-                {
-                    field_w + 6.0 + done_w
-                } else if prof.id == pid && prof.id != VANILLA {
-                    cw + 2.0 * tool_w
-                } else {
-                    cw
-                }
-            })
-            .collect();
-        let max = (widths.iter().map(|w| w + 6.0).sum::<f32>() - 6.0 - view_w).max(0.0);
-        let mut scroll = self.tab_scroll.get();
-        // A tab newly shown, opened for its name, or after a strip width change scrolls into view once.
-        let shown = (pid.clone(), self.profile_rename.is_some(), view_w.round() as u32);
-        if self.tab_revealed.take().as_ref() != Some(&shown)
-            && let Some(i) = profiles.iter().position(|p| p.id == pid)
-        {
-            let left: f32 = widths[..i].iter().map(|w| w + 6.0).sum();
-            scroll = scroll.min(left).max(left + widths[i] - view_w);
-        }
-        let scroll = scroll.clamp(0.0, max);
-        self.tab_scroll.set(scroll);
-        self.tab_revealed.set(Some(shown));
-        self.scroll_max.set(max.ceil() as usize);
-        let (first_hit, first_vertex) = (hits.len(), ui.paint().map(|p| p.batch.vertices.len()));
-        let mut chip_x = ix - scroll;
-        for (i, prof) in profiles.iter().enumerate() {
-            let (at, want) = (chip_x, widths[i]);
-            chip_x += want + 6.0;
-            if at + want <= ix || at >= ix + view_w {
-                continue;
-            }
-            let chip_x = at;
-            let renaming = self
-                .profile_rename
-                .as_ref()
-                .filter(|(id, _)| *id == prof.id);
-            let cw = tab_ws[i];
-            let label = &truncate_to_fit(
-                ui.ro(),
-                Face::Medium,
-                ui_theme::sizes().ui,
-                &prof.name,
-                cw - 16.0,
-            );
-            // The modded profile shown carries its own tools in its cell: rename and delete.
-            let tools = prof.id == pid && prof.id != VANILLA;
-            // Its name typed in place, and Done: with the keyboard up, this row is what shows.
-            if let Some((_, typed)) = renaming {
-                draw_input_box(
-                    ui,
-                    hits,
-                    ButtonId::FocusRenameInput,
-                    chip_x,
-                    cy,
-                    field_w,
-                    top_btn_h,
-                    "",
-                    typed,
-                    false,
-                    true,
+                    .filter(|(id, _)| *id == prof.id);
+                let cw = tab_ws[i];
+                let label = &truncate_to_fit(
+                    ui.ro(),
+                    Face::Medium,
+                    ui_theme::sizes().ui,
+                    &prof.name,
+                    cw - 16.0,
                 );
-                // The old name, after the caret, until a new one is typed: it stays if none is.
-                if typed.is_empty()
-                    && let Some(p) = ui.paint()
-                {
-                    let hint = truncate_to_fit(
-                        p,
-                        Face::Regular,
-                        ui_theme::sizes().ui,
-                        &prof.name,
-                        field_w - 36.0,
-                    );
-                    p.text_line(
-                        Face::Regular,
-                        ui_theme::sizes().ui,
-                        top_btn_h,
-                        chip_x + 24.0,
+                // The modded profile shown carries its own tools in its cell: rename and delete.
+                let tools = prof.id == pid && prof.id != VANILLA;
+                // Its name typed in place, and Done: with the keyboard up, this row is what shows.
+                if let Some((_, typed)) = renaming {
+                    draw_input_box(
+                        ui,
+                        hits,
+                        ButtonId::FocusRenameInput,
+                        chip_x,
                         cy,
-                        palette::muted(),
-                        &hint,
+                        field_w,
+                        top_btn_h,
+                        "",
+                        typed,
+                        false,
+                        true,
                     );
+                    // The old name, after the caret, until a new one is typed: it stays if none is.
+                    if typed.is_empty()
+                        && let Some(p) = ui.paint()
+                    {
+                        let hint = truncate_to_fit(
+                            p,
+                            Face::Regular,
+                            ui_theme::sizes().ui,
+                            &prof.name,
+                            field_w - 36.0,
+                        );
+                        p.text_line(
+                            Face::Regular,
+                            ui_theme::sizes().ui,
+                            top_btn_h,
+                            chip_x + 24.0,
+                            cy,
+                            palette::muted(),
+                            &hint,
+                        );
+                    }
+                    draw_button(
+                        ui,
+                        hits,
+                        ButtonId::SaveRenameProfile,
+                        chip_x + field_w + 6.0,
+                        cy,
+                        done_w,
+                        top_btn_h,
+                        Tone::Primary,
+                        tr("Done"),
+                    );
+                    continue;
+                }
+                if tools {
+                    let size = top_btn_h - 4.0;
+                    if let Some(p) = ui.paint() {
+                        self.draw_cover(p, &prof.id, chip_x + 2.0, cy + 2.0, size);
+                    }
+                    hits.push(HitRect {
+                        id: ButtonId::EditIcon,
+                        x: chip_x,
+                        y: cy,
+                        w: tool_w,
+                        h: top_btn_h,
+                    });
+                    let chip_x = chip_x + tool_w;
+                    draw_tab_with_tools(
+                        ui,
+                        hits,
+                        ButtonId::ModManagerPickProfile(i),
+                        ButtonId::RenameTabProfile,
+                        ButtonId::DeleteTabProfile,
+                        chip_x,
+                        cy,
+                        cw,
+                        tool_w,
+                        top_btn_h,
+                        label,
+                    );
+                    continue;
                 }
                 draw_button(
                     ui,
                     hits,
-                    ButtonId::SaveRenameProfile,
-                    chip_x + field_w + 6.0,
-                    cy,
-                    done_w,
-                    top_btn_h,
-                    Tone::Primary,
-                    tr("Done"),
-                );
-                continue;
-            }
-            if tools {
-                draw_tab_with_tools(
-                    ui,
-                    hits,
                     ButtonId::ModManagerPickProfile(i),
-                    ButtonId::RenameTabProfile,
-                    ButtonId::DeleteTabProfile,
                     chip_x,
                     cy,
                     cw,
-                    tool_w,
                     top_btn_h,
+                    if prof.id == pid {
+                        Tone::Banner
+                    } else {
+                        Tone::Secondary
+                    },
                     label,
                 );
-                continue;
             }
-            draw_button(
-                ui,
-                hits,
-                ButtonId::ModManagerPickProfile(i),
-                chip_x,
-                cy,
-                cw,
-                top_btn_h,
-                if prof.id == pid {
-                    Tone::Banner
-                } else {
-                    Tone::Secondary
-                },
-                label,
-            );
+            // Tabs past either end are cut at the row's edges, drawing and taps alike.
+            let (x0, x1) = (ix, ix + view_w);
+            if let (Some(start), Some(p)) = (first_vertex, ui.paint()) {
+                let g = |v: f32| (v * p.density).round() / p.batch.scale;
+                let (gx0, gx1, gy0, gy1) = (g(x0), g(x1), g(y), g(y + avail_h));
+                p.batch.clip_since(start, gx0, gy0, gx1, gy1);
+            }
+            let cut: Vec<HitRect> = hits
+                .drain(first_hit..)
+                .filter_map(|mut h| {
+                    let right = (h.x + h.w).min(x1);
+                    h.x = h.x.max(x0);
+                    h.w = right - h.x;
+                    (h.w > 0.0).then_some(h)
+                })
+                .collect();
+            hits.extend(cut);
         }
-        // Tabs past either end are cut at the row's edges, drawing and taps alike.
-        let (x0, x1) = (ix, ix + view_w);
-        if let (Some(start), Some(p)) = (first_vertex, ui.paint()) {
-            let g = |v: f32| (v * p.density).round() / p.batch.scale;
-            let (gx0, gx1, gy0, gy1) = (g(x0), g(x1), g(y), g(y + avail_h));
-            p.batch.clip_since(start, gx0, gy0, gx1, gy1);
-        }
-        let cut: Vec<HitRect> = hits
-            .drain(first_hit..)
-            .filter_map(|mut h| {
-                let right = (h.x + h.w).min(x1);
-                h.x = h.x.max(x0);
-                h.w = right - h.x;
-                (h.w > 0.0).then_some(h)
-            })
-            .collect();
-        hits.extend(cut);
         cy = selector_y
             + top_btn_h
             + if ultra_v {
@@ -390,21 +581,193 @@ impl MobileLauncher {
         }
 
         let pane_h = (y + avail_h - cy).max(0.0);
-        if self.profile_content != ProfileContent::Mods {
-            self.draw_pack_panes(ui, hits, ix, right_x, cy, pane_w, pane_h, col_danger);
+        let lists = super::shell::Lists::new(ix, cy, iw, pane_h);
+        let (catalog_x, catalog_y) = lists.catalogue();
+        if dialog && self.profile_content == ProfileContent::Mods {
+            self.mod_lists.set(Some(lists));
+            let mods = self.backend.mods(&pid);
+            let readonly = self.backend.profile_kind(&pid).is_vanilla();
+            if !readonly && !self.file_busy {
+                draw_button(
+                    ui,
+                    hits,
+                    ButtonId::ImportFile(ImportKind::Mod),
+                    ix + iw - 136.0,
+                    selector_y,
+                    136.0,
+                    top_btn_h,
+                    Tone::Secondary,
+                    tr("Add from file"),
+                );
+            } else if readonly {
+                draw_button(
+                    ui,
+                    hits,
+                    self.new_profile_entry(),
+                    ix + iw - 136.0,
+                    selector_y,
+                    136.0,
+                    top_btn_h,
+                    Tone::Secondary,
+                    tr("New profile"),
+                );
+            }
+            self.draw_registry_pane(
+                ui,
+                hits,
+                ix,
+                cy,
+                iw,
+                pane_h,
+                &mods,
+                readonly,
+                None,
+                Instant::now(),
+                compact_v,
+                col_success,
+                col_danger,
+            );
             return;
         }
-        if pid == VANILLA {
-            draw_vanilla_note(ui, hits, x, cy, w, pane_h, compact_v);
+        if self.profile_content == ProfileContent::Imported {
+            // Vanilla accepts packs and shaders, but never offers a mod import.
+            if self.backend.profile_kind(&pid).is_vanilla() {
+                if self.file_busy {
+                    draw_pack_text(ui, ix, cy, iw, tr("Importing…"), palette::muted());
+                } else {
+                    for (i, (kind, label)) in [
+                        (ImportKind::ResourcePack, tr("Import Resource Pack")),
+                        (ImportKind::ShaderPack, tr("Import Shader Pack")),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let stacked = iw < 440.0 && pane_h >= 88.0;
+                        let bw = if stacked {
+                            iw.min(286.0)
+                        } else {
+                            pane_w.min(286.0)
+                        };
+                        let bx = if stacked {
+                            ix
+                        } else {
+                            ix + (bw + pane_gap) * i as f32
+                        };
+                        let by = if stacked { cy + i as f32 * 48.0 } else { cy };
+                        if pane_h >= 30.0 {
+                            draw_button(
+                                ui,
+                                hits,
+                                ButtonId::ImportFile(kind),
+                                bx,
+                                by,
+                                bw,
+                                40.0_f32.min(pane_h),
+                                Tone::Secondary,
+                                label,
+                            );
+                        }
+                    }
+                }
+                return;
+            }
+            let mods = self.backend.mods(&pid);
+            self.mod_lists.set(Some(lists));
+            self.draw_profile_mods_pane(
+                ui,
+                hits,
+                ix,
+                cy,
+                lists.width,
+                lists.height,
+                &mods,
+                None,
+                Instant::now(),
+                compact_v,
+            );
+            if !self.file_busy {
+                let bw = lists.width.min(286.0);
+                for (i, (label, kind)) in [
+                    ("Import Resource Pack", ImportKind::ResourcePack),
+                    ("Import Shader Pack", ImportKind::ShaderPack),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let by = catalog_y + i as f32 * 48.0;
+                    if by + 40.0 <= y + avail_h {
+                        draw_button(
+                            ui,
+                            hits,
+                            ButtonId::ImportFile(kind),
+                            catalog_x,
+                            by,
+                            bw,
+                            40.0,
+                            Tone::Secondary,
+                            tr(label),
+                        );
+                    }
+                }
+            }
             return;
         }
-
-        let profile_mods = self.backend.mods(&pid);
         if let Some(p) = ui.paint() {
-            let rule_x = (ix + pane_w + pane_gap * 0.5).round();
-            p.rounded(rule_x, cy, 1.0, pane_h, 0.0, palette::border_subtle());
+            if lists.stacked {
+                p.rounded(ix, catalog_y - 8.0, iw, 1.0, 0.0, palette::border_subtle());
+            } else {
+                p.rounded(
+                    catalog_x - 8.0,
+                    cy,
+                    1.0,
+                    pane_h,
+                    0.0,
+                    palette::border_subtle(),
+                );
+            }
         }
-        self.mod_lists.set(Some((cy, right_x - pane_gap * 0.5)));
+        self.mod_lists.set(Some(lists));
+        if matches!(
+            self.profile_content,
+            ProfileContent::Packs | ProfileContent::Shaders
+        ) {
+            self.draw_pack_panes(ui, hits, lists, col_danger);
+            return;
+        }
+        if self.backend.profile_kind(&pid).is_vanilla() {
+            // The catalogue stays browseable without offering installs into Vanilla.
+            if lists.height >= 58.0 {
+                draw_vanilla_note(
+                    ui,
+                    hits,
+                    ix,
+                    cy,
+                    lists.width,
+                    lists.height,
+                    lists.height < 260.0,
+                    self.new_profile_entry(),
+                );
+            }
+            if lists.height >= 30.0 {
+                self.draw_registry_pane(
+                    ui,
+                    hits,
+                    catalog_x,
+                    catalog_y,
+                    lists.width,
+                    lists.height,
+                    &[],
+                    true,
+                    None,
+                    Instant::now(),
+                    compact_v,
+                    col_success,
+                    col_danger,
+                );
+            }
+            return;
+        }
+        let profile_mods = self.backend.mods(&pid);
 
         // Another profile's tab: its panes fade up 8 dp (0.22 s).
         let (_, tab_since) = super::motion::changed(&self.tab_motion, tab_key(&pid));
@@ -426,8 +789,8 @@ impl MobileLauncher {
             hits,
             ix,
             cy,
-            pane_w,
-            pane_h,
+            lists.width,
+            lists.height,
             &profile_mods,
             added_id,
             added_since,
@@ -436,11 +799,12 @@ impl MobileLauncher {
         self.draw_registry_pane(
             ui,
             hits,
-            right_x,
-            cy,
-            iw - pane_w - pane_gap,
-            pane_h,
+            catalog_x,
+            catalog_y,
+            lists.width,
+            lists.height,
             &profile_mods,
+            false,
             added_id,
             added_since,
             compact_v,
@@ -453,7 +817,7 @@ impl MobileLauncher {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_profile_mods_pane(
+    pub(super) fn draw_profile_mods_pane(
         &self,
         ui: &mut Canvas<'_, '_>,
         hits: &mut Vec<HitRect>,
@@ -466,6 +830,14 @@ impl MobileLauncher {
         added_since: Instant,
         compact_v: bool,
     ) {
+        let imported =
+            self.route == Route::Mods && self.profile_content == ProfileContent::Imported;
+        // Retain the original indices for details and enable/disable after filtering.
+        let mods: Vec<_> = mods
+            .iter()
+            .enumerate()
+            .filter(|(_, pm)| !imported || (pm.local && !pm.builtin))
+            .collect();
         let px = x;
         let pw = w;
         let mut py = y;
@@ -505,7 +877,11 @@ impl MobileLauncher {
             pw - add_w - 10.0
         };
         if let Some(p) = ui.paint() {
-            let title = tr("Profile Mods");
+            let title = if imported {
+                tr("Imported mods")
+            } else {
+                tr("Profile Mods")
+            };
             let fit_title = truncate_to_fit(p, Face::SemiBold, 13.5, title, head_w);
             p.text_line(
                 Face::SemiBold,
@@ -517,8 +893,8 @@ impl MobileLauncher {
                 &fit_title,
             );
             if !mods.is_empty() {
-                let enabled = mods.iter().filter(|m| m.enabled).count();
-                let total_size: u64 = mods.iter().map(|m| m.info.size).sum();
+                let enabled = mods.iter().filter(|(_, m)| m.enabled).count();
+                let total_size: u64 = mods.iter().map(|(_, m)| m.info.size).sum();
                 let summary = if total_size > 0 {
                     format!("{enabled}/{} · {}", mods.len(), format_size(total_size))
                 } else {
@@ -544,49 +920,67 @@ impl MobileLauncher {
         if mods.is_empty() {
             if let Some(p) = ui.paint() {
                 let cx = x + w * 0.5;
-                let mid_y = py + ((y + h - py) * 0.5).max(52.0);
+                let room = y + h - py;
                 let sz = if compact_v { 36.0 } else { 44.0 };
-                let bx = (cx - sz * 0.5).round();
-                let by = (mid_y - sz - 10.0).max(py + 6.0).round();
-                p.rounded(
-                    bx,
-                    by,
-                    sz,
-                    sz,
-                    11.0,
-                    color::with_alpha(palette::accent(), 0.16),
-                );
-                p.border(
-                    bx,
-                    by,
-                    sz,
-                    sz,
-                    11.0,
-                    color::with_alpha(palette::accent_star(), 0.45),
-                );
-                draw_icon_box(p, cx, by + sz * 0.5, sz * 0.48, palette::accent_star());
-                let title = tr("No mods in this profile yet");
-                let tw = p.measure(Face::Medium, 13.5, title);
+                let [icon_h, sub_h, title_h] = fit_note(room, [sz + 10.0, 20.0, 18.0]);
+                if title_h == 0.0 {
+                    return;
+                }
+                let by = py + ((room - icon_h - sub_h - title_h) * 0.5).floor();
+                if icon_h > 0.0 {
+                    let bx = (cx - sz * 0.5).round();
+                    p.rounded(
+                        bx,
+                        by,
+                        sz,
+                        sz,
+                        11.0,
+                        color::with_alpha(palette::accent(), 0.16),
+                    );
+                    p.border(
+                        bx,
+                        by,
+                        sz,
+                        sz,
+                        11.0,
+                        color::with_alpha(palette::accent_star(), 0.45),
+                    );
+                    draw_icon_box(p, cx, by + sz * 0.5, sz * 0.48, palette::accent_star());
+                }
+                let title = if imported {
+                    tr("No imported mods yet")
+                } else {
+                    tr("No mods in this profile yet")
+                };
+                let title = truncate_to_fit(p, Face::Medium, 13.5, title, pw);
+                let tw = p.measure(Face::Medium, 13.5, &title);
                 p.text_line(
                     Face::Medium,
                     13.5,
-                    18.0,
+                    title_h,
                     (cx - tw * 0.5).round(),
-                    by + sz + 10.0,
+                    by + icon_h,
                     palette::text(),
-                    title,
+                    &title,
                 );
-                let sub = tr("Add them from the mod catalogue.");
-                let sw = p.measure(Face::Regular, ui_theme::small(), sub);
-                p.text_line(
-                    Face::Regular,
-                    ui_theme::small(),
-                    16.0,
-                    (cx - sw * 0.5).round(),
-                    by + sz + 30.0,
-                    palette::muted(),
-                    sub,
-                );
+                if sub_h > 0.0 {
+                    let sub = if imported {
+                        tr("Use Add from file to import a mod.")
+                    } else {
+                        tr("Add them from the mod catalogue.")
+                    };
+                    let sub = truncate_to_fit(p, Face::Regular, ui_theme::small(), sub, pw);
+                    let sw = p.measure(Face::Regular, ui_theme::small(), &sub);
+                    p.text_line(
+                        Face::Regular,
+                        ui_theme::small(),
+                        16.0,
+                        (cx - sw * 0.5).round(),
+                        by + icon_h + 20.0,
+                        palette::muted(),
+                        &sub,
+                    );
+                }
             }
             return;
         }
@@ -604,10 +998,9 @@ impl MobileLauncher {
         let start = page * per_page;
         let end = (start + per_page).min(mods.len());
 
-        let trash_sz = 28.0;
-        let switch_w = 44.0;
-        let switch_h = 24.0;
-        for (i, pm) in mods.iter().enumerate().skip(start).take(end - start) {
+        let trash_sz = 44.0;
+        let switch_w = super::widgets::SWITCH_WIDTH;
+        for (i, pm) in mods.into_iter().skip(start).take(end - start) {
             if py + row_h > rows_limit + 0.5 {
                 break;
             }
@@ -664,7 +1057,6 @@ impl MobileLauncher {
                     &fit_m,
                 );
             }
-            let switch_y = py + ((row_h - switch_h) * 0.5).round();
             let switch_right = if fixed {
                 px + pw - 6.0
             } else {
@@ -678,15 +1070,13 @@ impl MobileLauncher {
                 );
                 px + pw - 14.0 - trash_sz
             };
-            let switch_x = switch_right - switch_w;
             draw_m3_switch(
                 ui,
                 hits,
                 ButtonId::ToggleProfileMod(i),
-                switch_x,
-                switch_y,
-                switch_w,
-                switch_h,
+                switch_right,
+                py,
+                row_h,
                 pm.enabled,
             );
             if added_id == Some(pm.info.id.as_str()) {
@@ -717,13 +1107,11 @@ impl MobileLauncher {
         &self,
         ui: &mut Canvas<'_, '_>,
         hits: &mut Vec<HitRect>,
-        x: f32,
-        right_x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
+        lists: super::shell::Lists,
         error_ink: u32,
     ) {
+        let (x, y, w, h) = (lists.x, lists.y, lists.width, lists.height);
+        let (right_x, search_y) = lists.catalogue();
         let control_h = 30.0;
         if h < control_h || w < 90.0 {
             return;
@@ -731,13 +1119,9 @@ impl MobileLauncher {
         let kind = match self.profile_content {
             ProfileContent::Packs => ImportKind::ResourcePack,
             ProfileContent::Shaders => ImportKind::ShaderPack,
-            ProfileContent::Mods => return,
+            ProfileContent::Mods | ProfileContent::Imported => return,
         };
         let files = &self.profile_pack_files;
-        if let Some(p) = ui.paint() {
-            let separator = (x + w + right_x) * 0.5;
-            p.rounded(separator, y, 1.0, h, 0.0, palette::border_subtle());
-        }
         let (left_top, catalog_top) = if self.desktop {
             let (left_title, right_title) = pack_pane_headings(self.profile_content);
             let head_w = if self.file_busy {
@@ -774,7 +1158,7 @@ impl MobileLauncher {
                 w - add_w - 10.0
             };
             let ultra_pane = h < 84.0;
-            let mut right_y = y;
+            let mut right_y = search_y;
             if let Some(p) = ui.paint() {
                 let title = tr(left_title);
                 let fit_title = truncate_to_fit(p, Face::SemiBold, 13.5, title, head_w);
@@ -888,7 +1272,7 @@ impl MobileLauncher {
                 hits,
                 ButtonId::FocusModSearch,
                 right_x,
-                y,
+                search_y,
                 w - find_w - 6.0,
                 control_h,
                 if self.mod_search_query.is_empty() && !self.mod_search_focused {
@@ -905,21 +1289,20 @@ impl MobileLauncher {
                 hits,
                 ButtonId::SubmitModSearch,
                 right_x + w - find_w,
-                y,
+                search_y,
                 find_w,
                 control_h,
                 Tone::Secondary,
                 tr("Find"),
             );
             let top = y + control_h + 6.0;
-            (top, top)
+            (top, search_y + control_h + 6.0)
         };
 
         let bottom = y + h;
         if bottom - left_top < 22.0 {
             return;
         }
-        self.mod_lists.set(Some((left_top, (x + w + right_x) * 0.5)));
         let local_rows = 28.0;
         let (per_page, local_pages, local_end) = pages(files.len(), left_top, bottom, local_rows);
         let local_page = self.mods_list_page.min(local_pages - 1);
@@ -963,6 +1346,7 @@ impl MobileLauncher {
         let Some(browser) = &self.profile_pack_browser else {
             return;
         };
+        let bottom = search_y + h;
         let mut catalog_top = catalog_top;
         if catalog_top + 22.0 > bottom {
             return;
@@ -1055,6 +1439,7 @@ impl MobileLauncher {
         w: f32,
         h: f32,
         profile_mods: &[ProfileMod],
+        read_only: bool,
         added_id: Option<&str>,
         added_since: Instant,
         compact_v: bool,
@@ -1101,7 +1486,13 @@ impl MobileLauncher {
         }
 
         let search_btn_w = 56.0;
-        let search_h = if compact_v || ultra_pane { 30.0 } else { 32.0 };
+        let search_h = if self.catalog_open {
+            42.0
+        } else if compact_v || ultra_pane {
+            30.0
+        } else {
+            32.0
+        };
         draw_input_box(
             ui,
             hits,
@@ -1136,31 +1527,30 @@ impl MobileLauncher {
         );
         py += search_h + 6.0;
 
+        if py + 28.0 > y + h {
+            return;
+        }
         match search {
             ModSearch::Idle | ModSearch::Searching => {
-                if let Some(p) = ui.paint() {
-                    p.text_line(
-                        Face::Regular,
-                        ui_theme::small(),
-                        22.0,
-                        px,
-                        py + 6.0,
-                        palette::muted(),
-                        tr("Searching the catalogue..."),
-                    );
-                }
+                draw_pack_text(
+                    ui,
+                    px,
+                    py + 6.0,
+                    pw,
+                    tr("Searching the catalogue..."),
+                    palette::muted(),
+                );
             }
             ModSearch::Failed(err) => {
+                draw_pack_text(
+                    ui,
+                    px,
+                    py + 6.0,
+                    pw,
+                    tr("Mod catalogue unavailable."),
+                    col_danger,
+                );
                 if let Some(p) = ui.paint() {
-                    p.text_line(
-                        Face::Regular,
-                        ui_theme::small(),
-                        22.0,
-                        px,
-                        py + 6.0,
-                        col_danger,
-                        tr("Mod catalogue unavailable."),
-                    );
                     let reason = err
                         .split_once(": status ")
                         .map_or(err.as_str(), |(_, status)| status);
@@ -1183,20 +1573,27 @@ impl MobileLauncher {
             }
             ModSearch::Done(results) => {
                 if results.is_empty() {
-                    if let Some(p) = ui.paint() {
-                        p.text_line(
-                            Face::Regular,
-                            ui_theme::small(),
-                            22.0,
-                            px,
-                            py + 6.0,
-                            palette::muted(),
-                            tr("No mods matched."),
-                        );
-                    }
+                    let text = self.backend.search_game_without_mods().map_or_else(
+                        || tr("No mods matched.").to_owned(),
+                        |game| trf("No mods for {game} yet.", &[("game", &game)]),
+                    );
+                    draw_pack_text(
+                        ui,
+                        px,
+                        py + 6.0,
+                        pw,
+                        &text,
+                        palette::muted(),
+                    );
                     return;
                 }
-                let row_h: f32 = if compact_v { 40.0 } else { 48.0 };
+                let row_h: f32 = if self.catalog_open {
+                    58.0
+                } else if compact_v {
+                    40.0
+                } else {
+                    48.0
+                };
                 let bottom_limit = y + h - 8.0;
                 let total_space = (bottom_limit - py).max(0.0);
                 if total_space < row_h {
@@ -1218,7 +1615,7 @@ impl MobileLauncher {
                         id: ButtonId::OpenRegistryModDetails(i),
                         x: px,
                         y: py,
-                        w: (pw - if already { 0.0 } else { 72.0 }).max(0.0),
+                        w: (pw - if already || read_only { 0.0 } else { 72.0 }).max(0.0),
                         h: row_h,
                     };
                     hits.push(row_hit);
@@ -1234,13 +1631,20 @@ impl MobileLauncher {
                             );
                         }
                         p.rounded(px, py + row_h - 1.0, pw, 1.0, 0.0, palette::border_subtle());
-                        let max_nw = (pw - 82.0).max(46.0);
+                        let offset = if self.catalog_open {
+                            super::pack_catalog::draw_catalogue_tile(p, (px + 6.0, py + 7.0, 40.0),
+                                &m.name, self.registry_art(&m.id), false, 3.0, 6.0);
+                            56.0
+                        } else {
+                            10.0
+                        };
+                        let max_nw = (pw - offset - if read_only { 10.0 } else { 72.0 }).max(46.0);
                         let fit_n = truncate_to_fit(p, Face::Medium, 14.0, &m.name, max_nw);
                         p.text_line(
                             Face::Medium,
                             14.0,
                             18.0,
-                            px + 10.0,
+                            px + offset,
                             py + if compact_v { 3.0 } else { 6.0 },
                             palette::text(),
                             &fit_n,
@@ -1251,7 +1655,7 @@ impl MobileLauncher {
                             Face::Regular,
                             11.0,
                             16.0,
-                            px + 10.0,
+                            px + offset,
                             py + if compact_v { 22.0 } else { 26.0 },
                             palette::muted(),
                             &fit_s,
@@ -1280,15 +1684,16 @@ impl MobileLauncher {
                             let shown = self.motion.ease(added_since, 0.0, 0.32);
                             super::motion::shape(ui, added_start, shown, 0.0, 0.0, 1.0, 0.0, 0.0);
                         }
-                    } else {
+                    } else if !read_only {
                         draw_button(
                             ui,
                             hits,
                             ButtonId::AddRegistryMod(i),
                             px + pw - 66.0,
-                            py + ((row_h - 26.0) * 0.5).round(),
+                            py + ((row_h - if self.catalog_open { 36.0 } else { 26.0 }) * 0.5)
+                                .round(),
                             60.0,
-                            26.0,
+                            if self.catalog_open { 36.0 } else { 26.0 },
                             Tone::Primary,
                             tr("+ Add"),
                         );
@@ -1314,6 +1719,7 @@ impl MobileLauncher {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn draw_pack_text(ui: &mut Canvas<'_, '_>, x: f32, y: f32, w: f32, text: &str, ink: u32) {
     if let Some(p) = ui.paint() {
         let size = ui_theme::small();
@@ -1323,6 +1729,7 @@ fn draw_pack_text(ui: &mut Canvas<'_, '_>, x: f32, y: f32, w: f32, text: &str, i
 }
 
 /// A profile's id as a number, so a change of profile can be told apart from a frame to the next.
+#[cfg(not(target_os = "android"))]
 fn tab_key(pid: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::hash::DefaultHasher::new();
@@ -1471,7 +1878,8 @@ pub(super) fn draw_page_dots(
 
 /// Vanilla's explanation and "Create Modded Profile" button, centered in `(x, y, w, rem_h)`
 /// (either across the full page when no built-in mods exist, or in the right pane beside them).
-fn draw_vanilla_note(
+#[cfg(not(target_os = "android"))]
+pub(super) fn draw_vanilla_note(
     ui: &mut Canvas<'_, '_>,
     hits: &mut Vec<HitRect>,
     x: f32,
@@ -1479,6 +1887,7 @@ fn draw_vanilla_note(
     w: f32,
     rem_h: f32,
     compact_v: bool,
+    create: ButtonId,
 ) {
     let center_x = x + w * 0.5;
     let badge_sz = if compact_v { 44.0 } else { 58.0 };
@@ -1558,7 +1967,7 @@ fn draw_vanilla_note(
     draw_button(
         ui,
         hits,
-        ButtonId::OpenNewProfile,
+        create,
         (center_x - cta_w * 0.5).round(),
         cta_y,
         cta_w,
@@ -1600,14 +2009,17 @@ pub(super) fn draw_wrapped_status(
     shown.len() as f32 * 16.0 + 4.0
 }
 
+#[cfg(not(target_os = "android"))]
 pub(super) fn pack_pane_headings(content: ProfileContent) -> (&'static str, &'static str) {
     match content {
         ProfileContent::Packs => ("Resource Packs", "Pack Catalogue"),
         ProfileContent::Shaders => ("Shader Packs", "Shader Catalogue"),
         ProfileContent::Mods => ("Profile Mods", "Mod Catalogue"),
+        ProfileContent::Imported => ("Imported mods", "Import files"),
     }
 }
 
+#[cfg(not(target_os = "android"))]
 pub(super) fn empty_pack_installed_label(content: ProfileContent) -> &'static str {
     match content {
         ProfileContent::Shaders => "No shader packs installed.",
@@ -1615,6 +2027,7 @@ pub(super) fn empty_pack_installed_label(content: ProfileContent) -> &'static st
     }
 }
 
+#[cfg(not(target_os = "android"))]
 pub(super) fn empty_pack_matched_label(content: ProfileContent) -> &'static str {
     match content {
         ProfileContent::Shaders => "No shader packs matched.",
@@ -1622,8 +2035,9 @@ pub(super) fn empty_pack_matched_label(content: ProfileContent) -> &'static str 
     }
 }
 
-/// Vanilla's note within `room` above its button: on a short screen,
+/// Fit an empty state within `room`: on a short screen,
 /// the badge goes first, then the explanation, then the heading.
+#[cfg(not(target_os = "android"))]
 pub(super) fn fit_note(room: f32, mut parts: [f32; 3]) -> [f32; 3] {
     let mut i = 0;
     while i < parts.len() && parts.iter().sum::<f32>() > room {

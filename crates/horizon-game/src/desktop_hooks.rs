@@ -1,6 +1,8 @@
 //! Meridian's launcher on Windows (R1): where it lives, and the platform parts it asks for
 //! (`horizon_client_render::android_runtime`, which every platform fills in its own way).
+use horizon_client::launcher_backend::{carry, engines, one_launcher};
 use horizon_client_render::android_runtime as platform;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -15,8 +17,17 @@ pub fn launcher() {
         eprintln!("Meridian: cannot use {}: {error}", root.display());
         return;
     }
+    // One at a time, before anything of the player's is touched. Games don't take the lock.
+    let Ok(_lock) = one_launcher::lock(&root) else {
+        one_launcher::show_running();
+        return;
+    };
     horizon_client::logging::set_game_home(root.clone());
-    carry_exporters(&root);
+    // Every version's files, each into its folder, at each start: an update brings new ones, and
+    // Play seeds its profiles from there.
+    for game in engines::offered() {
+        carry_files(&root, game);
+    }
     install(&root);
     if let Err(error) = horizon_client::game::mobile_launcher_host::run(&root) {
         eprintln!("Meridian: the launcher stopped: {error}");
@@ -24,6 +35,56 @@ pub fn launcher() {
         let logs = root.join("logs");
         let _ = std::fs::create_dir_all(&logs);
         let _ = std::fs::write(logs.join("launcher-error.log"), format!("{error}\n"));
+    }
+    // A preparation still running stops with the launcher.
+    engines::stop_programs();
+}
+
+/// The built-in mods and exporters beside `game`'s program go to its folder under `home`.
+fn carry_files(home: &Path, game: &str) {
+    if let Some(from) = engines::program(game).as_deref().and_then(Path::parent) {
+        carry::beside_program(from, &engines::root(home, game));
+    }
+}
+
+/// This program preparing its version for the launcher, which started it with
+/// `MERIDIAN_ENGINE_PREPARE` (`base`, or `later` for the music and languages) and
+/// `MERIDIAN_ENGINE_HOME`, and reads its reports on the output. The exit status.
+pub fn prepare(kind: &OsStr) -> i32 {
+    let later = match kind.to_str() {
+        Some("base") => false,
+        Some("later") => true,
+        _ => return 1,
+    };
+    let Some(home) = std::env::var_os("MERIDIAN_ENGINE_HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute() && home.is_dir())
+    else {
+        eprintln!("Meridian: no folder to prepare in");
+        return 1;
+    };
+    if let Err(error) = std::env::set_current_dir(&home) {
+        eprintln!("Meridian: cannot use {}: {error}", home.display());
+        return 1;
+    }
+    horizon_client::logging::set_game_home(home.clone());
+    if !later {
+        carry_files(&home, engines::BUILT);
+    }
+    let mut report = engines::piped_report(std::io::stdin().lock(), std::io::stdout());
+    horizon_client::launcher_backend::engine_prepare(&home, later, &mut report)
+}
+
+/// A version's own program started by hand: the launcher is the main one, two folders up from
+/// `engines\<version>`. This one never opens its own, older launcher on the player's files.
+pub fn open_main_program() {
+    let main = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.parent()?.parent()?.join("Meridian.exe")));
+    if let Some(main) = main
+        && let Err(error) = std::process::Command::new(&main).spawn()
+    {
+        eprintln!("Meridian: cannot start {}: {error}", main.display());
     }
 }
 
@@ -52,48 +113,4 @@ fn install(root: &Path) {
     });
     // No mod compiler: Windows has no wasm module cache to warm (horizon-mod-wasm's `module_cache`
     // keeps it off until Windows folder trust is verified), so precompiling would only delay Play.
-}
-
-/// The exporters compiled for this version (`Build-Zip.ps1` puts them in `exporters\` beside the
-/// executable) go to Meridian's folder, where preparing looks: a PC then needs a Java runtime
-/// but no compiler, which Mojang's runtime doesn't have.
-fn carry_exporters(root: &Path) {
-    let Some(from) = std::env::current_exe()
-        .ok()
-        .and_then(|exe| Some(exe.parent()?.join("exporters")))
-    else {
-        return;
-    };
-    let manifest = |dir: &Path| std::fs::read(dir.join("manifest.json")).ok();
-    let to = root.join("exporters");
-    let shipped = manifest(&from);
-    if shipped.is_none() || (shipped == manifest(&to) && to.join("server").is_dir()) {
-        return;
-    }
-    let part = root.join("exporters.part");
-    let _ = std::fs::remove_dir_all(&part);
-    let carried = copy_dir(&from, &part)
-        .and_then(|()| match std::fs::remove_dir_all(&to) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        })
-        .and_then(|()| std::fs::rename(&part, &to));
-    if let Err(error) = carried {
-        eprintln!("Meridian: exporters not carried: {error}");
-        let _ = std::fs::remove_dir_all(&part);
-    }
-}
-
-fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(to)?;
-    for entry in std::fs::read_dir(from)? {
-        let entry = entry?;
-        let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_dir(&entry.path(), &target)?;
-        } else {
-            std::fs::copy(entry.path(), target)?;
-        }
-    }
-    Ok(())
 }

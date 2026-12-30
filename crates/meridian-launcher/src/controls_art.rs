@@ -41,6 +41,17 @@ fn folder(resources: &Path) -> std::path::PathBuf {
 
 /// Downloads what is missing or doesn't check out in parallel; the number of files fetched.
 pub fn fetch(resources: &Path) -> Result<usize, String> {
+    fetch_with(resources, |artifacts| {
+        let downloader = downloads::shared()?;
+        let cancel = AtomicBool::new(false);
+        downloads::run(downloader.batch(artifacts, 16, &cancel, true, None, None))
+    })
+}
+
+fn fetch_with(
+    resources: &Path,
+    download: impl FnOnce(&[Artifact]) -> Result<usize, String>,
+) -> Result<usize, String> {
     let manifest = manifest()?;
     let target = folder(resources);
     let mut artifacts = Vec::new();
@@ -71,10 +82,14 @@ pub fn fetch(resources: &Path) -> Result<usize, String> {
     let outcome = if artifacts.is_empty() {
         Ok(0)
     } else {
-        let downloader = downloads::shared()?;
-        let cancel = AtomicBool::new(false);
-        downloads::run(downloader.batch(&artifacts, 16, &cancel, true, None, None))
+        download(&artifacts)
     };
+    // Offline with nothing new: the data file, slow to write again, is still as good as it was.
+    if outcome.is_err()
+        && manifest.files.iter().filter(|entry| !verified(&target, entry)).count() == artifacts.len()
+    {
+        return outcome;
+    }
     // A failed batch may have replaced some files before it stopped, so the data file is stale then too.
     let dropped =
         drop_stale_data_file(resources, &manifest, outcome.as_ref().copied().unwrap_or(1));
@@ -173,6 +188,8 @@ mod tests {
             "ui/interact.png",
             "ui/joystick_frame.png",
             "ui/joystick_knob.png",
+            "ui/pick_block.png",
+            "ui/pick_block_pressed.png",
             "LICENSE.md",
         ] {
             assert!(manifest.files.iter().any(|e| e.path == name), "{name}");
@@ -232,6 +249,15 @@ mod tests {
         }
         horizon_core::prepared_files::write(&root).unwrap();
         root
+    }
+
+    #[test]
+    fn a_download_that_brings_nothing_keeps_the_data_file() {
+        let root = prepared(&["ui/jump.png"]);
+        let offline = fetch_with(&root, |_| Err("offline".into()));
+        assert_eq!(offline, Err("offline".into()));
+        assert!(root.join(horizon_core::prepared_files::FILE_NAME).exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -1,11 +1,88 @@
 use super::*;
 
+/// The content mods' data files over the prepared root (`ResourceRoot::data_changes`), as the
+/// window's own tables read them.
+pub(super) fn content_files(
+    changes: &horizon_assets::resource_source::ResourceSource,
+) -> Vec<(String, Vec<Vec<u8>>)> {
+    let content =
+        horizon_client::datapack::DataPack::from_source("horizon-content".into(), changes.clone());
+    horizon_client::datapack::DataStore::load(&[&content])
+        .files
+        .into_iter()
+        .collect()
+}
+
+/// `overlay`'s files ([`content_files`] of `changes`) without the invalid recipes in them.
+pub(super) fn without_invalid_recipes<'a>(
+    root: &std::path::Path,
+    overlay: &horizon_world::loot::PackOverlay<'a>,
+    items: &Items,
+    changes: &horizon_assets::resource_source::ResourceSource,
+) -> Result<std::borrow::Cow<'a, [(String, Vec<Vec<u8>>)]>> {
+    filter_recipes(root, overlay, items, changes, None)
+}
+
+fn filter_recipes<'a>(
+    root: &std::path::Path,
+    overlay: &horizon_world::loot::PackOverlay<'a>,
+    items: &Items,
+    changes: &horizon_assets::resource_source::ResourceSource,
+    checked: Option<&mut horizon_items::recipe_sources::CheckedRecipes>,
+) -> Result<std::borrow::Cow<'a, [(String, Vec<Vec<u8>>)]>> {
+    let skipped = horizon_client::crafting::mod_recipes::SkippedRecipes::check(
+        root,
+        overlay,
+        items,
+        |_, path| changes.owner_of(path).map(str::to_owned),
+        |_| true,
+        checked,
+    )?;
+    if skipped.is_empty() {
+        return Ok(overlay.files.into());
+    }
+    let mut files = overlay.files.to_vec();
+    files.retain_mut(|(key, versions)| skipped.retain(key, versions));
+    Ok(files.into())
+}
+
+pub(super) struct InitialConditions {
+    tables: horizon_world::conditions::LoadConditions,
+    recipes: horizon_world::conditions::LoadConditions,
+}
+
+impl InitialConditions {
+    pub(super) fn recipe_overlay<'a>(
+        &'a self,
+        base: &horizon_world::loot::PackOverlay<'a>,
+    ) -> horizon_world::loot::PackOverlay<'a> {
+        horizon_world::loot::PackOverlay {
+            conditions: &self.recipes,
+            ..*base
+        }
+    }
+}
+
+pub(super) fn initial_conditions(
+    root: &std::path::Path,
+    mods: Option<&mods::ModsState>,
+) -> Result<InitialConditions> {
+    let inventory = horizon_mod_package::enabled::EnabledMods::read(root)?;
+    let tables = horizon_world::conditions::LoadConditions::new(inventory.server_ids());
+    let recipes = match mods {
+        Some(owner) => load_conditions::conditions_for_mods(owner, &inventory, None)?,
+        // A prepared root alone has no registration lifetime. Keep inventory-only lookup.
+        None => tables.clone(),
+    };
+    Ok(InitialConditions { tables, recipes })
+}
+
 pub(super) fn load_world_rest(
     resource_root: &horizon_assets::resource_source::ResourceRoot,
+    conditions: InitialConditions,
     resources: &Resources,
     assets: &Assets,
-    behaviour_json: &serde_json::Value,
-    gameplay_projection: &[horizon_client::blocks::GameplayProjection],
+    behaviour_sources: Option<&resource_load::BehaviourSources>,
     entity_models: Option<&horizon_client::mobs::EntityModelDocument>,
     item_defaults: &horizon_world::item_defaults::ItemDefaults,
     visibility: horizon_world::block_render::FaceVisibility,
@@ -22,21 +99,15 @@ pub(super) fn load_world_rest(
     let registry = assets.registry;
     // The world tables of this root tick this registry: it takes the root's own mod owners.
     crate::game::code_block_owners::bind(registry, root);
-    let content = horizon_client::datapack::DataPack::from_source(
-        "horizon-content".into(),
-        resource_root.data_changes().clone(),
-    );
-    let files = horizon_client::datapack::DataStore::load(&[&content])
-        .files
-        .into_iter()
-        .collect::<Vec<_>>();
-    let inventory = horizon_mod_package::enabled::EnabledMods::read(root)?;
-    let conditions = horizon_world::conditions::LoadConditions::new(inventory.server_ids());
+    let files = content_files(resource_root.data_changes());
     let overlay = &horizon_world::loot::PackOverlay {
-        conditions: &conditions,
+        conditions: &conditions.tables,
         files: &files,
+        hidden: &[],
     };
     progress.set(6);
+    // Asked before and after the tables are built: a mod switched on or off meanwhile counts.
+    let shaped_before = super::world_entry::mods_shape_recipe_tables();
     // Independent tables load together, within the worker budget the settings
     // allow. Only the recipes and the stations read another table: the items.
     let load_items = || -> Result<_> {
@@ -50,13 +121,33 @@ pub(super) fn load_world_rest(
         // The recipe tables, the stations and the recipe book read one folder:
         // hold its files so it is read once.
         let _recipe_files = horizon_client::json_folder::read(&root.join("data/minecraft/recipe"));
-        let sources = startup::time("rest.recipe_sources", || {
-            lan::sync::initial_sources(root, &resources.core.item_data, overlay)
+        // Keep both accepted and conditionally absent recipes for this load only.
+        let recipe_overlay = &conditions.recipe_overlay(overlay);
+        let mut checked = horizon_items::recipe_sources::CheckedRecipes::default();
+        let files = startup::time("rest.mod_recipes", || {
+            filter_recipes(
+                root,
+                recipe_overlay,
+                &items,
+                resource_root.data_changes(),
+                conditions.recipes.has_registered().then_some(&mut checked),
+            )
         })?;
+        let sources = startup::time("rest.recipe_sources", || {
+            let filtered = horizon_world::loot::PackOverlay {
+                files: &files,
+                ..*recipe_overlay
+            };
+            lan::sync::initial_sources(root, &resources.core.item_data, &filtered, checked)
+        })?;
+        let overlay = &horizon_world::loot::PackOverlay {
+            files: &files,
+            ..*overlay
+        };
         let recipes = startup::time("rest.recipes", || {
             Recipes::from_resolved(root, &items, overlay, &sources)
         })?;
-        let stations = startup::time("rest.stations", || {
+        let mut stations = startup::time("rest.stations", || {
             horizon_client::stations::StationData::from_sources(
                 root,
                 &items,
@@ -65,11 +156,36 @@ pub(super) fn load_world_rest(
                 (&sources, &recipes),
             )
         });
-        Ok((items, recipes, stations))
+        Arc::get_mut(&mut stations.professions)
+            .expect("new station table")
+            .bind_poi_tags(root, overlay)?;
+        stations.trades.professions = stations.professions.clone();
+        Ok((
+            items,
+            recipes,
+            stations,
+            class_tags::used_by_recipes(&sources),
+        ))
     };
     let load_behaviours = || {
+        // The core collision step resolved `cached-collision.nbt` already;
+        // the behaviours read its shapes from there instead of the table again.
+        let shapes = resources.collision().cached_shapes();
         startup::time("rest.behaviours", || {
-            Behaviours::load_with_gameplay(registry, root, behaviour_json, gameplay_projection)
+            match behaviour_sources {
+                Some((behaviour_json, gameplay_projection)) => {
+                    Behaviours::load_with_gameplay_and_shapes(
+                        registry,
+                        root,
+                        behaviour_json,
+                        gameplay_projection,
+                        shapes,
+                    )
+                }
+                // The block facts came from their snapshot: the behaviours
+                // take theirs, or read the sources themselves.
+                None => Behaviours::load_with_shapes(registry, root, shapes),
+            }
         })
     };
     let load_block_entity_render = || -> Result<_> {
@@ -161,6 +277,17 @@ pub(super) fn load_world_rest(
     let load_transformers = || -> Result<_> {
         let _step = startup::step("rest.transformers_models");
         let transformers = horizon_client::block_transform::Transformers::load(root, registry)?;
+        // A dedicated server draws no player, arm or riptide model: without the
+        // client's parsed document each of them read `entity-models.json` anew.
+        if !draws {
+            let models = (
+                Some(perspective::server_player_type()),
+                [None, None],
+                [None, None],
+                None,
+            );
+            return Ok((transformers, models));
+        }
         let player_type = match entity_models {
             Some(document) => perspective::player_type_with_document(root, document),
             None => perspective::player_type(root),
@@ -280,7 +407,7 @@ pub(super) fn load_world_rest(
             }),
         )
     };
-    let (items, recipes, stations) = items?;
+    let (items, recipes, stations, recipes_use_class_tags) = items?;
     let (animate, fog) = animate?;
     let (mob_types, mob_data) = mobs?;
     let (transformers, (player_type, player_arm, player_arm_slim, spin_attack)) = transformers?;
@@ -296,9 +423,17 @@ pub(super) fn load_world_rest(
     );
     progress.set(8);
     Ok(WorldRest {
-        stations,
-        items,
-        recipes,
+        table_inputs: WorldTableInputs {
+            root: root.to_owned(),
+            content: resource_root.data_changes().clone(),
+            conditions: conditions.recipes,
+            registry,
+            recipes_use_class_tags,
+            mods_shape_recipes: shaped_before || super::world_entry::mods_shape_recipe_tables(),
+        },
+        stations: Arc::new(stations),
+        items: Arc::new(items),
+        recipes: Arc::new(recipes),
         transformers,
         providers,
         block_entity_render: block_entity_render?,
@@ -309,6 +444,20 @@ pub(super) fn load_world_rest(
         nether_environment,
         end_environment,
         behaviours: behaviours?,
+        spawn_mob_types: mob_types
+            .iter()
+            .map(|(k, t)| {
+                (
+                    k.clone(),
+                    (
+                        t.species,
+                        t.width as f32,
+                        t.height as f32,
+                        horizon_client::mobs::spawn_selection::Category::from_name(&t.category),
+                    ),
+                )
+            })
+            .collect(),
         mob_types,
         mob_data,
         player_type,

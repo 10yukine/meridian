@@ -1714,6 +1714,8 @@ unsafe fn public_window_callback_inner(
             {
                 let mut w = userdata.window_state_lock();
                 w.mouse.set_cursor_flags(window, |f| f.set(CursorFlags::IN_WINDOW, false)).ok();
+                // Coming back to the same spot (Alt+Tab) counts as a move again.
+                w.mouse.last_position = None;
             }
 
             userdata.send_event(Event::WindowEvent {

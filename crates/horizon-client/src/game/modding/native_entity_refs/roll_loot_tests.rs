@@ -120,7 +120,7 @@ fn game<'a>(
     .unwrap();
     std::fs::write(tables.join("sift.json"), SIFT).unwrap();
     std::fs::write(tables.join("sequence.json"), SEQUENCE).unwrap();
-    std::fs::write(tables.join("small.json"), r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:ender_pearl","modifier":[{"type":"minecraft:set_count","count":40},{"type":"minecraft:set_components","components":{"minecraft:max_stack_size":8}}]}]}]}"#).unwrap();
+    std::fs::write(tables.join("small.json"), r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:ender_pearl","modifier":[{"type":"minecraft:set_components","components":{"minecraft:max_stack_size":8}},{"type":"minecraft:set_count","count":40}]}]}]}"#).unwrap();
     std::fs::write(
         dir.join("datapacks.json"),
         r#"{"enabled":["file/sift"],"disabled":[]}"#,
@@ -207,16 +207,12 @@ fn a_roll_is_the_engines_own_roll_for_the_same_seed_and_tool() {
                 after,
                 "seed {seed}: the same draws"
             );
-            // The command fills a slot per stack and merges nothing; the pearls
-            // are one stack of 40 there, split to stack size by the roll.
-            let mut rolled = lines(&rolled);
-            if let Some(i) = rolled
-                .iter()
-                .position(|l| l.starts_with("minecraft:ender_pearl"))
-            {
-                rolled.splice(i..i + 3, ["minecraft:ender_pearl x40 ".to_owned()]);
-            }
-            assert_eq!(rolled, by_command, "seed {seed}, tool {command_tool}");
+            // The command fills a slot per stack, split as the roll splits them.
+            assert_eq!(
+                lines(&rolled),
+                by_command,
+                "seed {seed}, tool {command_tool}"
+            );
         }
     }
 }
@@ -335,4 +331,45 @@ fn component_stack_capacity_is_preserved_on_every_split() {
         .level_roll_loot(level, "test:small", ORIGIN, None, None)
         .unwrap();
     assert_eq!(count_of(&stacks, "minecraft:ender_pearl"), [8, 8, 8, 8, 8]);
+}
+
+/// `Game::loot_place_at` reads a loaded origin's block and light; an unloaded
+/// origin leaves those facts unset so a predicate fails instead of reading the
+/// air and full light an absent chunk falls back to. A state the caller passes
+/// (the block being broken) is kept.
+#[test]
+#[ignore = "daily"]
+fn a_loot_place_reads_only_a_loaded_origin() {
+    let mut resources = None;
+    let (game, _level) = game(&mut resources, "place-residency");
+    let loaded = game.loot_place_at(ORIGIN, None);
+    assert!(loaded.block.is_some(), "a loaded origin has a block");
+    assert!(loaded.light.is_some(), "a loaded origin has a light");
+    assert!(loaded.can_see_sky.is_some());
+    assert!(loaded.structures.is_some());
+
+    let unloaded = game.loot_place_at([40.5, 100.5, 40.5], None);
+    assert_eq!(unloaded.origin, Some([40.5, 100.5, 40.5]));
+    assert!(unloaded.block.is_none(), "an unloaded origin has no block");
+    assert!(unloaded.light.is_none(), "an unloaded origin has no light");
+    assert_eq!(unloaded.can_see_sky, None);
+    assert_eq!(unloaded.fluid, None);
+    assert_eq!(unloaded.structures, None);
+
+    let stone = game
+        .pack
+        .assets
+        .registry
+        .default_state("minecraft:stone")
+        .unwrap();
+    let supplied = game.loot_place_with_block([40.5, 100.5, 40.5], None, Some(stone));
+    assert_eq!(
+        supplied.block.as_ref().map(|block| block.name.as_str()),
+        Some("minecraft:stone"),
+        "an explicitly supplied state is kept"
+    );
+    assert!(
+        supplied.light.is_none(),
+        "the unloaded origin still has no light"
+    );
 }

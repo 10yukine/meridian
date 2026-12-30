@@ -64,6 +64,7 @@ impl MobileLauncher {
         let pct = (frac * 100.0).round() as u32;
         let current_idx = stage_index(progress.stage);
 
+        let game = self.backend.profile_game(&self.backend.selected_profile());
         if let Some(p) = ui.paint() {
             let pct_str = format!("{pct}%");
             let pct_w = p.measure(Face::Mono, 15.0, &pct_str);
@@ -71,7 +72,7 @@ impl MobileLauncher {
                 p,
                 Face::Mono,
                 10.0,
-                tr("MINECRAFT 26.3 SETUP"),
+                &tr("MINECRAFT 26.3 SETUP").replace("26.3", &game),
                 (inner_w - pct_w - 12.0).max(60.0),
             );
             p.text_line(
@@ -92,7 +93,7 @@ impl MobileLauncher {
                 palette::accent_star(),
                 &pct_str,
             );
-            let head_text = stage_heading(progress.stage);
+            let head_text = &stage_heading(progress.stage).replace("26.3", &game);
             let head_sz = p.fit(Face::SemiBold, 16.0, head_text, inner_w);
             let heading = truncate_to_fit(p, Face::SemiBold, head_sz, head_text, inner_w);
             p.text_line(
@@ -330,6 +331,9 @@ impl MobileLauncher {
                 "Install stopped at {stage}",
                 &[("stage", stage_name(stage))],
             );
+            let head = if let Some(owner) = self.failed_phone_prep_name() {
+                format!("{owner} · {head}")
+            } else { head };
             let head_sz = p.fit(Face::SemiBold, 16.0, &head, inner_w);
             let fit_head = truncate_to_fit(p, Face::SemiBold, head_sz, &head, inner_w);
             p.text_line(

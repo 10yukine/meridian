@@ -1,4 +1,6 @@
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -47,12 +49,24 @@ class CheckListsTest(unittest.TestCase):
         self.assertEqual(len(found), 1)
         self.assertIn("grew.rs: its longest `pub use` list grew to 15 names (at most 14", found[0])
 
-    def test_a_retired_fragment_that_comes_back_names_where_its_names_live(self):
-        self.write("part_table.rs", "mod parts;\n")
-        found = self.problems({})
-        self.assertEqual(len(found), 1)
-        self.assertIn("part_table.rs was removed", found[0])
-        self.assertIn("exports/parts_<file>.rs", found[0])
+    def test_cli_counts_exports_and_ignores_rust_comments_and_strings(self):
+        long_list = f"pub use a::{{{names(13)}}};"
+        for path in check_lists.LONG_LISTS:
+            self.write(path, long_list + "\n")
+        command = [sys.executable, "-B", check_lists.__file__, "--root", str(self.root)]
+        for source, expected in (
+            (f'#[doc = "Example: {long_list}"]\npub use a::One;\n', 0),
+            (f"/* outer /* nested */ {long_list} */\npub use a::One;\n", 0),
+            (f'#[doc = "https://example.invalid"] {long_list}\n', 1),
+        ):
+            with self.subTest(source=source):
+                self.write("candidate.rs", source)
+                result = subprocess.run(command, cwd=self.root, capture_output=True, encoding="utf-8", timeout=30)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                if expected:
+                    self.assertIn("candidate.rs: a `pub use` names 13 items", result.stderr)
+                else:
+                    self.assertEqual(result.stderr, "")
 
 
 if __name__ == "__main__":

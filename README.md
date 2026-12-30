@@ -24,6 +24,9 @@
   <a href="https://github.com/10yukine/Meridian/issues"><strong>Report an issue</strong></a>
 </p>
 
+> [!IMPORTANT]
+> This branch holds only the Minecraft 26.4.1 engine of the Android app. The launcher, the 26.3 engine and the build guide are on [`main`](https://github.com/10yukine/meridian).
+
 > [!NOTE]
 > **On Android:** Download **meridian-release-arm64-v8a.apk** from the [latest release](https://github.com/10yukine/meridian/releases/latest). The same page lists what changed.
 

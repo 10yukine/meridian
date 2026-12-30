@@ -20,16 +20,6 @@ impl KeyConflictContext {
         self == Self::Universal || other == Self::Universal || self == other
     }
 }
-#[cfg(test)]
-mod context_tests {
-    use super::KeyConflictContext::*;
-    #[test]
-    fn key_context_case_order() {
-        assert_eq!([Universal as u8, InGame as u8, Gui as u8], [0, 1, 2]);
-        assert!(Universal.conflicts(Gui));
-        assert!(!InGame.conflicts(Gui));
-    }
-}
 
 /// A key a mod registers through `Registrar::register_key_mapping`: it is listed under the mod's name on
 /// Options > Controls, and the player's binding and reset are kept by mod id in `horizon-mods.txt`.
@@ -86,5 +76,42 @@ impl KeyRegistration {
     pub fn category(mut self, category: &str) -> Self {
         self.category = category.to_owned();
         self
+    }
+}
+
+/// One key binding entry (Vanilla, Horizon, or Mod) returned by [`ClientHost::all_keybinds`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct RegisteredKeyBind {
+    /// Owner mod id (`""` for Vanilla/Horizon mappings, e.g. `"autofish"` or `"ipn"`).
+    pub owner: String,
+    /// Owner display title (`"Minecraft"`, `"Horizon"`, or the mod's display title).
+    pub owner_title: String,
+    /// Binding id (`"key.forward"` for vanilla/horizon; `"toggle"` for a mod mapping).
+    pub id: String,
+    /// Human-readable action label (already translated via client language table).
+    pub label: String,
+    /// Category label (already translated via client language table, or empty if uncategorized).
+    pub category: String,
+    /// Current key or mouse button name (`"key.keyboard.w"`, `"key.mouse.left"`, `"key.keyboard.unknown"`).
+    pub key: String,
+    /// Current modifier bitmask (`1` Shift, `2` Ctrl, `4` Alt; always `0` for vanilla bindings).
+    pub modifiers: u32,
+    /// Default key name (`"key.keyboard.w"`, ...).
+    pub default_key: String,
+    /// Default modifier bitmask.
+    pub default_modifiers: u32,
+    /// Conflict scene declared for this binding (`Universal`, `InGame`, `Gui`).
+    pub context: KeyConflictContext,
+}
+#[cfg(test)]
+mod context_tests {
+    use super::KeyConflictContext::*;
+    #[test]
+    fn key_context_case_order() {
+        assert_eq!([Universal as u8, InGame as u8, Gui as u8], [0, 1, 2]);
+        assert!(Universal.conflicts(Gui));
+        assert!(!InGame.conflicts(Gui));
     }
 }

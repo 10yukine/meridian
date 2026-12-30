@@ -2,22 +2,17 @@
 //! (`native_minimap`: its tiles, image and HUD) and zoom (`native_zoom`) on the camera; clicks
 //! and frame times for mods (`native_clicks`, `native_frame_rate`).
 //! Each hook does nothing while its extra is off and no mod uses it.
-#[path = "extras/mouse_tweaks.rs"]
-pub(in crate::game) mod mouse_tweaks;
 #[path = "extras/reconnect.rs"]
 mod reconnect;
-#[path = "extras/sorting.rs"]
-mod sorting;
 
 use super::{Dim, Game, Screen};
 use horizon_client::{
     extras::{Corner, Cps, FpsCounter, fov_target},
     extras_hud::{self, Corners},
     hud::{HudBatch, MINIMAP_SPRITE},
-    minimap::{self, Layer, Minimap, View},
-    reconnect::Tracker,
+    minimap::{self, Layer, Minimap, View, place_markers},
 };
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 use winit::event::MouseButton;
 
 #[derive(Default)]
@@ -29,15 +24,34 @@ pub(super) struct ExtrasState {
     minimap: Minimap,
     /// The dimension the minimap's tiles belong to.
     minimap_dim: Option<Dim>,
-    /// Auto-reconnect's attempts at the current server.
-    reconnect: Tracker,
     /// Captured before pre listeners; shared by the draw and post listeners.
     pub(super) frame_partial_ticks: Option<(f32, f32)>,
 }
 /// CPU time the minimap's tiles may take per frame.
 const MINIMAP_BUDGET: Duration = Duration::from_micros(300);
 
+pub(super) fn release_raw_mouse_buttons(
+    mouse: &mut [bool; 2],
+    physical: &HashSet<MouseButton>,
+    held_elsewhere: [bool; 2],
+) {
+    for (slot, button) in [MouseButton::Left, MouseButton::Right]
+        .into_iter()
+        .enumerate()
+    {
+        mouse[slot] &= held_elsewhere[slot] || physical.contains(&button);
+    }
+}
+
 impl Game<'_> {
+    pub(super) fn reconcile_export_mouse_buttons(&mut self, held_elsewhere: [bool; 2]) {
+        release_raw_mouse_buttons(
+            &mut self.extras.mouse,
+            &self.physical_buttons,
+            held_elsewhere,
+        );
+    }
+
     fn extras_now(&self) -> f64 {
         self.started.elapsed().as_secs_f64()
     }
@@ -63,6 +77,7 @@ impl Game<'_> {
         if !playing {
             self.extras.mouse = [false; 2];
         }
+        self.sync_reconnect_setting();
         self.update_minimap();
         // For mods (`render.frame-stats`, `native_frame_rate`).
         let now = self.extras_now();
@@ -207,6 +222,11 @@ impl Game<'_> {
             } else {
                 (180.0 + view.yaw, None)
             };
+            let collected = self.native_minimap_markers_now();
+            let composed = self.extras.minimap.composed_view().unwrap_or(view);
+            let markers = place_markers(&composed, map_size, self.dim.id(), &collected, |id| {
+                atlas.gui_lookup(id)
+            });
             let look = extras_hud::MinimapLook {
                 corner: map_corner,
                 size: map_size,
@@ -214,7 +234,18 @@ impl Game<'_> {
                 arrow,
                 north,
             };
-            extras_hud::draw_minimap(batch, atlas, &mut corners, &look);
+            if markers.is_empty() {
+                extras_hud::draw_minimap(batch, atlas, &mut corners, &look);
+            } else {
+                extras_hud::draw_minimap_markers(
+                    batch,
+                    atlas,
+                    &mut corners,
+                    &look,
+                    &markers,
+                    composed.round,
+                );
+            }
         }
         self.draw_pvp_hud(batch, &mut corners);
         self.native_render_gui_post(batch, &mut corners);

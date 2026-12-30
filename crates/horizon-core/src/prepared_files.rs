@@ -13,6 +13,11 @@
 //! this one), from another preparation (its copy of `horizon-resources.json`
 //! differs), or damaged. `HORIZON_NO_DATA_FILE=1` turns it off.
 //!
+//! Small reads go through a few cached blocks (`BLOCK`) rather than one read
+//! each: the entries are in name order, the order a start reads them in, so a
+//! block serves the files sharing it. On an HDD that is one sequential read
+//! instead of a seek per file, and on any disk it is fewer calls.
+//!
 //! Layout, little-endian, every part 8-aligned:
 //! - `HZDATA\0\0`, the version (u32), the file count (u32), the lengths (u64)
 //!   of the root's path, of `horizon-resources.json` and of the name pool;
@@ -43,6 +48,13 @@ const MAGIC: [u8; 8] = *b"HZDATA\0\0";
 const VERSION: u32 = 2;
 const HEADER: usize = 40;
 const ENTRY: usize = 24;
+/// The bytes of the data file read at a time: a read smaller than this takes
+/// its blocks from a shared cache instead of the file.
+const BLOCK: u64 = 256 << 10;
+/// Blocks kept for the readers. A start loads several tables at once, each
+/// reading its own run of the file's name order, so a few blocks per reader
+/// stay warm while the whole cache stays small.
+const BLOCKS: usize = 16;
 
 /// Whether `name` (from the root) is a file this holds: under its folders,
 /// and not a sound (hundreds of MB, read one at a time while playing).
@@ -52,9 +64,14 @@ fn holds_file(name: &str) -> bool {
 
 /// Whether `dir` (from the root) is one of the folders this holds, or under one.
 fn holds_folder(dir: &str) -> bool {
+    top_folder(dir).is_some()
+}
+
+/// Which of the folders this holds `dir` (from the root) is, or lies under.
+fn top_folder(dir: &str) -> Option<&'static str> {
     FOLDERS
-        .iter()
-        .any(|f| dir == *f || dir.strip_prefix(f).is_some_and(|r| r.starts_with('/')))
+        .into_iter()
+        .find(|f| dir == *f || dir.strip_prefix(f).is_some_and(|r| r.starts_with('/')))
 }
 
 struct Entry {
@@ -67,6 +84,41 @@ pub struct PreparedFiles {
     file: File,
     names: Box<str>,
     entries: Box<[Entry]>,
+    /// The file's length: a block at its end reads what it holds.
+    size: u64,
+    blocks: Mutex<Blocks>,
+}
+
+/// Blocks of the data file read recently, each kept until its room is needed.
+#[derive(Default)]
+struct Blocks {
+    /// Block number, its last use, and the bytes.
+    held: Vec<(u64, u64, Arc<[u8]>)>,
+    /// Counts uses, so the least recently used block goes first.
+    clock: u64,
+}
+impl Blocks {
+    fn get(&mut self, block: u64) -> Option<Arc<[u8]>> {
+        let i = self.held.iter().position(|(at, _, _)| *at == block)?;
+        self.clock += 1;
+        self.held[i].1 = self.clock;
+        Some(self.held[i].2.clone())
+    }
+    fn put(&mut self, block: u64, bytes: Arc<[u8]>) {
+        self.clock += 1;
+        // Two readers can finish the same cold block: keep one copy, refreshed.
+        if let Some(i) = self.held.iter().position(|(at, _, _)| *at == block) {
+            self.held[i] = (block, self.clock, bytes);
+            return;
+        }
+        if self.held.len() == BLOCKS {
+            let oldest = (0..BLOCKS)
+                .min_by_key(|&i| self.held[i].1)
+                .unwrap_or_default();
+            self.held.swap_remove(oldest);
+        }
+        self.held.push((block, self.clock, bytes));
+    }
 }
 
 impl PreparedFiles {
@@ -85,8 +137,55 @@ impl PreparedFiles {
             .binary_search_by(|e| self.name(e).cmp(name))
             .ok()?;
         let (offset, len) = self.entries[i].data;
-        let mut bytes = vec![0; len.min(max) as usize];
-        Some(read_at(&self.file, &mut bytes, offset).map(|()| bytes))
+        Some(self.read_range(offset, len.min(max)))
+    }
+    /// `len` bytes at `offset`: through the block cache for a small read,
+    /// whose neighbours a later read is likely to want, and straight from the
+    /// file for one as large as a block, which would only push the small
+    /// files' blocks out.
+    fn read_range(&self, offset: u64, len: u64) -> io::Result<Vec<u8>> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        if len >= BLOCK {
+            let mut bytes = vec![0; len as usize];
+            return read_at(&self.file, &mut bytes, offset).map(|()| bytes);
+        }
+        let mut bytes = Vec::with_capacity(len as usize);
+        let end = offset + len;
+        let mut at = offset;
+        while at < end {
+            let block = self.block(at / BLOCK)?;
+            let start = (at % BLOCK) as usize;
+            let take = ((end - at) as usize).min(block.len().saturating_sub(start));
+            if take == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            bytes.extend_from_slice(&block[start..start + take]);
+            at += take as u64;
+        }
+        Ok(bytes)
+    }
+    /// Block `block` of the file, read once and kept a while.
+    fn block(&self, block: u64) -> io::Result<Arc<[u8]>> {
+        let mut held = self.blocks.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(bytes) = held.get(block) {
+            return Ok(bytes);
+        }
+        drop(held);
+        let start = block * BLOCK;
+        let len = BLOCK.min(self.size.saturating_sub(start));
+        if len == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let mut bytes = vec![0; len as usize];
+        read_at(&self.file, &mut bytes, start)?;
+        let bytes: Arc<[u8]> = bytes.into();
+        self.blocks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .put(block, bytes.clone());
+        Ok(bytes)
     }
     /// The files under `dir` (`/`-separated, from the root) and its
     /// subfolders, in name order, by their names from the root; `None` when
@@ -162,6 +261,8 @@ impl PreparedFiles {
             file,
             names: names.into(),
             entries,
+            size,
+            blocks: Mutex::new(Blocks::default()),
         };
         // Every name in the pool, in strict order; every file's bytes inside the file.
         let mut last: Option<&str> = None;
@@ -213,9 +314,27 @@ pub fn find(path: &Path) -> Option<(Arc<PreparedFiles>, String)> {
         // Only a root holding one of the folders: no lookup for other paths.
         let rel = path.strip_prefix(root).ok()?;
         let rel = rel.to_str()?.replace(std::path::MAIN_SEPARATOR, "/");
-        holds_folder(&rel).then_some(())?;
-        Some((open(root)?, rel))
+        let top = top_folder(&rel)?;
+        Some((open(root).or_else(|| open(&linked_root(root, top)?))?, rel))
     })
+}
+
+/// The root whose `top` folder `root` links whole, as a content mod's mirror of a prepared root
+/// does with each folder it leaves alone: what lies there is that root's, and in its data file.
+/// ponytail: a folder the mirror splits, for a mod that merges into it, is read from the disk.
+fn linked_root(root: &Path, top: &'static str) -> Option<PathBuf> {
+    type Seen = Vec<(PathBuf, &'static str, Option<PathBuf>)>;
+    static SEEN: Mutex<Seen> = Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, _, from)) = seen.iter().find(|(r, t, _)| *t == top && r == root) {
+        return from.clone();
+    }
+    let from = fs::canonicalize(root.join(top)).ok().and_then(|real| {
+        let from = real.ancestors().nth(top.split('/').count())?;
+        (from.join(top) == real).then(|| from.to_owned())
+    });
+    seen.push((root.to_owned(), top, from.clone()));
+    from
 }
 
 /// `path`'s bytes: from its prepared root's data file when that holds it,
@@ -495,6 +614,35 @@ mod tests {
         root
     }
 
+    /// A content mod's mirror links the folders it leaves alone: those come from the original's
+    /// data file, the mirror's own from the disk.
+    #[cfg(unix)]
+    #[test]
+    fn a_mirror_reads_its_linked_folders_from_the_originals_file() {
+        use std::os::unix::fs::symlink;
+        let root = root("linked");
+        write(&root).unwrap();
+        let mirror = root.with_extension("mirror");
+        let _ = fs::remove_dir_all(&mirror);
+        let own = mirror.join("assets/minecraft/lang/en_us.json");
+        fs::create_dir_all(own.parent().unwrap()).unwrap();
+        fs::write(&own, b"{\"own\":1}").unwrap();
+        fs::create_dir_all(mirror.join("worldgen")).unwrap();
+        for folder in ["data", "worldgen/structure"] {
+            symlink(root.join(folder), mirror.join(folder)).unwrap();
+        }
+        // Now only the data file has it.
+        fs::remove_file(root.join("data/minecraft/recipe/stick.json")).unwrap();
+        let recipes = mirror.join("data/minecraft/recipe");
+        assert_eq!(read(&recipes.join("stick.json")).unwrap(), b"{\"stick\":1}");
+        assert_eq!(files_under(&recipes).unwrap(), ["brewing/awkward.json", "stick.json"]);
+        assert!(find(&mirror.join("worldgen/structure/minecraft/fossil/spine_1.nbt")).is_some());
+        assert!(find(&own).is_none());
+        assert_eq!(read(&own).unwrap(), b"{\"own\":1}");
+        fs::remove_dir_all(&mirror).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     /// A writer that stopped midway leaves its temporary file: the next write
     /// removes it, and nothing else.
     #[test]
@@ -581,6 +729,59 @@ mod tests {
         assert!(files.list("data/minecraft/recipes").is_none());
         assert!(files.list("worldgen").is_none());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Neighbouring reads share their blocks instead of reading the file
+    /// once each, and a read as large as a block skips the cache.
+    #[test]
+    fn small_reads_share_blocks_and_a_large_one_skips_them() {
+        let root = root("blocks");
+        let quarter = vec![7u8; (BLOCK / 4) as usize];
+        for at in 0..8 {
+            let path = root.join(format!("data/minecraft/recipe/run{at}.json"));
+            fs::write(path, quarter.as_slice()).unwrap();
+        }
+        let large = vec![9u8; BLOCK as usize + 1];
+        fs::write(
+            root.join("data/minecraft/recipe/zz_large.json"),
+            large.as_slice(),
+        )
+        .unwrap();
+        write(&root).unwrap();
+        let files = PreparedFiles::open(&root).unwrap().unwrap();
+        let held = || files.blocks.lock().unwrap().held.len();
+        for at in 0..8 {
+            let name = format!("data/minecraft/recipe/run{at}.json");
+            assert_eq!(files.read(&name).unwrap().unwrap(), quarter);
+        }
+        // Eight reads of a quarter block are two blocks' worth of bytes
+        // (three when the run straddles a boundary): not one per file.
+        assert!(held() <= 3, "{} blocks for eight adjacent reads", held());
+        let before = held();
+        files
+            .read("data/minecraft/recipe/run0.json")
+            .unwrap()
+            .unwrap();
+        assert_eq!(held(), before, "a block read again is not read again");
+        assert_eq!(
+            files
+                .read("data/minecraft/recipe/zz_large.json")
+                .unwrap()
+                .unwrap(),
+            large
+        );
+        assert_eq!(held(), before, "a read as large as a block takes no block");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Two readers that finish the same cold block keep one copy of it.
+    #[test]
+    fn a_block_finished_twice_is_kept_once() {
+        let mut blocks = Blocks::default();
+        blocks.put(7, Arc::from(&b"first"[..]));
+        blocks.put(7, Arc::from(&b"second"[..]));
+        assert_eq!(blocks.held.len(), 1);
+        assert_eq!(&*blocks.get(7).unwrap(), b"second");
     }
 
     /// A file from another preparation, damaged, or a link from another

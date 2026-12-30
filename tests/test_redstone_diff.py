@@ -35,6 +35,16 @@ class DiffFramesTest(unittest.TestCase):
         b = [dict(f, blocks=dict(f['blocks'])) for f in a]
         self.assertIsNone(rd.diff_frames(a, b))
 
+    def test_equal_length_timelines_report_the_first_unmatched_tick(self):
+        complete = [frame(tick, pos='minecraft:stone') for tick in (0, 1, 2)]
+        shifted = [frame(tick, pos='minecraft:stone') for tick in (0, 2, 3)]
+        for side, left, right, expected in (
+            ('horizon', complete, shifted, ('pos', 'minecraft:stone', '<no tick>')),
+            ('vanilla', shifted, complete, ('pos', '<no tick>', 'minecraft:stone')),
+        ):
+            with self.subTest(missing_side=side):
+                self.assertEqual(rd.diff_frames(left, right), (1, [expected]))
+
     def test_both_empty_are_identical(self):
         self.assertIsNone(rd.diff_frames([], []))
 
@@ -61,6 +71,18 @@ class DiffFramesTest(unittest.TestCase):
         self.assertEqual(tick, 1)
         self.assertEqual(rows, [('a', 'minecraft:stone', rd.MISSING_TICK),
                                 ('b', 'minecraft:air', rd.MISSING_TICK)])
+
+
+class ComparatorStrengthTest(unittest.TestCase):
+    def test_same_state_with_another_strength_is_a_difference(self):
+        state = '0 0 0 minecraft:comparator[mode=compare,powered=true,facing=north]'
+        woken = rd.clean_blocks([state], ['0 0 0 14'])
+        stale = rd.clean_blocks([state], ['0 0 0 13'])
+        self.assertEqual(
+            rd.diff_frames([{'tick': 3, 'blocks': woken}], [{'tick': 3, 'blocks': stale}]),
+            (3, [((0, 0, 0), 'minecraft:comparator[facing=north,mode=compare,powered=true] OutputSignal=14',
+                  'minecraft:comparator[facing=north,mode=compare,powered=true] OutputSignal=13')]),
+        )
 
 
 if __name__ == '__main__':

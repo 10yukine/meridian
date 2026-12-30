@@ -81,6 +81,13 @@ final class NativeMods {
             Object profile = handoff.opt("profile");
             Object session = handoff.opt("session");
             Object name = handoff.opt("name");
+            Object vanillaOnly = handoff.opt("vanilla_only");
+            // Named Vanilla is deliberately booted from the shipped APK, even if an
+            // obsolete external build record happens to refer to its now-reused id.
+            if (Boolean.TRUE.equals(vanillaOnly)
+                    || (vanillaOnly != null && !(vanillaOnly instanceof Boolean))) {
+                return null;
+            }
             if (!(profile instanceof String) || !buildProfile.equals(profile)
                     || !buildProfile.matches("[a-z0-9-]{1,64}")
                     || !(session instanceof Boolean)

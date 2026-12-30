@@ -187,7 +187,7 @@ mod tests {
     use super::*;
 
     /// Every key the editor adds and the top-bar icon controls have their sprites in both looks,
-    /// except Pick (text).
+    /// except Pick (Bedrock's own icon).
     #[test]
     fn every_key_button_has_an_icon_but_pick() {
         for key in crate::touch::layout::KEYS

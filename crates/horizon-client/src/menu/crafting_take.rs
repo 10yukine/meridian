@@ -1,31 +1,117 @@
 //! Result-slot take handling, including pre-take revalidation and remainders.
 use super::*;
+
+#[derive(Clone)]
+pub(super) struct PreparedCraft {
+    recipe: Option<ItemStack>,
+    shown: Option<ItemStack>,
+}
+
 impl Menu {
+    /// The grid as it stands before a take, including empty cells.
+    pub fn crafting_inputs(&self) -> &[Option<ItemStack>] {
+        &self.state.containers[GRID]
+    }
+
+    /// Listeners start from the recipe again even if a click left the grid unchanged.
+    pub fn crafting_recipe_result(&self) -> Option<&ItemStack> {
+        let shown = &self.state.containers[RESULT][0];
+        match &self.state.prepared_craft {
+            Some(prepared) if prepared.shown == *shown => prepared.recipe.as_ref(),
+            _ => shown.as_ref(),
+        }
+    }
+
+    /// Keep the recipe output for revalidation and the actual slot for the take.
+    /// The next grid change discards both together in `recompute`.
+    pub fn set_prepared_craft(&mut self, mut result: Option<ItemStack>) {
+        self.touch();
+        tidy(&mut result);
+        let recipe = self.crafting_recipe_result();
+        self.state.prepared_craft = (recipe != result.as_ref()).then(|| {
+            Box::new(PreparedCraft {
+                recipe: recipe.cloned(),
+                shown: result.clone(),
+            })
+        });
+        self.state.containers[RESULT][0] = result;
+    }
+
+    /// A kept mod grid may have been placed from the book with a recipe
+    /// hint. A fresh lookup without that hint can produce a different stack.
+    pub fn restore_prepared_craft(
+        &mut self,
+        recipe: Option<String>,
+        recipe_result: Option<ItemStack>,
+        shown: Option<ItemStack>,
+    ) {
+        self.restore_recipe_used(recipe);
+        self.state.prepared_craft = None;
+        self.state.containers[RESULT][0] = recipe_result;
+        self.set_prepared_craft(shown);
+    }
+
+    pub(super) fn prepared_result_slot(&self, slot: usize) -> bool {
+        match self.state.slots[slot].role {
+            Role::CraftResult => {
+                self.state.prepare_result_hook || self.state.prepared_craft.is_some()
+            }
+            Role::CombineResult => {
+                self.state.kind == Kind::Smithing && self.state.prepare_result_hook
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn crafting_result_is_current(&self, env: &Env, slot: usize) -> bool {
         if !env.recipes.has_mod_crafting() {
             return true;
         }
-        env.recipes
-            .find_with(
-                env.loop_context,
-                &self.state.containers[GRID],
-                self.state.grid_size,
-                &|id| {
-                    env.maps
-                        .and_then(|maps| maps.state(id))
-                        .map(|(_, scale)| scale)
-                },
-            )
-            .is_some_and(|(_, result)| {
-                self.slot(slot).is_some_and(|shown| {
-                    shown.count == result.count && shown.same_item_same_components(&result)
+        self.slot(slot).is_some()
+            && self.result_recipe(env).is_some_and(|(_, result)| {
+                self.crafting_recipe_result().is_some_and(|original| {
+                    original.count == result.count && original.same_item_same_components(&result)
                 })
             })
+    }
+
+    /// Drain the result takes once the click has settled. Snapshot every remaining
+    /// stack before dispatch: a listener may refill one of these slots.
+    pub fn take_mod_result_notices(&mut self) -> Vec<(i32, ItemStack, Option<ItemStack>)> {
+        if self.state.mod_result_takes.is_empty() {
+            return Vec::new();
+        }
+        self.touch();
+        std::mem::take(&mut self.state.mod_result_takes)
+            .into_iter()
+            .map(|(slot, taken)| (slot as i32, taken, self.slot(slot).cloned()))
+            .collect()
     }
 
     /// `ResultSlot.onTake` and the other `Slot.onTake` overrides.
     pub(super) fn on_take(&mut self, env: &Env, s: usize, taken: &mut ItemStack) {
         self.touch();
+        if self.state.slots[s].role == Role::ModResult {
+            if self.state.mod_result_hook
+                && env.loop_context.side() == LoopSide::Server
+                && taken.count > 0
+            {
+                // ModResult is take-only and doesn't produce a new recipe stack during
+                // this click. Report a slot once, even if a click removes it in steps.
+                if let Some((_, total)) = self
+                    .state
+                    .mod_result_takes
+                    .iter_mut()
+                    .find(|(slot, _)| *slot == s)
+                {
+                    debug_assert!(total.same_item_same_components(taken));
+                    total.count += taken.count;
+                } else {
+                    self.state.mod_result_takes.push((s, taken.clone()));
+                }
+            }
+            return;
+        }
         if self.state.slots[s].role == Role::Output {
             self.furnace_take(env, taken);
             return;
@@ -52,11 +138,15 @@ impl Menu {
             // StonecutterMenu's result onTake: onCraftedBy, awardUsedRecipes,
             // one input used up, the result again for the selected recipe.
             self.crafted_by(taken, taken.count as i32);
-            if let Some(r) = self.state.stone.used {
-                self.state.crafted.push((
-                    env.station_recipes.stonecutting[r].id.clone(),
-                    vec![self.state.containers[MAIN][0].clone()],
-                ));
+            if let Some(r) = self
+                .state
+                .stone
+                .used
+                .and_then(|i| self.state.stone.recipes.get(i))
+            {
+                self.state
+                    .crafted
+                    .push((r.id.clone(), vec![self.state.containers[MAIN][0].clone()]));
             }
             if self.remove(env, 0, 1).is_some() {
                 self.stone_setup_result(env, self.state.data[0]);
@@ -92,6 +182,7 @@ impl Menu {
                     left: self.state.containers[MAIN][0].clone(),
                     right: self.state.containers[MAIN][1].clone(),
                     output: taken.clone(),
+                    xp_cost: self.state.data[0],
                 });
                 return;
             }
@@ -103,23 +194,23 @@ impl Menu {
             // then awardUsedRecipes, then one of each input.
             if self.state.kind == Kind::Smithing {
                 self.crafted_by(taken, taken.count as i32);
-                let inputs = [0, 1, 2].map(|i| self.state.containers[MAIN][i].clone());
-                if self.state.item_smithed_hook
-                    && env.loop_context.side() == LoopSide::Server
-                    && taken.count > 0
-                {
-                    self.state
-                        .item_smithed
-                        .push((inputs.clone(), taken.clone()));
-                }
-                if let Some((id, _)) = env.station_recipes.smithing_recipe(
-                    env.loop_context,
-                    env.enchantments,
-                    inputs[0].as_ref(),
-                    inputs[1].as_ref(),
-                    inputs[2].as_ref(),
-                ) {
-                    self.state.crafted.push((id.to_owned(), inputs.to_vec()));
+                // The client received a result stack, not a recipe to award.
+                if env.loop_context.side() == LoopSide::Server {
+                    let inputs = [0, 1, 2].map(|i| self.state.containers[MAIN][i].clone());
+                    if self.state.item_smithed_hook && taken.count > 0 {
+                        self.state
+                            .item_smithed
+                            .push((inputs.clone(), taken.clone()));
+                    }
+                    if let Some((id, _)) = env.station_recipes.smithing_recipe(
+                        env.loop_context,
+                        env.enchantments,
+                        inputs[0].as_ref(),
+                        inputs[1].as_ref(),
+                        inputs[2].as_ref(),
+                    ) {
+                        self.state.crafted.push((id.to_owned(), inputs.into()));
+                    }
                 }
             }
             for i in 0..3 {
@@ -162,28 +253,30 @@ impl Menu {
         }
         // ResultSlot.checkTakeAchievements -> Item.onCraftedBy mutates the
         // actual taken stack, before the inputs are consumed.
+        self.take_crafted_count(taken);
         if taken.count > 0 {
             Self::map_crafted(env.maps, taken);
         }
         let n = self.state.grid_size;
         let grid = self.state.containers[GRID].clone();
+        let crafter = crate::crafting::Crafter::player(env.player);
         let map_scale = |id| {
             env.maps
                 .and_then(|maps| maps.state(id))
                 .map(|(_, scale)| scale)
         };
-        if let Some((id, _)) = env
-            .recipes
-            .find_with(env.loop_context, &grid, n, &map_scale)
-        {
+        // RecipeCraftingHolder.awardUsedRecipes: the recipe that made the
+        // result (`recipeUsed`, the placed one after a recipe-book placement).
+        if let Some((id, _)) = self.result_recipe(env) {
             let id = crate::crafting::qualified(id);
             let made = (id.clone(), taken.clone(), grid.clone());
             self.state.crafted.push((id, grid.clone()));
             self.state.item_crafted.push(made);
         }
+        // ResultSlot.getRemainingItems asks again with no hint: the first match.
         let remaining = match env
             .recipes
-            .find_with(env.loop_context, &grid, n, &map_scale)
+            .find_for(env.loop_context, crafter, &grid, n, &map_scale)
         {
             Some((id, _))
                 if env.loop_context.side()
@@ -193,13 +286,21 @@ impl Menu {
                         Some(crate::crafting::Recipe::Mod(_))
                     ) =>
             {
-                env.recipes.remainders(id, &grid, n, &|s| env.remainder(s))
+                env.recipes
+                    .remainders(env.loop_context, id, &grid, n, &|s| env.remainder(s))
             }
             Some(_) => grid
                 .iter()
                 .map(|cell| cell.as_ref().and_then(|s| env.remainder(s)))
                 .collect(),
-            None => return,
+            // No recipe matches: the result is a mod's (`prepare_item_craft`,
+            // or a patched `recompute`). Its take still uses one of each
+            // occupied slot, with each item's own remainder, as Paper's
+            // `PrepareItemCraftEvent` keeps vanilla's take.
+            None => grid
+                .iter()
+                .map(|cell| cell.as_ref().and_then(|s| env.remainder(s)))
+                .collect(),
         };
         for cell in 0..n * n {
             let mut here = self.state.containers[GRID][cell].take();

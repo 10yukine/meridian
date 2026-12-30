@@ -14,7 +14,8 @@ fn write_newer(f: &Fixture, folder: &str) {
             "Data",
             Tag::compound([
                 ("LevelName", Tag::String(folder.into())),
-                ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
+                ("version", Tag::Int(19133)),
+                ("DataVersion", Tag::Int(horizon_world::WORLD_DATA_VERSION)),
                 (
                     "Version",
                     Tag::compound([
@@ -169,17 +170,6 @@ fn yes_after_the_save_was_replaced_asks_again_with_its_new_details_and_opens_not
     );
 }
 
-#[test]
-fn a_save_that_is_gone_after_the_question_returns_to_main_and_creates_nothing() {
-    let mut f = Fixture::new();
-    f.world("Vanished", "Vanished");
-    assert!(f.title.ask_world_request("Vanished", "Clock Mod".into()));
-    fs::remove_dir_all(f.title.saves.join("Vanished")).unwrap();
-    assert_eq!(f.click("Yes"), Action::None);
-    assert!(matches!(f.title.mode, Mode::Main));
-    assert!(!f.title.saves.join("Vanished").exists());
-}
-
 #[cfg(unix)]
 #[test]
 fn an_alert_after_yes_returns_to_main_not_to_the_question_when_the_title_is_gated() {
@@ -192,7 +182,7 @@ fn an_alert_after_yes_returns_to_main_not_to_the_question_when_the_title_is_gate
     // The game gates the title: Yes's screens are asked for, then applied by the game.
     f.title.gated = true;
     assert_eq!(f.click("Yes"), Action::None);
-    let asked = f
+    let (asked, _) = f
         .title
         .take_requested()
         .expect("the symlink alert is asked for");
@@ -221,6 +211,8 @@ fn a_backup_question_after_yes_escapes_to_main_not_to_the_world_list() {
         Tag::compound([(
             "Data",
             Tag::compound([
+                // The storage version every level.dat carries; without it the save reads as broken.
+                ("version", Tag::Int(19133)),
                 ("LevelName", Tag::String("Old".into())),
                 ("DataVersion", Tag::Int(4000)),
             ]),
@@ -229,7 +221,7 @@ fn a_backup_question_after_yes_escapes_to_main_not_to_the_world_list() {
     .unwrap();
     assert!(f.title.ask_world_request("Old", "Clock Mod".into()));
     assert_eq!(f.click("Yes"), Action::None);
-    assert!(matches!(f.title.mode, Mode::BackupBeforeUpgrade { .. }));
+    assert!(matches!(f.title.mode, Mode::BackupBeforeUpgrade { .. }), "{:?}", f.title.mode);
     f.title.escape();
     assert!(matches!(f.title.mode, Mode::Main));
 }

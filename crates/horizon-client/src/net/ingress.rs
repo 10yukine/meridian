@@ -8,12 +8,14 @@ use std::{cell::Cell, fmt, marker::PhantomData, sync::mpsc::TryRecvError};
 pub struct Producer<T> {
     sender: byte_channel::Sender<T>,
     charge: fn(&T) -> usize,
+    capacity: usize,
 }
 impl<T> Clone for Producer<T> {
     fn clone(&self) -> Self {
         Self {
             sender: self.sender.clone(),
             charge: self.charge,
+            capacity: self.capacity,
         }
     }
 }
@@ -58,6 +60,13 @@ impl<T> Prepared<T> {
             value,
         })
     }
+    /// Take the prepared value back without publishing it. The reservation is
+    /// released for the caller to re-charge the value wherever it is staged.
+    pub fn defuse(self) -> T {
+        let Self { value, permit } = self;
+        drop(permit);
+        value
+    }
 }
 pub fn channel<T>(
     capacity: usize,
@@ -65,7 +74,11 @@ pub fn channel<T>(
 ) -> Result<(Producer<T>, Consumer<T>), byte_channel::InvalidCapacity> {
     let (sender, receiver) = byte_channel::channel(capacity)?;
     Ok((
-        Producer { sender, charge },
+        Producer {
+            sender,
+            charge,
+            capacity,
+        },
         Consumer {
             receiver,
             _single: PhantomData,
@@ -94,6 +107,21 @@ impl<T> Producer<T> {
             }),
         }
     }
+    /// Whether `value` could ever be accepted: a [`Refusal::Pressure`] for one that cannot
+    /// will never clear, so it must not be held to retry.
+    pub fn fits(&self, value: &T) -> bool {
+        self.sender.fits((self.charge)(value))
+    }
+    /// Waits until `bytes` of the budget are free, without keeping them: room
+    /// for what is staged outside the queue. [`Refusal::Pressure`] means they
+    /// exceed the whole budget. The same caller rules as [`Self::send_waiting`].
+    pub fn wait_for_bytes(&self, bytes: usize) -> Result<(), Refusal> {
+        match self.sender.reserve_waiting(bytes) {
+            Ok(_) => Ok(()),
+            Err(byte_channel::ReserveError::Full) => Err(Refusal::Pressure),
+            Err(byte_channel::ReserveError::Disconnected) => Err(Refusal::Closed),
+        }
+    }
     pub fn send(&self, value: T) -> Result<(), Refused<T>> {
         self.prepare(value)?.publish()
     }
@@ -114,6 +142,12 @@ impl<T> Producer<T> {
     pub fn stats(&self) -> Stats {
         self.sender.stats()
     }
+    /// The channel's byte budget. Retained staging that has not been published
+    /// yet (a play bundle's packets) is bounded by what this budget still has
+    /// free, so the budget stays meaningful across the staging step.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
 }
 impl<T> Consumer<T> {
     pub fn stats(&self) -> Stats {
@@ -132,9 +166,6 @@ impl<T> Consumer<T> {
     /// Only values already published at the beginning of this turn. New replies
     /// append behind these values and cannot feed back into the same actor turn.
     pub fn take_turn(&self) -> Vec<OwnedReceipt<T>> {
-        let count = self.stats().queued_items;
-        (0..count)
-            .map_while(|_| self.try_recv_owned().ok())
-            .collect()
+        self.receiver.try_recv_queued_owned()
     }
 }

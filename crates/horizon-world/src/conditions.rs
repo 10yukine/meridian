@@ -1,18 +1,23 @@
-//! NeoForge's load conditions (`neoforge:conditions`): a data file that has
-//! the key loads only when every condition in it holds, and is silently
-//! absent otherwise (NeoForge's `ICondition`). Mods' packs lean on it
-//! for cross-mod recipes — a recipe for another mod's material only makes
-//! sense to load when that mod's data is in the root.
+//! Data-file load conditions (`neoforge:conditions` and `fabric:load_conditions`):
+//! a data file that carries either key loads only when every condition in it
+//! holds, and is silently absent otherwise (NeoForge's `ICondition` and
+//! Fabric's `ResourceCondition`). Mods' packs lean on them for cross-mod
+//! recipes — a recipe for another mod's material only makes sense to load
+//! when that mod's data is in the root.
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-/// Enabled package IDs captured by the engine for one owning data load.
-/// Readers share this immutable view; they never recover IDs from namespaces.
+const VANILLA_FEATURE: &str = "minecraft:vanilla";
+
+/// Package IDs and feature flags captured by the engine for one owning data load.
+/// Readers share this immutable view instead of inferring it from resource namespaces.
 /// Resource selection happens before evaluating ordinary JSON files. Stacked
 /// tags and data maps instead evaluate each layer before merge or replace.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct LoadConditions {
     mods: Vec<String>,
+    features: Option<Arc<[String]>>,
     registered: Option<RegisteredLookup>,
     diagnostics: Diagnostics,
 }
@@ -22,6 +27,7 @@ impl LoadConditions {
     pub const fn vanilla() -> Self {
         Self {
             mods: Vec::new(),
+            features: None,
             registered: None,
             diagnostics: Diagnostics::new(),
         }
@@ -39,9 +45,26 @@ impl LoadConditions {
         mods.dedup();
         Self {
             mods,
+            features: None,
             registered: None,
             diagnostics: Diagnostics::default(),
         }
+    }
+
+    /// Capture an owning world's feature flags before registration and resource evaluation.
+    /// World-less loads use the built-in vanilla flag through [`Self::new`].
+    pub fn for_features<'a>(ids: impl IntoIterator<Item = &'a str>, features: &[String]) -> Self {
+        Self {
+            // An empty list is a save's default: vanilla's flag alone.
+            features: (!features.is_empty() && features != [VANILLA_FEATURE])
+                .then(|| features.into()),
+            ..Self::new(ids)
+        }
+    }
+
+    /// Explicit flags when the data load differs from vanilla's default feature set.
+    pub fn feature_flags(&self) -> Option<&Arc<[String]>> {
+        self.features.as_ref()
     }
 
     /// Use the recipe source's inventory while retaining this candidate's
@@ -73,6 +96,15 @@ impl LoadConditions {
             self.diagnostics = Diagnostics::default();
         }
         self
+    }
+
+    /// The same conditions with diagnostics of their own, so that what one file
+    /// reports does not refuse the whole candidate.
+    pub fn with_own_diagnostics(&self) -> Self {
+        Self {
+            diagnostics: Diagnostics::default(),
+            ..self.clone()
+        }
     }
 
     /// Refuse ordinary errors and unknown conditions belonging to this resource folder.
@@ -138,7 +170,9 @@ impl LoadConditions {
     }
 
     /// [`Self::allows_id`] for a load that knows its items and item tags, so
-    /// `neoforge:item_exists` and `neoforge:tag_empty` are answered.
+    /// `neoforge:item_exists`, `neoforge:tag_empty`, `fabric:registry_contains`
+    /// (`minecraft:item`), `fabric:tags_populated` (`minecraft:item`), and
+    /// `fabric:item_tags_populated` are answered.
     pub fn allows_id_with_items(
         &self,
         file: &Value,
@@ -177,9 +211,11 @@ impl LoadConditions {
         items: Option<&dyn ItemFacts>,
         context: impl FnOnce() -> String,
     ) -> bool {
-        let Some(payload) = file.get("neoforge:conditions") else {
+        let neoforge = file.get("neoforge:conditions");
+        let fabric = file.get("fabric:load_conditions");
+        if neoforge.is_none() && fabric.is_none() {
             return true;
-        };
+        }
         let loaded = |id: &str| self.mod_loaded(id);
         let Some(registered) = &self.registered else {
             // The ordinary path uses only borrowed nodes and a boolean. No path,
@@ -188,6 +224,7 @@ impl LoadConditions {
             let answer = evaluate(
                 file,
                 &loaded,
+                self.features.as_deref(),
                 items,
                 &|_, _| None,
                 &BTreeMap::new(),
@@ -201,6 +238,7 @@ impl LoadConditions {
             let _ = evaluate(
                 file,
                 &loaded,
+                self.features.as_deref(),
                 items,
                 &|_, _| None,
                 &BTreeMap::new(),
@@ -228,6 +266,7 @@ impl LoadConditions {
             let result = evaluate(
                 file,
                 &loaded,
+                self.features.as_deref(),
                 items,
                 &*registered.0.lookup,
                 &registered.0.owned,
@@ -255,11 +294,17 @@ impl LoadConditions {
         if items.is_some() {
             return answer();
         }
+        let cache_key = match (neoforge, fabric) {
+            (Some(nf), None) => nf.to_string(),
+            (None, Some(fb)) => format!("fabric:{fb}"),
+            (Some(nf), Some(fb)) => format!("{nf}\0fabric:{fb}"),
+            (None, None) => unreachable!(),
+        };
         let cell = state
             .lock()
             .unwrap()
             .cache
-            .entry((path.to_owned(), payload.to_string()))
+            .entry((path.to_owned(), cache_key))
             .or_default()
             .clone();
         *cell.get_or_init(answer)
@@ -383,13 +428,47 @@ pub trait ItemFacts {
     fn item_tag_empty(&self, tag: &str) -> Option<bool>;
 }
 
-/// A condition's item or tag id with vanilla's default namespace.
-fn resource_id(id: &str) -> std::borrow::Cow<'_, str> {
-    if id.contains(':') {
-        id.into()
-    } else {
-        format!("minecraft:{id}").into()
+/// A condition's item or tag id with vanilla's default namespace; `None` for one that can't be read.
+fn resource_id(id: &str) -> Option<String> {
+    let (namespace, path) = feature_id(id)?;
+    Some(format!("{namespace}:{path}"))
+}
+
+/// Fabric's `registry` field defaults to `minecraft:item` when omitted.
+fn is_item_registry(c: &Value) -> bool {
+    match c.get("registry") {
+        None => true,
+        Some(reg) => reg
+            .as_str()
+            .and_then(resource_id)
+            .is_some_and(|r| r == "minecraft:item"),
     }
+}
+
+fn feature_enabled(flags: Option<&[String]>, namespace: &str, path: &str) -> bool {
+    flags.map_or_else(
+        || namespace == "minecraft" && path == "vanilla",
+        |flags| {
+            flags
+                .iter()
+                .any(|flag| flag.split_once(':') == Some((namespace, path)))
+        },
+    )
+}
+
+fn feature_id(id: &str) -> Option<(&str, &str)> {
+    let (namespace, path) = id.split_once(':').unwrap_or(("minecraft", id));
+    let namespace = if namespace.is_empty() {
+        "minecraft"
+    } else {
+        namespace
+    };
+    let valid = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_.-".contains(&c);
+    (!path.is_empty()
+        && namespace != ".."
+        && namespace.bytes().all(valid)
+        && path.bytes().all(|c| valid(c) || c == b'/'))
+    .then_some((namespace, path))
 }
 
 /// Evaluate built-in conditions with an empty registration lookup.
@@ -406,20 +485,45 @@ pub fn conditions_hold_with_lookup(
     lookup: &ConditionLookup,
     owned: &BTreeMap<String, String>,
 ) -> Result<bool, String> {
-    evaluate(v, loaded, None, lookup, owned, &mut |_| {})
+    evaluate(v, loaded, None, None, lookup, owned, &mut |_| {})
 }
 
 fn evaluate(
     v: &Value,
     loaded: &ModLoaded,
+    features: Option<&[String]>,
     items: Option<&dyn ItemFacts>,
     lookup: &ConditionLookup,
     owned: &BTreeMap<String, String>,
     unknown: &mut dyn FnMut(&str),
 ) -> Result<bool, String> {
+    fn lookup_condition(
+        name: &str,
+        c: &Value,
+        lookup: &ConditionLookup,
+        owned: &BTreeMap<String, String>,
+        unknown: &mut dyn FnMut(&str),
+    ) -> Result<Option<bool>, String> {
+        match lookup(name, c) {
+            Some(answer) => Ok(Some(answer?)),
+            None => {
+                if let Some(owner) = name
+                    .split_once(':')
+                    .and_then(|(namespace, _)| owned.get(namespace))
+                {
+                    return Err(format!(
+                        "unknown condition {name} in namespace registered by mod {owner}"
+                    ));
+                }
+                unknown(name);
+                Ok(None)
+            }
+        }
+    }
     fn hold(
         c: &Value,
         loaded: &ModLoaded,
+        features: Option<&[String]>,
         items: Option<&dyn ItemFacts>,
         lookup: &ConditionLookup,
         owned: &BTreeMap<String, String>,
@@ -428,27 +532,46 @@ fn evaluate(
         // The item conditions are answered where the load knows its items; elsewhere
         // they fall through to the lookup and stay unknown.
         let fact = items.and_then(|facts| match c["type"].as_str()? {
-            "neoforge:item_exists" => facts.item_exists(&resource_id(c["item"].as_str()?)),
-            "neoforge:tag_empty" => facts.item_tag_empty(&resource_id(c["tag"].as_str()?)),
+            "neoforge:item_exists" => facts.item_exists(&resource_id(c["item"].as_str()?)?),
+            "neoforge:tag_empty" => facts.item_tag_empty(&resource_id(c["tag"].as_str()?)?),
             _ => None,
         });
         if let Some(answer) = fact {
             return Ok(Some(answer));
         }
         Ok(match c["type"].as_str() {
-            Some("neoforge:mod_loaded") => Some(c["modid"].as_str().is_some_and(loaded)),
+            Some(kind @ "neoforge:mod_loaded") => {
+                let known = c["modid"].as_str().map(loaded);
+                if known.is_none() {
+                    unknown(kind);
+                }
+                known
+            }
             Some("neoforge:true") => Some(true),
             Some("neoforge:false") => Some(false),
+            Some("neoforge:feature_flags_enabled") => c["flags"]
+                .as_array()
+                .filter(|flags| !flags.is_empty())
+                .and_then(|flags| {
+                    flags.iter().try_fold(true, |all, flag| {
+                        let (namespace, path) = feature_id(flag.as_str()?)?;
+                        Some(all & feature_enabled(features, namespace, path))
+                    })
+                }),
             Some("neoforge:not") => {
-                hold(&c["value"], loaded, items, lookup, owned, unknown)?.map(|v| !v)
+                hold(&c["value"], loaded, features, items, lookup, owned, unknown)?.map(|v| !v)
             }
             Some(kind @ ("neoforge:and" | "neoforge:or")) => {
                 // Visit every child: an unknown node invalidates the whole file,
                 // including after a sibling already determines its boolean result.
                 let mut answer = kind == "neoforge:and";
+                let Some(children) = c["values"].as_array() else {
+                    unknown(kind);
+                    return Ok(None);
+                };
                 let mut known = true;
-                for child in c["values"].as_array().into_iter().flatten() {
-                    match hold(child, loaded, items, lookup, owned, unknown)? {
+                for child in children {
+                    match hold(child, loaded, features, items, lookup, owned, unknown)? {
                         Some(value) => {
                             if kind == "neoforge:and" {
                                 answer &= value;
@@ -461,27 +584,134 @@ fn evaluate(
                 }
                 known.then_some(answer)
             }
-            Some(name) => match lookup(name, c) {
-                Some(answer) => Some(answer?),
-                None => {
-                    if let Some(owner) = name
-                        .split_once(':')
-                        .and_then(|(namespace, _)| owned.get(namespace))
-                    {
-                        return Err(format!(
-                            "unknown condition {name} in namespace registered by mod {owner}"
-                        ));
+            Some(name) => return lookup_condition(name, c, lookup, owned, unknown),
+            None => {
+                unknown("one without a type");
+                None
+            }
+        })
+    }
+    fn hold_fabric(
+        c: &Value,
+        loaded: &ModLoaded,
+        features: Option<&[String]>,
+        items: Option<&dyn ItemFacts>,
+        lookup: &ConditionLookup,
+        owned: &BTreeMap<String, String>,
+        unknown: &mut dyn FnMut(&str),
+    ) -> Result<Option<bool>, String> {
+        // Item registry/tag conditions are answered where the load knows its items;
+        // non-item registries or item-less loads fall through to lookup and stay unknown.
+        let fact = items.and_then(|facts| match c["condition"].as_str()? {
+            "fabric:registry_contains" if is_item_registry(c) => {
+                c["values"].as_array()?.iter().try_fold(true, |all, value| {
+                    let exists = facts.item_exists(&resource_id(value.as_str()?)?)?;
+                    Some(all & exists)
+                })
+            }
+            "fabric:item_tags_populated" => {
+                c["values"].as_array()?.iter().try_fold(true, |all, value| {
+                    let empty = facts.item_tag_empty(&resource_id(value.as_str()?)?)?;
+                    Some(all & !empty)
+                })
+            }
+            "fabric:tags_populated" if is_item_registry(c) => {
+                c["values"].as_array()?.iter().try_fold(true, |all, value| {
+                    let empty = facts.item_tag_empty(&resource_id(value.as_str()?)?)?;
+                    Some(all & !empty)
+                })
+            }
+            _ => None,
+        });
+        if let Some(answer) = fact {
+            return Ok(Some(answer));
+        }
+        Ok(match c["condition"].as_str() {
+            Some("fabric:true") => Some(true),
+            Some("fabric:false") => Some(false),
+            Some("fabric:all_mods_loaded") => c["values"].as_array().and_then(|values| {
+                values
+                    .iter()
+                    .try_fold(true, |all, value| Some(all & loaded(value.as_str()?)))
+            }),
+            Some("fabric:any_mod_loaded" | "fabric:any_mods_loaded") => {
+                c["values"].as_array().and_then(|values| {
+                    values
+                        .iter()
+                        .try_fold(false, |any, value| Some(any | loaded(value.as_str()?)))
+                })
+            }
+            Some("fabric:features_enabled") => c["features"].as_array().and_then(|flags| {
+                flags.iter().try_fold(true, |all, flag| {
+                    let (namespace, path) = feature_id(flag.as_str()?)?;
+                    Some(all & feature_enabled(features, namespace, path))
+                })
+            }),
+            Some("fabric:not") => {
+                hold_fabric(&c["value"], loaded, features, items, lookup, owned, unknown)?
+                    .map(|v| !v)
+            }
+            Some(kind @ ("fabric:and" | "fabric:or")) => {
+                // Visit every child: an unknown node invalidates the whole file,
+                // including after a sibling already determines its boolean result.
+                let mut answer = kind == "fabric:and";
+                let Some(children) = c["values"].as_array() else {
+                    unknown(kind);
+                    return Ok(None);
+                };
+                let mut known = true;
+                for child in children {
+                    match hold_fabric(child, loaded, features, items, lookup, owned, unknown)? {
+                        Some(value) => {
+                            if kind == "fabric:and" {
+                                answer &= value;
+                            } else {
+                                answer |= value;
+                            }
+                        }
+                        None => known = false,
                     }
-                    unknown(name);
-                    None
                 }
-            },
-            None => None,
+                known.then_some(answer)
+            }
+            Some(name) => return lookup_condition(name, c, lookup, owned, unknown),
+            None => {
+                unknown("one without a type");
+                None
+            }
         })
     }
     let mut allowed = true;
-    for condition in v["neoforge:conditions"].as_array().into_iter().flatten() {
-        allowed &= hold(condition, loaded, items, lookup, owned, unknown)?.unwrap_or(false);
+    match v.get("neoforge:conditions") {
+        None => {}
+        Some(Value::Array(conditions)) => {
+            for condition in conditions {
+                allowed &= hold(condition, loaded, features, items, lookup, owned, unknown)?
+                    .unwrap_or(false);
+            }
+        }
+        Some(_) => {
+            unknown("neoforge:conditions is no list");
+            allowed = false;
+        }
+    }
+    match v.get("fabric:load_conditions") {
+        None => {}
+        // Fabric also takes one condition by itself.
+        Some(one @ Value::Object(_)) => {
+            allowed &=
+                hold_fabric(one, loaded, features, items, lookup, owned, unknown)?.unwrap_or(false);
+        }
+        Some(Value::Array(conditions)) => {
+            for condition in conditions {
+                allowed &= hold_fabric(condition, loaded, features, items, lookup, owned, unknown)?
+                    .unwrap_or(false);
+            }
+        }
+        Some(_) => {
+            unknown("fabric:load_conditions is no list");
+            allowed = false;
+        }
     }
     Ok(allowed)
 }
@@ -530,6 +760,16 @@ mod tests {
         );
     }
 
+    /// A save with no enabled_features list runs vanilla's default set.
+    #[test]
+    fn an_empty_feature_list_is_vanilla() {
+        let conditions = LoadConditions::for_features(["gem"], &[]);
+        assert!(conditions.feature_flags().is_none());
+        assert!(conditions.allows(&json!({"neoforge:conditions":[{
+            "type":"neoforge:feature_flags_enabled", "flags":["minecraft:vanilla"]
+        }]})));
+    }
+
     struct GemItems;
     impl ItemFacts for GemItems {
         fn item_exists(&self, id: &str) -> Option<bool> {
@@ -569,6 +809,50 @@ mod tests {
         assert!(!allows(json!({"type": "neoforge:false"})));
         let without_items = file(json!({"type": "neoforge:item_exists", "item": "gem:ruby"}));
         assert!(!conditions.allows(&without_items));
+    }
+
+    /// A condition that can't be read leaves its file out and is named, whatever is around it.
+    #[test]
+    fn a_broken_condition_never_lets_its_file_load() {
+        let tag = |tag: Value| json!({"type": "neoforge:tag_empty", "tag": tag});
+        let not = |value: Value| json!({"type": "neoforge:not", "value": value});
+        let nf = |conditions: Value| json!({"neoforge:conditions": conditions});
+        let fabric = |conditions: Value| json!({"fabric:load_conditions": conditions});
+        for broken in [
+            nf(json!([tag(json!("bad id"))])),
+            nf(json!([tag(json!(5))])),
+            nf(json!([not(
+                json!({"type": "neoforge:item_exists", "item": "Gem:Ruby"})
+            )])),
+            nf(json!([not(
+                json!({"type": "neoforge:mod_loaded", "modid": 5})
+            )])),
+            nf(json!([{"type": "neoforge:and"}])),
+            nf(json!([{"type": "neoforge:and", "values": {"type": "neoforge:true"}}])),
+            nf(json!([not(json!({"type": "neoforge:or", "values": "x"}))])),
+            nf(json!([{"item": "gem:ruby"}])),
+            nf(json!({"type": "neoforge:true"})),
+            nf(Value::Null),
+            fabric(json!([{"condition": "fabric:and", "values": 1}])),
+            fabric(json!([{"condition": "fabric:not",
+                "value": {"condition": "fabric:item_tags_populated", "values": ["bad id"]}}])),
+            fabric(json!("fabric:true")),
+        ] {
+            let conditions = LoadConditions::new(["gem"]).with_diagnostics();
+            let allows =
+                conditions.allows_id_with_items(&broken, "recipe", "gem:x", Some(&GemItems));
+            assert!(!allows, "{broken}");
+            let said = conditions.check_resource_errors("recipe").unwrap_err();
+            assert!(said.contains("file left out"), "{broken}: {said}");
+        }
+        let conditions = LoadConditions::new(["gem"]).with_diagnostics();
+        for read in [
+            nf(json!([])),
+            nf(json!([{"type": "neoforge:and", "values": []}])),
+            fabric(json!({"condition": "fabric:true"})),
+        ] {
+            assert!(conditions.allows_id_with_items(&read, "recipe", "gem:x", Some(&GemItems)));
+        }
     }
 
     struct Present(&'static [&'static str]);
@@ -680,6 +964,178 @@ mod tests {
             json!([{"type": "neoforge:future_thing"}]),
         );
         assert!(!conditions_hold(&Value::Object(c), &loaded));
+    }
+
+    #[test]
+    fn fabric_mod_and_boolean_combinators_evaluate_all_conditions() {
+        let file = |conditions: Value| json!({"fabric:load_conditions": conditions});
+        assert!(conditions_hold(
+            &file(json!([{"condition": "fabric:true"}])),
+            &loaded
+        ));
+        assert!(!conditions_hold(
+            &file(json!([{"condition": "fabric:false"}])),
+            &loaded
+        ));
+        assert!(conditions_hold(
+            &file(
+                json!([{"condition": "fabric:all_mods_loaded", "values": ["minecraft", "create"]}])
+            ),
+            &loaded
+        ));
+        assert!(!conditions_hold(
+            &file(json!([{"condition": "fabric:all_mods_loaded", "values": ["create", "ic2"]}])),
+            &loaded
+        ));
+        assert!(conditions_hold(
+            &file(json!([{"condition": "fabric:all_mods_loaded", "values": []}])),
+            &loaded
+        ));
+        for kind in ["fabric:any_mod_loaded", "fabric:any_mods_loaded"] {
+            assert!(conditions_hold(
+                &file(json!([{"condition": kind, "values": ["ic2", "create"]}])),
+                &loaded
+            ));
+            assert!(!conditions_hold(
+                &file(json!([{"condition": kind, "values": ["ic2", "mekanism"]}])),
+                &loaded
+            ));
+            assert!(!conditions_hold(
+                &file(json!([{"condition": kind, "values": []}])),
+                &loaded
+            ));
+        }
+        assert!(conditions_hold(
+            &file(json!([
+                {"condition": "fabric:not", "value": {"condition": "fabric:all_mods_loaded", "values": ["ic2"]}},
+                {"condition": "fabric:and", "values": [
+                    {"condition": "fabric:or", "values": [
+                        {"condition": "fabric:false"},
+                        {"condition": "fabric:any_mod_loaded", "values": ["create"]}
+                    ]},
+                    {"condition": "fabric:true"}
+                ]}
+            ])),
+            &loaded
+        ));
+        // Unknown nested under `fabric:not` or `fabric:or` fails closed.
+        assert!(!conditions_hold(
+            &file(json!([{"condition": "fabric:not", "value": {"condition": "example:unknown"}}])),
+            &loaded
+        ));
+        assert!(!conditions_hold(
+            &file(json!([{"condition": "fabric:or", "values": [
+                {"condition": "fabric:true"},
+                {"condition": "example:unknown"}
+            ]}])),
+            &loaded
+        ));
+    }
+
+    #[test]
+    fn fabric_features_and_item_conditions_use_load_facts() {
+        let flags = vec![
+            "minecraft:vanilla".to_owned(),
+            "minecraft:trade_rebalance".to_owned(),
+        ];
+        let conditions = LoadConditions::for_features(["gem"], &flags);
+        let file = |c: Value| json!({"fabric:load_conditions": [c]});
+        assert!(conditions.allows(&file(json!({
+            "condition": "fabric:features_enabled",
+            "features": ["vanilla", "minecraft:trade_rebalance"]
+        }))));
+        assert!(!conditions.allows(&file(json!({
+            "condition": "fabric:features_enabled",
+            "features": ["minecraft:vanilla", "minecraft:redstone_experiments"]
+        }))));
+        let allows = |c: Value| {
+            conditions.allows_id_with_items(&file(c), "recipe", "gem:x", Some(&GemItems))
+        };
+        assert!(allows(json!({
+            "condition": "fabric:registry_contains",
+            "values": ["gem:ruby", "stick"]
+        })));
+        assert!(allows(json!({
+            "condition": "fabric:registry_contains",
+            "registry": "minecraft:item",
+            "values": ["gem:ruby"]
+        })));
+        assert!(!allows(json!({
+            "condition": "fabric:registry_contains",
+            "registry": "minecraft:item",
+            "values": ["gem:ruby", "gem:topaz"]
+        })));
+        assert!(allows(json!({
+            "condition": "fabric:tags_populated",
+            "values": ["c:ingots/copper"]
+        })));
+        assert!(allows(json!({
+            "condition": "fabric:tags_populated",
+            "registry": "item",
+            "values": ["c:ingots/copper"]
+        })));
+        assert!(!allows(json!({
+            "condition": "fabric:tags_populated",
+            "values": ["c:ingots/copper", "c:ingots/tin"]
+        })));
+        assert!(allows(json!({
+            "condition": "fabric:item_tags_populated",
+            "values": ["c:ingots/copper"]
+        })));
+        assert!(!allows(json!({
+            "condition": "fabric:item_tags_populated",
+            "values": ["c:ingots/tin"]
+        })));
+        // Non-item registries and item-less loads stay unknown and fail closed.
+        assert!(!allows(json!({
+            "condition": "fabric:registry_contains",
+            "registry": "minecraft:block",
+            "values": ["minecraft:stone"]
+        })));
+        assert!(!allows(json!({
+            "condition": "fabric:tags_populated",
+            "registry": "minecraft:block",
+            "values": ["c:ores"]
+        })));
+        assert!(!conditions.allows(&file(json!({
+            "condition": "fabric:registry_contains",
+            "values": ["gem:ruby"]
+        }))));
+        assert!(!conditions.allows(&file(json!({
+            "condition": "fabric:item_tags_populated",
+            "values": ["c:ingots/copper"]
+        }))));
+    }
+
+    #[test]
+    fn neoforge_and_fabric_conditions_must_both_hold_and_cache_independently() {
+        let conditions = LoadConditions::new(["create"]).with_lookup(BTreeMap::new(), |_, _| None);
+        let both_ok = json!({
+            "neoforge:conditions": [{"type": "neoforge:mod_loaded", "modid": "create"}],
+            "fabric:load_conditions": [{"condition": "fabric:all_mods_loaded", "values": ["create"]}]
+        });
+        let fabric_fails = json!({
+            "neoforge:conditions": [{"type": "neoforge:mod_loaded", "modid": "create"}],
+            "fabric:load_conditions": [{"condition": "fabric:all_mods_loaded", "values": ["ic2"]}]
+        });
+        let neoforge_fails = json!({
+            "neoforge:conditions": [{"type": "neoforge:mod_loaded", "modid": "ic2"}],
+            "fabric:load_conditions": [{"condition": "fabric:all_mods_loaded", "values": ["create"]}]
+        });
+        assert!(conditions.allows_file(&both_ok, "data/example/recipe/x.json"));
+        assert!(!conditions.allows_file(&fabric_fails, "data/example/recipe/x.json"));
+        assert!(!conditions.allows_file(&neoforge_fails, "data/example/recipe/x.json"));
+        // Unknown Fabric condition is recorded in foreign_errors.
+        let unknown_fabric = json!({
+            "fabric:load_conditions": [{"condition": "othermod:fabric_only"}]
+        });
+        assert!(!conditions.allows_file(&unknown_fabric, "data/example/recipe/unknown.json"));
+        assert_eq!(
+            conditions.foreign_errors(),
+            [
+                "data/example/recipe/unknown.json: unknown load conditions [othermod:fabric_only]; file left out"
+            ]
+        );
     }
 }
 

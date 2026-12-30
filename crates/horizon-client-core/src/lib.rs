@@ -5,6 +5,15 @@
 //! horizon-client re-exports each module under its old path
 //! (`horizon_client::text`, ...).
 #![forbid(unsafe_code)]
+
+#[cfg(any(target_os = "android", test))]
+#[doc(hidden)]
+pub mod android_tls;
+
+#[cfg(target_os = "android")]
+macro_rules! thread_local {
+    ($($decl:tt)*) => { crate::android_thread_local! { $($decl)* } };
+}
 pub mod block_entity_nbt;
 pub mod block_entity_types;
 pub mod bossbar;
@@ -18,8 +27,11 @@ pub mod lang;
 pub mod nbt_path;
 pub mod nbt_value;
 pub mod particle_type;
-pub mod pattern;
-pub mod potions;
+/// `BuiltInRegistries.DATA_COMPONENT_TYPE` names (26.3), re-exported for the
+/// component-patch codec checks below the gameplay layer.
+pub use horizon_assets::item_model::DATA_COMPONENT_TYPES;
+pub use horizon_world::pattern;
+pub use horizon_world::potions;
 pub mod registries;
 pub mod scoreboard;
 pub mod snbt;

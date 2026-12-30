@@ -12,7 +12,6 @@ it moves (`Entity.ignoreExplosion` and `ArmorStand.ignoreExplosion`'s `isInvisib
 """
 import os
 from pathlib import Path
-import platform
 import re
 import shutil
 import subprocess
@@ -151,7 +150,6 @@ def nine(text):
 # snapshot, so the motion can be rescaled to a fixed age rather than compared at
 # whatever tick each server's read landed on.
 COMPOUND = re.compile(r'has the following entity data: \{(.*)\}$')
-AGE_REF = 71
 AIR_DRAG = 0.98
 
 
@@ -256,7 +254,7 @@ def main():
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version', '1'], cwd=lab.ROOT, text=True))
     binary = Path(metadata['target_directory']) / 'fast' / ('horizon-client.exe' if os.name == 'nt' else 'horizon-client')
     vanilla_server = ['java', '-Xmx2g', '-Duser.timezone=UTC', '-cp', dependencies, 'net.minecraft.server.Main', 'nogui']
-    horizon_server = [binary, '--resources', lab.LOCAL / 'horizon-client/26.3', '--dedicated', '--nogui']
+    horizon_server = [binary, '--resources', lab.RESOURCES, '--dedicated', '--nogui']
     client = ['java', '-Xmx1g', '-cp', str(classes) + os.pathsep + dependencies, 'dev.horizonlab.parity.KnockbackClient']
     kb.CASES, kb.SETUP, kb.PLAYERS = CASES, SETUP, ('Alice',)
     kb.PROPERTIES['allow-flight'] = 'true'

@@ -11,7 +11,6 @@ fn fixture_modules_are_sorted_and_preserve_support_file_layout() {
         "strict_math_checks.rs",
         "apple.rs",
         "lib.rs",
-        "points.rs",
         "strict_math_vectors.rs",
     ] {
         std::fs::write(root.join(name), "").unwrap();
@@ -48,7 +47,8 @@ fn fixture_modules_refuse_unsupported_layout_by_name() {
     }
 }
 
-#[cfg(unix)]
+// macOS refuses such a file name itself.
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn fixture_modules_refuse_non_utf8_ancestor_by_name() {
     use std::os::unix::ffi::OsStringExt;

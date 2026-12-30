@@ -6,8 +6,11 @@
 //! research-lock.json, preparer sources and prepared resources) with the picked program in
 //! place of that version's own, as a native build is (`native_mods::install`).
 //!
-//! Nothing signed it: the Versions page says so. Its tag (`imported-<date>-<sha>`) is no
-//! release's, so no update replaces it, prunes it or moves the selection off it.
+//! Nothing signed it, so every import needs the player's explicit trust (`import`'s
+//! `trust_unsigned`): `import-build --trust-unsigned`, or the window's question before it imports
+//! a picked or dropped build. Agents get no tool for it, and the Versions page says it is
+//! unsigned. Its tag (`imported-<date>-<sha>`) is no release's, so no update replaces it, prunes
+//! it or moves the selection off it.
 
 use crate::backend::{self, CLIENT};
 use crate::i18n::{tr, trf};
@@ -93,8 +96,31 @@ fn base_for(
 
 /// Installs the game program at `path` (or the one inside an archive there) as a new version on
 /// the game files of `requested` (default: [`base_for`]), prepared from another version where it
-/// can be, and selects it. Importing the same program again selects the version it made before.
-pub fn import(path: &Path, requested: Option<&str>) -> Result<String, String> {
+/// can be, and uses it for the selected Horizon instance. Importing the same program again uses
+/// the version it made before. Refused before anything is read unless the player said they trust
+/// the build (`trust_unsigned`), as a developer installation is (`developer_install::install`).
+pub fn import(
+    path: &Path,
+    requested: Option<&str>,
+    trust_unsigned: bool,
+) -> Result<String, String> {
+    import_for(
+        path,
+        requested,
+        &crate::instances::selected(),
+        trust_unsigned,
+    )
+}
+
+pub fn import_for(
+    path: &Path,
+    requested: Option<&str>,
+    instance: &crate::instances::Instance,
+    trust_unsigned: bool,
+) -> Result<String, String> {
+    if !trust_unsigned {
+        return Err(tr("An imported build is unsigned: Horizon can't check where it came from. If you trust it, pass --trust-unsigned.").into());
+    }
     let file = path.file_name().map_or_else(
         || path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
@@ -103,7 +129,10 @@ pub fn import(path: &Path, requested: Option<&str>) -> Result<String, String> {
     if !is_game(&program) {
         return Err(not_a_game(&file));
     }
-    let selected = backend::Settings::load().selected;
+    let selected = instance
+        .resolve_version(None)
+        .ok()
+        .filter(|tag| instance.version.is_some() || !crate::developer_install::is_developer(tag));
     let base = base_for(&backend::installed(), requested, selected.as_deref())?;
     let date = chrono::Local::now().format("%Y-%m-%d").to_string();
     let tag = install_in(&backend::version_dir(""), &base, &program, &file, &date)?;
@@ -115,10 +144,7 @@ pub fn import(path: &Path, requested: Option<&str>) -> Result<String, String> {
         ));
     }
     backend::reuse_prepared_for(&tag);
-    // Read again: the window may have saved other settings during the copy.
-    let mut settings = backend::Settings::load();
-    settings.pick(tag.clone());
-    settings.save()?;
+    crate::instances::use_version_for(&instance.id, &tag)?;
     Ok(tag)
 }
 
@@ -239,19 +265,39 @@ fn read_at_most(from: impl Read, file: &str) -> Result<Vec<u8>, String> {
     Ok(program)
 }
 
-/// Whether `program` is a Horizon game for this computer: it starts as this platform's programs
-/// do (PE on Windows, Mach-O on macOS, ELF elsewhere: a Linux build picked on Windows would
-/// only fail to start) and carries the exact game executable identity signature.
+/// A Linux game import must have a native 64-bit little-endian ELF header. This
+/// follows the launcher's architecture (x86_64 or aarch64), not optional binfmt
+/// emulation. Both ordinary executables and position-independent ones are allowed.
+/// This is recognition, not a complete ELF loader or a guarantee the game can start.
+fn linux_elf_for(program: &[u8], architecture: &str) -> bool {
+    let machine = match architecture {
+        "x86_64" => 62u16,   // EM_X86_64
+        "aarch64" => 183u16, // EM_AARCH64
+        _ => return false,
+    };
+    program.len() >= 64
+        && program.starts_with(b"\x7fELF\x02\x01\x01") // ELFCLASS64, ELFDATA2LSB, EV_CURRENT
+        && matches!(&program[16..18], [2, 0] | [3, 0]) // ET_EXEC or ET_DYN (PIE)
+        && program[18..20] == machine.to_le_bytes()
+        && program[20..24] == 1u32.to_le_bytes() // EV_CURRENT
+        && program[52..54] == 64u16.to_le_bytes() // ELF64 header size
+}
+
+/// Whether `program` has this platform's executable format and the exact game
+/// executable identity signature.
 fn is_game(program: &[u8]) -> bool {
-    let magic: &[&[u8]] = if cfg!(windows) {
-        &[b"MZ"]
+    let format = if cfg!(target_os = "linux") {
+        linux_elf_for(program, std::env::consts::ARCH)
+    } else if cfg!(windows) {
+        program.starts_with(b"MZ")
     } else if cfg!(target_os = "macos") {
         // 64-bit Mach-O, and a universal binary.
-        &[&[0xcf, 0xfa, 0xed, 0xfe], &[0xca, 0xfe, 0xba, 0xbe]]
+        program.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
+            || program.starts_with(&[0xca, 0xfe, 0xba, 0xbe])
     } else {
-        &[b"\x7fELF"]
+        program.starts_with(b"\x7fELF")
     };
-    magic.iter().any(|m| program.starts_with(m))
+    format
         && program
             .windows(horizon_platform::mod_package::game_identity::MARK.len())
             .any(|w| w == horizon_platform::mod_package::game_identity::MARK)
@@ -260,7 +306,7 @@ fn is_game(program: &[u8]) -> bool {
 /// Installs `program` in `versions` as a copy of installed version `base` with it in place of
 /// `base`'s game, and returns its tag. Copied beside it and renamed when complete, as an
 /// install is: an interrupted import is never installed.
-fn install_in(
+pub(crate) fn install_in(
     versions: &Path,
     base: &str,
     program: &[u8],
@@ -302,6 +348,8 @@ fn install_in(
     let made = fs::create_dir_all(&partial)
         .map_err(|e| e.to_string())
         .and_then(|()| {
+            // The base whole: an install of the same tag meanwhile waits for the copy.
+            let _copying = crate::backend::version_lock_in(versions, base, false)?;
             native_mods::copy_base(&versions.join(base), &partial, Target::Client, false)
         })
         .and_then(|()| finish(&partial, &dir, program, &record).map_err(|e| e.to_string()));
@@ -344,7 +392,7 @@ fn finish(
 
 /// `step`, tried for a second: Windows refuses to rename or delete a folder while a scan still
 /// holds a file just written in it (`backend::remove` waits the same).
-fn retried(mut step: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+pub(crate) fn retried(mut step: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
     let mut attempt = 1;
     loop {
         match step() {
@@ -380,26 +428,11 @@ mod tests {
         fs::read_dir(dir)
             .unwrap()
             .flatten()
-            .filter(|e| e.file_name() != ".importing")
+            .filter(|e| e.file_name() != ".importing" && e.file_name() != ".locks")
             .count()
     }
 
-    /// A program as this platform's are, carrying the game's identity signature.
-    fn program(body: &[u8]) -> Vec<u8> {
-        let magic: &[u8] = if cfg!(windows) {
-            b"MZ"
-        } else if cfg!(target_os = "macos") {
-            &[0xcf, 0xfa, 0xed, 0xfe]
-        } else {
-            b"\x7fELF"
-        };
-        [
-            magic,
-            body,
-            &horizon_platform::mod_package::game_identity::MARK[..],
-        ]
-        .concat()
-    }
+    use crate::test_support::game_program::program;
 
     #[test]
     fn an_import_is_its_own_version_on_its_bases_game_files() {
@@ -481,6 +514,47 @@ mod tests {
         assert_eq!(fs::read(left.join(CLIENT)).unwrap(), built);
         assert!(left.join(".installed").is_file());
         let _ = fs::remove_dir_all(versions);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_native_64_bit_little_endian_executable_or_pie_is_recognized() {
+        let native = program(b"");
+        assert!(is_game(&native));
+        let mut pie = native.clone();
+        pie[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        assert!(is_game(&pie));
+
+        let foreign = if cfg!(target_arch = "aarch64") {
+            62u16
+        } else {
+            183u16
+        };
+        let mut wrong_machine = native.clone();
+        wrong_machine[18..20].copy_from_slice(&foreign.to_le_bytes());
+        assert!(!is_game(&wrong_machine), "foreign ELF architecture");
+
+        for (offset, value, reason) in [
+            (4, 1, "ELF32"),
+            (5, 2, "big endian"),
+            (5, 0, "unknown data encoding"),
+            (6, 0, "unknown ELF identification version"),
+            (16, 1, "ET_REL"),
+            (16, 4, "ET_CORE"),
+            (20, 0, "unknown ELF header version"),
+            (52, 0, "wrong ELF header size"),
+        ] {
+            let mut invalid = native.clone();
+            invalid[offset] = value;
+            assert!(!is_game(&invalid), "{reason}");
+        }
+        let mut unknown_machine = native.clone();
+        unknown_machine[18..20].copy_from_slice(&0u16.to_le_bytes());
+        assert!(!is_game(&unknown_machine));
+
+        let mark = &horizon_platform::mod_package::game_identity::MARK;
+        let truncated = [&native[..24], &mark[..]].concat();
+        assert!(!is_game(&truncated));
     }
 
     #[test]

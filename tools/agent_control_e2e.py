@@ -4,9 +4,9 @@
 A script creates a world through the title menus, finds a tree it can walk to, breaks a log,
 checks the inventory, crafts planks in the inventory screen, places one and reads it back. It
 runs through the CLI (one horizon-ctl process per command) and through `horizon-ctl mcp` with a
-small JSON-RPC client, and saves a screenshot of each run. The ui scenario drives the menus by
-widget id instead: the title screen, the options (a slider set by id) and the inventory's slots;
-the options scenario reads and sets options.txt values by key; the events scenario waits for
+small JSON-RPC client, and saves a screenshot of each run. The ui scenario checks stable widget
+ids across a live language change and drives the title, options and inventory in Russian.
+The options scenario reads and sets options.txt values by key; the events scenario waits for
 states (wait-for) and reads the event log; the consume scenario eats and drinks consumables (a
 golden apple, milk, honey, chorus fruit) and checks their effects, remainders and teleport, then
 holds an eye of ender in use and the sprint key with and without blindness; the copper-chest
@@ -15,14 +15,15 @@ scenario opens the inventory and the chat over an item in use and checks the use
 eaten behind the GUI; the pick scenario
 middle-clicks slots (AbstractContainerScreen's cloning): a full stack in creative, from the hotbar
 and from an item tab, and nothing in survival;
-the suggestions scenario checks slash-command Tab completion on single player's connected client
+the panorama scenario checks the eye position and heading with the control camera on and off.
+The suggestions scenario checks slash-command Tab completion on single player's connected client
 after a fresh launch; the no-ai scenario turns No AI on in a scratch game home and checks that
 horizon-ctl, its MCP server and the game's control socket all refuse.
 
     python3 tools/agent_control_e2e.py                 # both modes
     python3 tools/agent_control_e2e.py --mode mcp      # one of them
     python3 tools/agent_control_e2e.py --bin-dir target/fast --out /tmp/agent-e2e
-    python3 tools/agent_control_e2e.py --scenario ui   # menus by widget id only (a minute)
+    python3 tools/agent_control_e2e.py --scenario ui   # widget ids in Russian and English
 
 Needs vscreen on Linux (the desktop); on macOS the game renders offscreen, so it also runs in a
 locked session or over SSH. It needs the prepared resources in .local/horizon-client and a build of
@@ -53,6 +54,7 @@ LOG_KINDS = ['oak_log', 'birch_log', 'spruce_log', 'jungle_log', 'acacia_log', '
              'mangrove_log', 'cherry_log']
 # Positional arguments of the commands the scenario uses, for the CLI.
 POSITIONAL = {
+    'camera': ['action', 'x', 'y', 'z', 'yaw', 'pitch'], 'panorama': ['path'],
     'key': ['key', 'action'],
     'goto': ['x', 'y', 'z'], 'break': ['x', 'y', 'z'], 'place': ['x', 'y', 'z'], 'block': ['x', 'y', 'z'],
     'find_block': ['block', 'radius'], 'entities': ['radius', 'type'], 'click_slot': ['slot'],
@@ -169,7 +171,8 @@ class Mcp:
             raise Failed(f'no MCP tool {tool}')
         result = self.rpc('tools/call', {'name': tool, 'arguments': args})
         texts = [c for c in result['content'] if c['type'] == 'text']
-        reply = json.loads(texts[-1]['text']) if texts else {}
+        # The first text is the reply. Tools such as wait_for append an untrusted-data notice.
+        reply = json.loads(texts[0]['text']) if texts else {}
         images = [c for c in result['content'] if c['type'] == 'image']
         if images:
             reply['_image'] = base64.b64decode(images[0]['data'])
@@ -334,6 +337,23 @@ def widgets(d):
 
 
 def ui_scenario(d, out):
+    # The same title screen in the same process: only its labels change.
+    russian = widgets(d)
+    d('options_set', key='lang', value='en_us')
+    english = widgets(d)
+    assert russian.keys() == english.keys(), (russian, english)
+    for id in ('singleplayer', 'multiplayer', 'options', 'quit-game', 'friends'):
+        assert russian[id]['label'] != english[id]['label'], (russian[id], english[id])
+
+    d('click', id='options')
+    english_options = widgets(d)
+    d('set', id='fov', value=1)
+    assert widgets(d)['fov']['value'] > 0.99
+    d('set', id='fov', value=0.5)
+    d('click', id='done')
+    d('options_set', key='lang', value='ru_ru')
+    assert widgets(d)['singleplayer']['label'] == russian['singleplayer']['label']
+
     # 1. Create a world through the title menus, by widget id.
     tree = widgets(d)
     assert tree['singleplayer']['kind'] == 'button', tree
@@ -350,7 +370,10 @@ def ui_scenario(d, out):
     # 2. Options from the pause menu: a slider set by id moves its value and label.
     d('pause')
     d('click', id='options')
-    fov = widgets(d)['fov']
+    russian_options = widgets(d)
+    for widget_id in ('fov', 'done'):
+        assert russian_options[widget_id]['label'] != english_options[widget_id]['label'], widget_id
+    fov = russian_options['fov']
     assert fov['kind'] == 'slider' and abs(fov['value'] - 0.5) < 0.01, fov
     d('set', id='fov', value=1)
     moved = widgets(d)['fov']
@@ -385,6 +408,17 @@ def ui_scenario(d, out):
     shot = d('screenshot', path=str(out / f'{d.name}-ui.png'))
     if '_image' in shot:
         (out / f'{d.name}-ui.png').write_bytes(shot['_image'])
+
+    # Player-named rows still use their label as the id in a localized UI.
+    d('pause')
+    d('click', id='save-and-quit-to-title')
+    d('wait_for', condition='screen', value='title', timeout=60)
+    d('click', id='singleplayer')
+    row = widgets(d)['ui-world']
+    assert row['kind'] == 'row' and row['label'] == 'UI World', row
+    d('click', id='ui-world')
+    menu = d('screen')['menu']
+    assert menu['selected'] is not None and menu['worlds'][menu['selected']]['name'] == 'UI World', menu
     return {'widgets': len(tree)}
 
 
@@ -839,6 +873,7 @@ def pick_scenario(d, out):
     d('command', command='gamemode creative')
     d('command', command='clear @s')
     d('give', item='oak_log', count=2)
+    d('wait', ticks=2)  # single player's server thread gives them
 
     def carried():
         return d('inventory')['carried']
@@ -853,6 +888,7 @@ def pick_scenario(d, out):
     d('close')
     d('command', command='clear @s')
     d('give', item='oak_log', count=2)
+    d('wait', ticks=2)  # single player's server thread gives them
 
     # 2. The tab's own display slot gives a full stack too, not one item.
     d('open_inventory')
@@ -865,6 +901,7 @@ def pick_scenario(d, out):
     d('command', command='gamemode survival')
     d('command', command='clear @s')
     d('give', item='oak_log', count=2)
+    d('wait', ticks=2)  # single player's server thread gives them
     assert d('open_inventory')['screen'] == 'inventory'
     d('click', id='slot-0', middle=True)
     # The clone of step 2 lived only on this client: ItemPickerMenu's carried stack is the
@@ -956,14 +993,17 @@ def manage_scenario(d, out):
     d('wait_for', condition='loaded', timeout=400)
     assert d('status')['player'] is not None
     d('give', item='bucket')
+    d('wait', ticks=2)  # single player's server thread gives it
     d('select', slot='bucket')
     pos = d('state')['player']['position']
     cow = d('summon', kind='cow', x=pos[0], y=pos[1], z=pos[2] + 2)['id']
     d('wait', ticks=5)
     d('interact_entity', id=cow)
+    d('wait', ticks=2)  # the server thread fills the bucket
     items = {s.get('item') for s in d('inventory')['hotbar'] if s}
     assert 'minecraft:milk_bucket' in items, items
     d('effect', id='speed', seconds=30, amplifier=1)
+    d('wait', ticks=2)  # and gives the effect
     effects = json.dumps(d('effects'))
     assert 'speed' in effects, effects
     d('xp', levels=5)
@@ -1016,26 +1056,46 @@ def pause_save_scenario(d, out):
     return {'saved_on_pause': saved}
 
 
+def panorama_scenario(d, out):
+    d('open', world='Panorama', seed=7, mode='creative')
+    d('wait_for', condition='loaded', timeout=400)
+    d('wait_ready', seconds=400)
+    d('wait', ticks=20)
+
+    def capture(name):
+        path = out / f'{d.name}-{name}.png'
+        return d('panorama', path=str(path.resolve()), size=64)
+
+    player = capture('player')
+    x, y, z = player['eye']
+    eye = [round(x) + 2.5, round(y) + 5.25, round(z) - 1.5]
+    d('camera', action='pose', x=eye[0], y=eye[1], z=eye[2], yaw=123, pitch=20)
+    posed = capture('posed')
+    assert posed['eye'] == eye and posed['yaw'] == 123, posed
+    d('camera', action='off')
+    restored = capture('restored')
+    assert restored['eye'] == player['eye'] and restored['yaw'] == player['yaw'], restored
+    return {'camera_eye': eye, 'player_eye': player['eye']}
+
+
 SCENARIOS = {'survival': scenario, 'ui': ui_scenario, 'options': options_scenario, 'events': events_scenario,
              'consume': consume_scenario, 'copper-chest': copper_chest_scenario, 'use-screen': use_screen_scenario, 'pick': pick_scenario,
              'suggestions': suggestions_scenario, 'lan': lan_scenario, 'manage': manage_scenario, 'pause-save': pause_save_scenario,
-             'repro': repro_scenario}
+             'panorama': panorama_scenario, 'repro': repro_scenario}
 
 
 REFUSAL = "AI features are off: turn off No AI in the launcher's settings"
 
 
-def scratch(mode, resources):
+def scratch(mode, resources, *, lang='en_us'):
     """A scratch game home with the prepared resources, and the game's environment for it."""
     work = Path(tempfile.mkdtemp(prefix=f'hzac-{mode}-'))
     (work / '.local').mkdir()
     (work / '.local/horizon-client').mkdir()
     lab.link_dir(resources, work / '.local/horizon-client' / lab.VERSION)
     # A first launch shows the accessibility onboarding before the title (Gui.addInitialScreens): these
-    # scenarios start at the title, as a player does after it. The ui scenario clicks the English ids
-    # docs/agent-control.md shows, and an id is a slug of the drawn (translated) label: pin the
-    # language instead of relying on the default.
-    (work / 'options.txt').write_text('onboardAccessibility:false\nlang:en_us\n')
+    # scenarios start at the title. Keep English for scenarios that deliberately click by label.
+    (work / 'options.txt').write_text(f'onboardAccessibility:false\nlang:{lang}\n')
     # horizon-ctl reads No AI in the game home: this one, not the player's.
     env = game_env(os.environ.get('VSCREEN', 'agent-control'), home=work)
     return work, env
@@ -1156,7 +1216,7 @@ def run(mode, ctl, out, resources, which='survival'):
         return no_ai_check(mode, ctl, resources)
     if which == 'setting':
         return setting_check(mode, ctl, out, resources)
-    work, env = scratch(mode, resources)
+    work, env = scratch(mode, resources, lang='ru_ru' if which == 'ui' else 'en_us')
     socket = work / 'c.sock'
     driver = (Cli if mode == 'cli' else Mcp)(ctl, socket, work, env)
     started = time.time()

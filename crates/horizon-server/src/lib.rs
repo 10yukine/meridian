@@ -45,13 +45,13 @@ const VERSION: &str = match option_env!("HORIZON_VERSION") {
 };
 
 const HELP: &str = "\
-horizon-server: host a Horizon (Minecraft Java Edition 26.3) server
+horizon-server: host a Horizon (Minecraft Java Edition 26.4.1) server
 
-Usage: horizon-server [--dir DIR] <command>
+Usage: horizon-server [--dir DIR] [--backups-path DIR] <command>
 
   init        Set up a server here: the EULA, the world, the port, who may join (asks, or takes flags:
-              --eula --world NAME --seed SEED --port N --whitelist/--no-whitelist --player NAME... --op NAME
-              --offline --yes)
+              --eula --world NAME --seed SEED --level-type ID --generator-settings JSON|@FILE --port N
+              --whitelist/--no-whitelist --player NAME... --op NAME --offline --yes)
   run         Run the server in the foreground; type console commands, Ctrl-C stops it cleanly. It
               restarts the game if it crashes.
   start       Run the server in the background, or resume a stopped supervisor (output goes to logs/supervisor.log)
@@ -70,29 +70,34 @@ Usage: horizon-server [--dir DIR] <command>
   mcp         An MCP server on stdin and stdout, for an AI agent to run and moderate the server
               (players, kick, ban, whitelist, logs, events, backups, settings, restart...)
   backup [NAME]
-              Zip the world and the settings into backups/ (a running server saves first and stays up)
+              Zip the world and the settings into the backups folder ([backups] path; backups/
+              by default; a running server saves first and stays up)
   backups [--json]
               List the backups
   restore BACKUP [--dimension ID] [--yes]
-              Put a backup's world in place (the current one is kept in backups/); a running
-              server restarts with it. --dimension (like minecraft:the_nether) brings back only
-              that dimension and leaves the rest of the world as it is
+              Put a backup's world in place (the current one is kept in the backups folder); a
+              running server restarts with it. --dimension (like minecraft:the_nether) brings back
+              only that dimension and leaves the rest of the world as it is
+  convert [--world PATH] --into native|anvil [--verify] [--keep-staging]
+              Experimental: convert the stopped server's world (or PATH) between Anvil and native
+              chunk storage using the server's configured game binary and resources; keeps backups
   service install|uninstall|print [--system]
               Start the server at boot or login: a systemd unit on Linux (--system: for every user,
               with sudo), a launchd agent on macOS, a task at logon on Windows
   panel       A one-time login link for the web panel ([panel] in server.toml; 127.0.0.1:8130 by
               default)
   update [--check [--json]] [--version TAG] [--timeout SECONDS]
-              Install the newest release (checked against GitHub's SHA-256), back up the world and
-              restart on it; goes back by itself if the game isn't up within the timeout (300 s).
-              --archive FILE --version NAME installs an archive you have
+              Install the newest release in Horizon's signed list, back up the world and restart on
+              it; goes back by itself if the game isn't up within the timeout (300 s).
+              --archive FILE --version NAME installs an archive you have, unverified
   rollback    Back to the release used before the update
   config [--json]
               The settings in server.toml
   config set KEY=VALUE... [--json]
               Change settings (for example world.difficulty=hard server.max_players=10), checked first;
               a running server takes the difficulty, default game mode, whitelist, message of the day,
-              player limit and the backup and update settings at once, the rest at its next start
+              player limit, view distance, simulation distance and the backup and update settings at
+              once, the rest at its next start
   import FILE Write server.toml from a vanilla server.properties
   import-resources DIR
               Copy game files prepared elsewhere (by the launcher or horizon-prepare) into place, after
@@ -106,6 +111,9 @@ Usage: horizon-server [--dir DIR] <command>
               Moderate the running server, or edit ban files while it is stopped
 
   --dir DIR   The server folder (default: the current folder)
+  --backups-path DIR
+              Override [backups] path for this run (also HORIZON_BACKUPS_PATH); relative to the
+              server folder or absolute
 
 Settings live in server.toml; the server writes server.properties from it before every start.
 ";
@@ -121,6 +129,19 @@ pub fn main() -> ExitCode {
         }
         dir = PathBuf::from(args.remove(i + 1));
         args.remove(i);
+    }
+    if let Some(i) = args.iter().position(|a| a == "--backups-path") {
+        if i + 1 >= args.len() {
+            eprintln!("horizon-server: --backups-path needs a folder");
+            return ExitCode::from(2);
+        }
+        let path = args.remove(i + 1);
+        args.remove(i);
+        if path.trim().is_empty() {
+            eprintln!("horizon-server: --backups-path needs a folder");
+            return ExitCode::from(2);
+        }
+        backup::set_path_override(path);
     }
     let result = match args.first().map(String::as_str) {
         None | Some("help" | "-h" | "--help") => {
@@ -167,6 +188,7 @@ pub fn main() -> ExitCode {
             }
             None => Err("restore needs a backup (`horizon-server backups` lists them)".into()),
         },
+        Some("convert") => cli::convert(&dir, &args[1..]),
         Some("import-resources") => import_resources::command(&dir, &args[1..]),
         Some("import") => import(&dir, &args[1..]),
         Some("config") => settings::command(&dir, &args[1..]),
@@ -223,6 +245,17 @@ fn init_answers(args: &[String]) -> Result<init::Answers, String> {
             "--yes" | "-y" => answers.yes = true,
             "--world" => answers.world = Some(value(arg)?),
             "--seed" => answers.seed = Some(value(arg)?),
+            "--level-type" => answers.level_type = Some(value(arg)?),
+            // Inline JSON, or `@FILE` for the JSON in a file.
+            "--generator-settings" => {
+                let given = value(arg)?;
+                answers.generator_settings = Some(match given.strip_prefix('@') {
+                    Some(file) => std::fs::read_to_string(file)
+                        .map(|json| json.trim().to_owned())
+                        .map_err(|e| format!("--generator-settings {given}: {e}"))?,
+                    None => given,
+                });
+            }
             "--port" => {
                 answers.port = Some(
                     value(arg)?

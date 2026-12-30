@@ -889,6 +889,9 @@ impl TouchControls {
                 self.settings.layouts[mode] = Settings::default().layouts[mode];
                 self.settings.close[mode] = layout::CLOSE;
                 self.settings.inventory_on_hotbar = true;
+                let keys = &mut self.settings.keys[mode];
+                keys.retain(|k| k.key != "Pick");
+                keys.push(layout::KeyButton::pick(self.settings.mode));
                 editor.selected = None;
                 editor.popup = None;
             }
@@ -996,10 +999,10 @@ impl TouchControls {
                 let keys = &mut self.settings.keys[self.settings.mode.index()];
                 // A key already added stays as it is: one button per key.
                 if !keys.iter().any(|k| k.key == key) {
-                    keys.push(layout::KeyButton {
-                        key: key.into(),
-                        place: layout::NEW_KEY,
-                        toggle: false,
+                    keys.push(if key == "Pick" {
+                        layout::KeyButton::pick(self.settings.mode)
+                    } else {
+                        layout::KeyButton { key: key.into(), place: layout::NEW_KEY, toggle: false }
                     });
                     editor.selected = Some(Item::Key(keys.len() - 1));
                 }
@@ -1723,7 +1726,8 @@ mod tests {
             center(pick_cell(i))
         };
         tap(&mut t, &path, remove);
-        assert!(t.settings.mode_keys().is_empty());
+        assert_eq!(t.settings.mode_keys(), [layout::KeyButton::pick(t.settings.mode)]);
+        t.settings.keys = Default::default();
         tap(&mut t, &path, add);
         tap(&mut t, &path, pick("G"));
         assert_eq!(t.settings.mode_keys().len(), 1);

@@ -93,6 +93,44 @@ fn tying_to_fence_and_knot_posts_block_attach_from_player() {
 
 #[test]
 #[ignore = "daily"]
+fn shearing_a_knot_posts_shear_from_player_at_the_knot() {
+    use horizon_client::mobs::leash::Holder;
+    crate::game::native_entity_refs::tests::with_game(|game| {
+        let kind = game.res.mob_types().get("minecraft:cow").unwrap().clone();
+        let mut cow = Mob::new(42, kind, Vec3::new(2.5, 4.0, 3.5), 0.0);
+        cow.extra.leash = Some(Holder::Knot([2, 4, 3]));
+        game.mobs.push(cow);
+        *game.held_mut() = Some(ItemStack::new("minecraft:shears", 1));
+        super::sculk::TEST_POSTED_EVENTS.with(|events| *events.borrow_mut() = Some(Vec::new()));
+        assert!(game.use_knot([2, 4, 3], true));
+        assert_eq!(game.mobs[0].extra.leash, None);
+        // `Entity.gameEvent` posts at the knot entity's position, block + (0.5, 0.375, 0.5).
+        super::sculk::TEST_POSTED_EVENTS.with(|events| {
+            assert!(events.borrow().as_ref().unwrap().contains(&(
+                "minecraft:shear",
+                [2.5, 4.375, 3.5],
+                Some(Who::Player)
+            )));
+        });
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn shears_on_an_empty_knot_do_nothing() {
+    crate::game::native_entity_refs::tests::with_game(|game| {
+        *game.held_mut() = Some(ItemStack::new("minecraft:shears", 1));
+        super::sculk::TEST_POSTED_EVENTS.with(|events| *events.borrow_mut() = Some(Vec::new()));
+        assert!(!game.use_knot([2, 4, 3], true));
+        assert_eq!(game.held().map(|s| s.damage), Some(0));
+        super::sculk::TEST_POSTED_EVENTS.with(|events| {
+            assert!(events.borrow().as_ref().unwrap().is_empty());
+        });
+    });
+}
+
+#[test]
+#[ignore = "daily"]
 fn saddling_a_pig_posts_equip_from_the_pig() {
     let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
     let settings = Settings::default();
@@ -275,6 +313,100 @@ fn a_landing_posts_the_block_game_event_its_rule_posts() {
     }
     super::sculk::TEST_POSTED_EVENTS.with(|events| {
         assert!(events.borrow().as_ref().unwrap().is_empty());
+    });
+}
+
+/// `BrittleIceBlock.stepOn`: the server's player standing on brittle ice cracks
+/// it.
+#[test]
+#[ignore = "daily"]
+fn a_player_standing_on_brittle_ice_cracks_it() {
+    use crate::motion::{MotionEvent, MotionWorld, PlayerMotion};
+    use horizon_core::position::BlockPos;
+    let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
+    let settings = Settings::default();
+    let loaded = load_resources(
+        horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
+        Vec::new(),
+        None,
+        &root,
+        &settings,
+        std::time::Instant::now(),
+        false,
+        crate::game::execution_role::ExecutionRole::IntegratedServer,
+        &Progress::new(),
+        &mut |_, _| unreachable!(),
+    )
+    .unwrap();
+    let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
+    options.resources = root.clone();
+    options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
+    let mut game = Game::new(
+        &loaded.resources,
+        loaded.pack,
+        loaded.gui.unwrap(),
+        options,
+        settings,
+        Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
+            root.clone(),
+        )),
+        None,
+    )
+    .unwrap();
+    game.world
+        .chunks
+        .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+    let registry = game.pack.assets.registry;
+    let ice = |age: i32| {
+        let base = registry.default_state("minecraft:brittle_ice").unwrap();
+        let mut state = registry.state(base).unwrap().clone();
+        state.properties.insert("age".into(), age.to_string());
+        registry.id(&state).unwrap()
+    };
+    game.world.set(2, 4, 3, ice(0)).unwrap();
+    let mut player = PlayerMotion::new(game.motion, Vec3::new(2.5, 5.0, 3.5)).unwrap();
+    player.ground.on_ground = true;
+    player.ground.supporting_block = Some(BlockPos::new(2, 4, 3));
+    MotionWorld {
+        entities: &[],
+        player: &mut player,
+        scene: &mut game.world,
+        assets: &game.pack.assets,
+        collision_binding: game.collision,
+        resources: game.motion,
+        health: &game.health_resources,
+        tag_items: Some(game.res.items()),
+        loop_context: &game.loop_context,
+        damage_hooks: &game.damage_hooks,
+        block_registries: Some(&game.ui.registries),
+    }
+    .apply_effects_from_blocks()
+    .unwrap();
+    for event in player.events.drain(..) {
+        if let MotionEvent::Fall(fall) = event {
+            game.landing_block_updates(None, &fall);
+        }
+    }
+    assert_eq!(game.world.block(2, 4, 3), ice(1));
+}
+
+/// `BrittleIceBlock.shouldEntityIncreaseCracking`: a zombie cracks the ice it
+/// stands on; a stray, in `#does_not_break_brittle_ice`, does not.
+#[test]
+#[ignore = "daily"]
+fn a_zombie_cracks_brittle_ice_and_a_stray_does_not() {
+    crate::game::kill_die_vibration_tests::game(|game| {
+        assert!(game.run_command("setblock 2 100 2 brittle_ice"));
+        assert!(game.run_command("setblock 12 100 2 brittle_ice"));
+        assert!(game.run_command("difficulty easy"));
+        let persistent = "{PersistenceRequired:1b}";
+        assert!(game.run_command(&format!("summon zombie 2.5 101 2.5 {persistent}")));
+        assert!(game.run_command(&format!("summon stray 12.5 101 2.5 {persistent}")));
+        for _ in 0..10 {
+            game.tick_creatures().unwrap();
+        }
+        assert!(game.run_command("execute if block 2 100 2 brittle_ice[age=1]"));
+        assert!(game.run_command("execute if block 12 100 2 brittle_ice[age=0]"));
     });
 }
 

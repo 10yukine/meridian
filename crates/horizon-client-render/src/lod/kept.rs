@@ -7,7 +7,7 @@
 //! the finest go first, so the coarse shape of every place nearby stays
 //! longest. Nothing is written to disk: the tiles leave with the `Lod`, that
 //! is with the world.
-use super::{Column, Span, TileKey};
+use super::{TileColumns, TileKey};
 use crate::fast_hash::FxHashMap;
 use std::{
     sync::Arc,
@@ -19,13 +19,24 @@ pub(super) const KEPT_FOR: Duration = Duration::from_secs(600);
 /// About as many bytes as a 512-chunk view's tiles hold, so one whole place
 /// is kept; a far tile is some 20 to 60 KB. The most kept at any far distance.
 pub(super) const KEPT_BYTES: usize = 512 << 20;
+
+/// Scales the maximum far-tile retention budget to system RAM so 4–8 GiB
+/// machines avoid OOM/swap pressure while >16 GiB machines keep 512 MiB.
+pub(super) fn kept_bytes_for_ram(ram_bytes: Option<u64>) -> usize {
+    match ram_bytes {
+        Some(b) if b <= (4u64 << 30) => 64 << 20,
+        Some(b) if b <= (8u64 << 30) => 128 << 20,
+        Some(b) if b <= (16u64 << 30) => 256 << 20,
+        _ => KEPT_BYTES,
+    }
+}
 /// The tiles a 512-chunk view plans: a smaller view keeps a share of
 /// `KEPT_BYTES` as large as its share of these (`KeptTiles::fit_to_view`), so
 /// travelling with a short far distance doesn't fill the whole budget.
 const VIEW_512_TILES: usize = 4700;
 
 struct Kept {
-    columns: Arc<Vec<Column>>,
+    columns: Arc<TileColumns>,
     /// Its detail (`Lod::detail_masks`), so refined cells are not asked again.
     mask: Option<[u64; 4]>,
     at: Instant,
@@ -38,9 +49,20 @@ pub(super) struct KeptTiles {
     checked: Instant,
     time: Duration,
     budget: usize,
+    max_budget: usize,
+    /// The tiles the view plans (`fit_to_view`), and the share of the budget the memory left allows
+    /// (`set_scale`, `horizon_threads::memory_budget`).
+    view_tiles: usize,
+    scale: f64,
+    /// The budget fell since the last `trim`: it is due now, not a minute from the last one.
+    tighter: bool,
 }
 
 impl KeptTiles {
+    /// Per-entry overhead in `tiles` (key, value, and hash table control byte),
+    /// so empty stand-in tiles still count against the byte budget.
+    const ENTRY_BYTES: usize = std::mem::size_of::<(TileKey, Kept)>() + 1;
+
     pub(super) fn new(time: Duration, budget: usize) -> Self {
         Self {
             tiles: FxHashMap::default(),
@@ -48,15 +70,37 @@ impl KeptTiles {
             checked: Instant::now(),
             time,
             budget,
+            max_budget: budget,
+            view_tiles: VIEW_512_TILES,
+            scale: 1.0,
+            tighter: false,
         }
     }
 
-    /// The budget for a view that plans `tiles`: `KEPT_BYTES` for a 512-chunk
+    /// The budget for a view that plans `tiles`: `max_budget` for a 512-chunk
     /// view, a share of it for a smaller one.
     pub(super) fn fit_to_view(&mut self, tiles: usize) {
-        self.budget = (KEPT_BYTES / VIEW_512_TILES)
-            .saturating_mul(tiles)
-            .min(KEPT_BYTES);
+        self.view_tiles = tiles;
+        self.refit();
+    }
+
+    /// The share of the budget the memory left allows: 1 with plenty left, less as the machine runs
+    /// out. A smaller one is due a `trim` at once (`due`), so the tiles go before the memory does.
+    pub(super) fn set_scale(&mut self, scale: f64) {
+        let scale = scale.clamp(0.0, 1.0);
+        if (scale - self.scale).abs() < f64::EPSILON {
+            return;
+        }
+        self.tighter |= scale < self.scale;
+        self.scale = scale;
+        self.refit();
+    }
+
+    fn refit(&mut self) {
+        let share = (self.max_budget / VIEW_512_TILES)
+            .saturating_mul(self.view_tiles)
+            .min(self.max_budget);
+        self.budget = (share as f64 * self.scale) as usize;
     }
 
     pub(super) fn len(&self) -> usize {
@@ -71,14 +115,8 @@ impl KeptTiles {
         self.tiles.contains_key(key)
     }
 
-    pub(super) fn keep(&mut self, key: TileKey, columns: Arc<Vec<Column>>, mask: Option<[u64; 4]>) {
-        // Spans past the inline four live on the heap.
-        let bytes = std::mem::size_of_val(columns.as_slice())
-            + columns
-                .iter()
-                .filter(|column| column.spans.len() > 4)
-                .map(|column| column.spans.len() * std::mem::size_of::<Span>())
-                .sum::<usize>();
+    pub(super) fn keep(&mut self, key: TileKey, columns: Arc<TileColumns>, mask: Option<[u64; 4]>) {
+        let bytes = Self::ENTRY_BYTES + columns.heap_bytes();
         let kept = Kept {
             columns,
             mask,
@@ -91,14 +129,14 @@ impl KeptTiles {
         }
     }
 
-    pub(super) fn take(&mut self, key: &TileKey) -> Option<(Arc<Vec<Column>>, Option<[u64; 4]>)> {
+    pub(super) fn take(&mut self, key: &TileKey) -> Option<(Arc<TileColumns>, Option<[u64; 4]>)> {
         let kept = self.tiles.remove(key)?;
         self.bytes -= kept.bytes;
         Some((kept.columns, kept.mask))
     }
 
     /// Forgets the tiles `stale` picks: their source has more than they hold.
-    pub(super) fn forget(&mut self, mut stale: impl FnMut(&TileKey, &[Column]) -> bool) {
+    pub(super) fn forget(&mut self, mut stale: impl FnMut(&TileKey, &TileColumns) -> bool) {
         let bytes = &mut self.bytes;
         self.tiles.retain(|key, kept| {
             let keep = !stale(key, &kept.columns);
@@ -109,15 +147,17 @@ impl KeptTiles {
         });
     }
 
-    /// Whether a minute went by since the last `trim`.
+    /// Whether a minute went by since the last `trim`, or the budget fell since.
     pub(super) fn due(&self) -> bool {
-        !self.tiles.is_empty() && self.checked.elapsed() >= Duration::from_secs(60)
+        !self.tiles.is_empty()
+            && (self.tighter || self.checked.elapsed() >= Duration::from_secs(60))
     }
 
     /// Drops the tiles kept past their time, then, past the budget, the
     /// finest and the oldest first.
     pub(super) fn trim(&mut self) {
         self.checked = Instant::now();
+        self.tighter = false;
         let (bytes, time) = (&mut self.bytes, self.time);
         self.tiles.retain(|_, kept| {
             let keep = kept.at.elapsed() < time;
@@ -147,19 +187,16 @@ impl KeptTiles {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lod::{CELLS, Surface};
+    use crate::lod::{Column, Surface};
     use horizon_world::registry::BlockStateId;
 
-    fn tile(height: i32) -> Arc<Vec<Column>> {
-        Arc::new(vec![
-            Column::from_surface(Some(Surface {
-                height,
-                state: BlockStateId(1),
-                water: None,
-                biome: 0,
-            }));
-            CELLS * CELLS
-        ])
+    fn tile(height: i32) -> Arc<TileColumns> {
+        Arc::new(TileColumns::filled(&Column::from_surface(Some(Surface {
+            height,
+            state: BlockStateId(1),
+            water: None,
+            biome: 0,
+        }))))
     }
 
     fn key(level: u8) -> TileKey {
@@ -171,10 +208,33 @@ mod tests {
         let mut kept = KeptTiles::new(KEPT_FOR, usize::MAX);
         kept.keep(key(0), tile(64), Some([u64::MAX; 4]));
         let (columns, mask) = kept.take(&key(0)).unwrap();
-        assert_eq!(columns[0].surface.unwrap().height, 64);
+        assert_eq!(columns.surface(0).unwrap().height, 64);
         assert_eq!(mask, Some([u64::MAX; 4]));
         assert!(kept.take(&key(0)).is_none());
         assert_eq!(kept.bytes(), 0);
+    }
+
+    #[test]
+    fn less_memory_left_shrinks_the_budget_and_makes_a_trim_due() {
+        let mut kept = KeptTiles::new(KEPT_FOR, KEPT_BYTES);
+        kept.fit_to_view(VIEW_512_TILES);
+        for x in 0..8 {
+            kept.keep(TileKey { x, z: 0, level: 0 }, tile(64), None);
+        }
+        assert!(!kept.due(), "a minute has not passed");
+        let full = kept.budget;
+        kept.set_scale(0.2);
+        assert_eq!(kept.budget, (full as f64 * 0.2) as usize);
+        assert!(kept.due(), "a smaller budget is trimmed at once");
+        // A budget under what is held drops the finest tiles first until it fits.
+        kept.budget = kept.bytes() / 2;
+        kept.trim();
+        assert!(kept.bytes() <= kept.budget);
+        assert!(!kept.due());
+        // More memory left raises the budget again and needs no trim.
+        kept.set_scale(1.0);
+        assert_eq!(kept.budget, full);
+        assert!(!kept.due());
     }
 
     #[test]
@@ -214,5 +274,30 @@ mod tests {
         assert!(kept.take(&key(2)).is_none());
         assert!(kept.take(&key(3)).is_some());
         assert_eq!(kept.bytes(), 0);
+    }
+
+    #[test]
+    fn empty_tiles_charge_map_entry_overhead_against_the_budget() {
+        let mut kept = KeptTiles::new(KEPT_FOR, usize::MAX);
+        let empty = TileColumns::empty();
+        kept.keep(key(4), Arc::clone(&empty), None);
+        let per_empty = kept.bytes();
+        assert_eq!(per_empty, KeptTiles::ENTRY_BYTES + empty.heap_bytes());
+        assert!(per_empty > empty.heap_bytes());
+        kept.keep(key(0), Arc::clone(&empty), None);
+        kept.keep(key(1), Arc::clone(&empty), None);
+        kept.budget = per_empty * 2;
+        kept.trim();
+        assert!(kept.contains(&key(4)) && kept.contains(&key(1)) && !kept.contains(&key(0)));
+        assert_eq!(kept.bytes(), per_empty * 2);
+    }
+
+    #[test]
+    fn kept_bytes_scales_with_system_ram() {
+        assert_eq!(super::kept_bytes_for_ram(Some(4 << 30)), 64 << 20);
+        assert_eq!(super::kept_bytes_for_ram(Some(8 << 30)), 128 << 20);
+        assert_eq!(super::kept_bytes_for_ram(Some(16 << 30)), 256 << 20);
+        assert_eq!(super::kept_bytes_for_ram(Some(32 << 30)), KEPT_BYTES);
+        assert_eq!(super::kept_bytes_for_ram(None), KEPT_BYTES);
     }
 }

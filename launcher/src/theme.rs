@@ -9,7 +9,7 @@ use horizon_theme as tokens;
 use std::time::Duration;
 
 pub use tokens::night::{self, Night};
-pub use tokens::{Step, CAPTION, DISPLAY, HEADING, LABEL, MICRO, TITLE, UI, WORDMARK};
+pub use tokens::{Step, CAPTION, DISPLAY, HEADING, LABEL, MICRO, TITLE, UI};
 pub const FONT: &str = night::FONT;
 pub const DISPLAY_FONT: &str = night::DISPLAY_FONT;
 pub const MONO: &str = tokens::MONO;
@@ -19,7 +19,7 @@ pub const PIXEL: &str = night::FONT;
 
 pub use tokens::{BLOCK_BEVEL as BEVEL, BLOCK_LIP as LIP};
 /// Shapes and controls, shared with the game's menus and the website.
-pub use tokens::{CONTROL_LARGE, DISABLED, FIELD, PRESSED, RISE, ROW, SEGMENT};
+pub use tokens::{CONTROL_LARGE, DISABLED, FIELD, PRESSED, ROW, SEGMENT};
 
 /// Blocks have square corners: these stay for the places that ask for a radius.
 pub const RADIUS: f32 = 0.;
@@ -33,8 +33,6 @@ pub const PAGE_GUTTER: f32 = 32.;
 
 /// Motion: short and eased out, never bouncy.
 pub const MOVE: Duration = tokens::MOVE.duration();
-pub const ENTER: Duration = tokens::ENTER.duration();
-pub const STAGGER: Duration = tokens::STAGGER;
 
 #[derive(Clone, Copy)]
 pub struct Theme {
@@ -66,7 +64,6 @@ pub struct Theme {
     pub well: Hsla,
     pub bevel: Hsla,
     pub lip: Hsla,
-    pub outline: Hsla,
     pub face: Hsla,
     pub face_bevel: Hsla,
     pub face_lip: Hsla,
@@ -273,7 +270,6 @@ impl Theme {
             well: white(fill::FIELD),
             bevel: none,
             lip: none,
-            outline: none,
             face: c(look.accent),
             face_bevel: none,
             face_lip: none,
@@ -309,7 +305,6 @@ impl Theme {
             well: c(p.well),
             bevel: c(p.bevel),
             lip: c(p.lip),
-            outline: c(p.outline),
             face: c(p.face),
             face_bevel: c(p.face_bevel),
             face_lip: c(p.face_lip),
@@ -357,11 +352,11 @@ mod tests {
     /// Taiga a snowy blue hour.
     #[test]
     fn the_new_families_keep_the_glass_pages() {
-        for (id, oled, dark) in [
-            ("sunrise", false, true),
-            ("hypr_neon", true, true),
-            ("overworld", false, true),
-            ("taiga", false, true),
+        for (id, oled) in [
+            ("sunrise", false),
+            ("hypr_neon", true),
+            ("overworld", false),
+            ("taiga", false),
         ] {
             let settings = Settings {
                 accent: horizon_launcher::themes::starting_accent(Some(id), &Default::default()),
@@ -370,7 +365,7 @@ mod tests {
             };
             let theme = from_settings(&settings, WindowAppearance::Light);
             assert!(theme.glass, "{id}: glass pages");
-            assert_eq!(theme.dark, dark, "{id}: one look");
+            assert!(theme.dark, "{id}: one look");
             assert_eq!(theme.edge.is_some(), oled);
             let painted = matches!(id, "overworld" | "taiga");
             assert_eq!(
@@ -382,21 +377,9 @@ mod tests {
             if oled {
                 assert_eq!(theme.night.page, 0x000000);
             }
-            // Text on the main action, and the light look's accent on white.
+            // Text on the main action.
             let label = tokens::contrast(theme.look.on_accent, theme.look.accent);
             assert!(label >= 4.5, "{id}: label {label:.2}");
-            if !dark {
-                let soft = tokens::contrast(theme.look.accent_soft, 0xffffff);
-                assert!(soft >= 4.5, "{id}: accent on white {soft:.2}");
-                // Dark text on a frosted plate over the sky's brightest band.
-                let worst = tokens::night::over(
-                    theme.look.plate,
-                    theme.look.plate_alpha,
-                    theme.night.sky[5],
-                );
-                let ratio = tokens::contrast(theme.night.ink, worst);
-                assert!(ratio >= 4.5, "{id}: ink on a plate {ratio:.2}");
-            }
         }
     }
 
